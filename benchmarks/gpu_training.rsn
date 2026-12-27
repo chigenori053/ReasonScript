@@ -1,0 +1,21 @@
+module Training {
+  calculation Train -> float {
+    let x = tensor.ones([1, 2, 17, 19], "f32")
+    let w = tensor.parameter(tensor.full([4, 2, 3, 3], 0.1, "f32"))
+    let target = tensor.ones([1, 4, 17, 19], "f32")
+    let i = 0
+    while i < 5 {
+      let z = tensor.conv2d(x, w, null, [1, 1], [1, 1], [1, 1], 1)
+      let h = tensor.relu(z)
+      let e = tensor.subtract(h, target)
+      let loss = tensor.mean(tensor.multiply(e, e))
+      let gradients = tensor.grad(loss, [w])
+      let next = optimizer.sgd(w, gradients[0], 0.01)
+      w = tensor.parameter(tensor.cast(next, "f32"))
+      i = i + 1
+    }
+    let y = tensor.conv2d(x, w, null, [1, 1], [1, 1], [1, 1], 1)
+    let error = tensor.subtract(tensor.relu(y), target)
+    result = tensor.scalar(tensor.mean(tensor.multiply(error, error)))
+  }
+}

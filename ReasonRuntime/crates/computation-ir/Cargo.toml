@@ -10,7 +10,13 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 ryu = "1.0"
+num-rational = "0.4"
+num-traits = "0.2"
 reasonscript-tensor-core = { path = "../tensor-core" }
 reasonscript-native-reasonunit-runtime = { path = "../reason-object-core" }
 reasonscript-vision-runtime = { path = "../vision-core" }
 reasonscript-reasoning-core = { path = "../reasoning-core" }
+reasonscript-tensor-gpu = { path = "../tensor-gpu", optional = true }
+
+[features]
+gpu = ["dep:reasonscript-tensor-gpu", "reasonscript-tensor-core/gpu"]

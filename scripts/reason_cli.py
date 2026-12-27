@@ -80,6 +80,8 @@ def _build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--allow-read", action="store_true")
             sub.add_argument("--allow-write", action="store_true")
             sub.add_argument("--result-output")
+            sub.add_argument("--resident", action="store_true")
+            sub.add_argument("--runtime-only", action="store_true", help="omit IDE views for standalone calculations")
         sub.set_defaults(handler={
             "check": cmd_check,
             "analyze": cmd_analyze,
@@ -170,6 +172,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if getattr(args, "resident", False):
+        from toolchain.resident import serve
+        return serve(args)
     # Tracing is opt-in: recording dominates run time on loop-heavy programs.
     # Bare --trace selects delta.
     trace_config = {"mode": args.trace or "off"}
@@ -179,7 +184,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             if value < 0:
                 raise CliFileSystemError(f"--trace-{name.replace('_', '-')} must be nonnegative")
             trace_config[name] = value
-    result = _run_result(Path(args.file), args.compiler_mode, include_trace=trace_config["mode"] != "off", allow_read=args.allow_read, allow_write=args.allow_write, trace_config=trace_config)
+    result = _run_result(Path(args.file), args.compiler_mode, include_trace=trace_config["mode"] != "off", allow_read=args.allow_read, allow_write=args.allow_write, trace_config=trace_config, runtime_only=getattr(args, "runtime_only", False))
     if args.result_output and result.get("ok"):
         runtime_result = result.get("runtime_result")
         if not isinstance(runtime_result, dict) or "result" not in runtime_result:
@@ -418,41 +423,59 @@ def _analyze_result(path: Path, compiler_mode: str) -> dict[str, Any]:
     }
 
 
-def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_read: bool = False, allow_write: bool = False, trace_config: dict[str, Any] | None = None) -> dict[str, Any]:
-    analyze = _analyze_result(path, compiler_mode)
-    simulation = analyze["artifacts"].get("simulation") if isinstance(analyze.get("artifacts"), dict) else {}
-    knowledge = analyze["artifacts"].get("knowledge") if isinstance(analyze.get("artifacts"), dict) else {}
-    views = analyze["project_state"].get("views", {}) if isinstance(analyze.get("project_state"), dict) else {}
-    output = views.get("output", {}) if isinstance(views, dict) else {}
-    result = {
-        "schema_version": "reasonscript-cli-run/0.1",
-        "ok": analyze["ok"],
-        "source_file": analyze["source_file"],
-        "compiler_mode": compiler_mode,
-        "diagnostics": analyze["diagnostics"],
-        "goal_reached": simulation.get("goal_reached") if isinstance(simulation, dict) else None,
-        "runtime_output": output.get("events", []) if isinstance(output, dict) else [],
-        "knowledge": knowledge,
-        "project_state": analyze["project_state"],
-        "artifacts": analyze["artifacts"],
-        "execution_mode": "symbolic",
-    }
-    if include_trace:
-        result["trace"] = simulation.get("trace", []) if isinstance(simulation, dict) else []
-    source = _read_source(path)
-    if analyze["ok"] and _requires_integrated_runtime(source, analyze):
+def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_read: bool = False, allow_write: bool = False, trace_config: dict[str, Any] | None = None, runtime_only: bool = False) -> dict[str, Any]:
+    ir = None
+    if runtime_only:
+        from toolchain.calculation_cache import compile_calculation
+        try:
+            ir, cache = compile_calculation(_read_source(path), compiler_mode)
+        except (ValueError, SyntaxError):
+            # Use full diagnostics for invalid and symbolic programs.
+            pass
+    if ir is not None:
+        result = {
+            "ok": True, "source_file": _display_path(path), "compiler_mode": compiler_mode,
+            "diagnostics": [], "artifacts": {}, "execution_mode": "integrated-rust",
+            "ir_cache": cache,
+        }
+    else:
+        analyze = _analyze_result(path, compiler_mode)
+        simulation = analyze["artifacts"].get("simulation") if isinstance(analyze.get("artifacts"), dict) else {}
+        knowledge = analyze["artifacts"].get("knowledge") if isinstance(analyze.get("artifacts"), dict) else {}
+        views = analyze["project_state"].get("views", {}) if isinstance(analyze.get("project_state"), dict) else {}
+        output = views.get("output", {}) if isinstance(views, dict) else {}
+        result = {
+            "schema_version": "reasonscript-cli-run/0.1",
+            "ok": analyze["ok"],
+            "source_file": analyze["source_file"],
+            "compiler_mode": compiler_mode,
+            "diagnostics": analyze["diagnostics"],
+            "goal_reached": simulation.get("goal_reached") if isinstance(simulation, dict) else None,
+            "runtime_output": output.get("events", []) if isinstance(output, dict) else [],
+            "knowledge": knowledge,
+            "project_state": analyze["project_state"],
+            "artifacts": analyze["artifacts"],
+            "execution_mode": "symbolic",
+        }
+        if include_trace:
+            result["trace"] = simulation.get("trace", []) if isinstance(simulation, dict) else []
+        if not analyze["ok"]:
+            return result
+        from frontend.language_surface.nodes import CalculationNode
         from frontend.language_surface.parser import parse
-        from toolchain.runtime_dispatch import RustDispatchError, execute_rust_program
+        program = parse(_read_source(path))
+    if ir is not None or any(isinstance(item, CalculationNode) for module in program.modules for item in module.body):
+        from toolchain.runtime_dispatch import RustDispatchError, execute_rust_program, execute_rust_ir
 
-        program = parse(source)
         resource_root = _resolve_input_path(path).resolve().parent
         result["artifacts"]["runtime_dispatch"] = {
             "attempted": "rust_computation_vm",
             "selected": "rust_computation_vm",
         }
         try:
-            runtime_result = execute_rust_program(
-                program,
+            execute = execute_rust_ir if ir is not None else execute_rust_program
+            runtime_result = execute(
+                ir if ir is not None else program,
                 resource_root,
                 allow_read,
                 allow_write,
@@ -464,8 +487,9 @@ def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_re
             result["execution_mode"] = "integrated-rust"
             result["runtime_output"] = [runtime_result["result"]]
             result["goal_reached"] = True
-            result["artifacts"]["runtime_result"] = runtime_result
-            result["artifacts"]["tensor_metadata"] = runtime_result["tensor_metadata"]
+            if not runtime_only:
+                result["artifacts"]["runtime_result"] = runtime_result
+                result["artifacts"]["tensor_metadata"] = runtime_result["tensor_metadata"]
             if include_trace:
                 result["trace"] = runtime_result["tensor_trace"] + runtime_result["loop_trace"] + runtime_result["vision_trace"] + runtime_result.get("reasoning_trace", [])
         except RustDispatchError as error:
@@ -477,18 +501,6 @@ def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_re
             result["artifacts"]["runtime_dispatch"]["failure_reason"] = error.reason
             result["diagnostics"].append(diagnostic)
     return result
-
-
-def _requires_integrated_runtime(source: str, analyze: dict[str, Any]) -> bool:
-    from frontend.language_surface.nodes import CalculationNode
-    from frontend.language_surface.parser import parse
-
-    program = parse(source)
-    return any(
-        isinstance(item, CalculationNode)
-        for module in program.modules
-        for item in module.body
-    )
 
 
 def _write_result_file(path: Path, value: Any) -> None:

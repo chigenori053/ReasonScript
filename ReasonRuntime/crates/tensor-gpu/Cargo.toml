@@ -1,0 +1,17 @@
+[package]
+name = "reasonscript-tensor-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+half = "2.7"
+wgpu = "27"
+pollster = "0.4"
+bytemuck = "1"
+
+[dev-dependencies]
+reasonscript-tensor-core = { path = "../tensor-core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

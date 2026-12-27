@@ -63,12 +63,346 @@ Tensor file paths are relative to the source resource root. `tensor.load`
 requires read capability; `tensor.save` requires write capability. Absolute and
 root-escaping paths are rejected.
 
+Set `REASONSCRIPT_TENSOR_SAVE_F16=1` to store f32 tensors as little-endian
+binary16 in `.rstensor` files. The optional `reasonscript-tensor-file/f16-1.0`
+profile retains shape and checksum. Loading restores f32 values with the
+rounding incurred at save time. Values that round to infinity fail before
+the destination is replaced. Other dtypes keep their original encoding.
+Use the default format for full-precision checkpoints and older readers.
+
+### Experimental GPU computation
+
+Build the native host with the optional GPU feature. From the repository root, run
+
+```sh
+cargo build --release --manifest-path ReasonRuntime/Cargo.toml -p reasonscript-computation-runtime-cli --features gpu
+export REASONSCRIPT_RUNTIME_HOST="$PWD/ReasonRuntime/target/release/reason-runtime-host"
+./reason run benchmarks/gpu_tensor.rsn --device gpu --json
+./reason run benchmarks/gpu_tensor.rsn --device auto --json
+```
+
+Both examples return 31060. Check `runtime_result.runtime_metrics.gpu` for
+the selected adapter, dispatches, uploads, Tensor readbacks and peak resident
+bytes. Forced GPU execution uses four logical operations, three dispatches,
+two uploads and one Tensor readback. Automatic mode selects CPU for all four
+small operations.
+
+The host accelerates same-shape `f32` pairs for `add`, `subtract` and `multiply`,
+rank-2 `f32` pairs for `matmul`, and `sum` and `mean` on `f32` inputs of rank
+up to eight. Reductions support all axes, individual axes, lists of axes,
+negative indices and `keep_dims`. GPU arithmetic uses f32, including the
+parallel reduction tree. The result of `mean` is widened to the usual `f64`
+type. For decisions sensitive to rounding, cancellation or intermediate
+overflow, use CPU execution. General broadcasting runs on CPU.
+
+For inference, run `./reason run benchmarks/gpu_linear.rsn --device gpu --json`.
+The f32 path supports `relu`, `softmax` along any valid axis (default `-1`),
+and `linear(input, weight, bias)` with shapes [M,K] and [K,N]. Bias is optional.
+A scalar, [N], [1,N], [M,1] or [M,N] bias can be added without expanding it.
+The same layouts work with explicit matrix-plus-bias `add`. Softmax subtracts
+the maximum of each slice before exponentiation.
+
+Adjacent `linear` with bias followed by `relu`, or `matmul` followed by bias
+`add` and `relu`, can execute in a single dispatch. Intermediate handles are
+still readable. Check `linear_relu_fusions` in GPU metrics. The inference
+example uses one fused dispatch followed by one Softmax dispatch.
+Compare two GPU builds with
+`python3 benchmarks/gpu_nn.py /path/to/earlier-host`. The benchmark reports
+CLI wall times including input and output files, full tensor differences and
+the maximum deviation of Softmax row sums from one.
+
+For image tensors, run `./reason run benchmarks/gpu_spatial.rsn --device gpu --json`.
+The f32 kernels support NCHW `conv2d` with OIHW weights, optional [C_out]
+bias, groups, stride, padding and dilation. A following `relu` in the same
+batch can share the convolution dispatch, including bias addition. The
+pre-activation remains readable. Check `conv_relu_fusions` in GPU metrics.
+`max_pool2d` ignores padding and `avg_pool2d` honors `count_include_pad`.
+`transpose` swaps two axes, including negative axes, at any supported rank.
+Run `python3 benchmarks/gpu_spatial.py /path/to/phase4-host` to compare
+CLI wall times and check all outputs against both hosts' reference results
+(Phase 4 with GPU enabled and the current CPU path).
+
+The tiled Conv2D path shares an 18×18 input patch across a 16×16 output
+tile and four output channels. It supports 3×3 filters, unit stride and
+dilation, one group, output height and width of at least eight, and a
+multiple of four output channels. Other supported shapes and oversized
+tile grids use the general GPU kernel. Check `tiled_convolutions` to see
+how often the tiled path ran.
+
+Run `./reason run benchmarks/gpu_training.rsn --device gpu --json` for a
+five-step training example. For a resident scalar loss, `tensor.grad` can
+run a reverse pass in one GPU submission. Supported f32 paths include
+Conv2D, pooling, Transpose, reshape, flatten, Linear, MatMul, Softmax,
+ReLU, log, negate, add, subtract, multiply, sum and mean. Use
+`tensor.mean(tensor.multiply(error, error))` for mean squared error.
+An unsupported operation on the loss path, a disconnected target or a
+reverse graph that exceeds the device budget selects the CPU backward
+pass. The runtime releases saved activations when no live Tensor needs
+their graph.
+
+For equal-shaped f32 parameters and resident f32 gradients, use
+`let step = optimizer.sgd(w, gradients[0], 0.01)` followed by
+`w = tensor.parameter(tensor.cast(step, "f32"))`. SGD computes in f32
+and exposes the usual f64 result type, so the cast can reuse the buffer.
+Momentum, Adam and AdamW use the same storage convention. Start velocity
+and moments with equal-shaped f32 zeros. Compute the parameter update
+using the previous state, then update the state with `momentum_velocity`
+or `adam_moment1` and `adam_moment2`. Keep these assignments immediately
+after `tensor.grad`, before casts, CPU consumers or control flow, to share
+one GPU submission. See [the AdamW example](../benchmarks/gpu_adam.rsn).
+Check `backward_passes`, `optimizer_steps` and `backward_update_batches`
+for reverse passes, parameter updates and combined submissions.
+`readbacks` counts Tensor transfers. Batch status checks still synchronize
+with the host.
+
+Two common loss expressions fuse within a batch.
+
+- For MSE, subtract two equal-shaped f32 tensors, multiply the residual
+  by itself and take the mean over all elements. The first reduction
+  stage runs with subtraction and squaring. See `mse_fusions`.
+- For cross-entropy, use last-axis Softmax, log, multiplication by dense
+  labels of the same shape and a last-axis sum. These four steps share a
+  dispatch. Negate the row sums and take their mean for the batch loss.
+  Fused log probabilities use shifted logits to stay finite when the
+  corresponding probability rounds to zero. See `cross_entropy_fusions`.
+
+Set `REASONSCRIPT_GPU_MIXED=1` for native f16 arithmetic in
+MatMul, Linear and Conv2D, including their reverse products, on devices
+with `SHADER_F16`. Accumulation, master weights, optimizer state and
+reductions stay FP32. Public Tensor dtypes are unchanged. Check
+`native_fp16`. Other devices retain packed binary16 inputs with FP32
+arithmetic and report `fp16_packs`. Small values can round to zero and
+products can overflow the FP16 range. FP32 remains the default.
+
+On Apple M-series Metal adapters, mixed precision selects a kernel from
+the shape and work size. Standalone matrix products and adjoints use SIMD
+groups for M and N divisible by 32 and at least 64, K divisible by eight
+and M×N×K at least 128³. Smaller or irregular products use register or
+shared-memory tiles. Set `REASONSCRIPT_GPU_SIMD=0` to disable SIMD or
+`REASONSCRIPT_GPU_SIMD=1` to allow aligned smaller tiles and FP32 matrix
+products. Alignment, dispatch limits and device support still apply.
+
+For ungrouped mixed-precision Conv2D, the SIMD forward path treats the
+weights as a matrix with one row per output channel. It requires the
+output channel count and output plane area to be multiples of 32 and
+the flattened input patch length to be a multiple of eight. Automatic
+selection requires at least 128 output positions per plane and 32
+elements per patch. A 1×1 unit-stride convolution without padding uses
+the input directly. Other eligible shapes use implicit GEMM. Each SIMD
+group constructs an eight-row strip in local memory without allocating
+a full patch matrix. The input and weight gradients use FP32 SIMD
+matrices when the input channels and input plane area are also divisible
+by 32. The weight gradient can read a saved FP16 activation directly.
+The upstream gradient stays FP32. For a 3×3 kernel with unit stride,
+unit dilation and one pixel of padding, the forward kernel specializes
+the patch indexing. With `REASONSCRIPT_GPU_ACTIVATIONS_F16=1` and width
+divisible by eight, eligible 3×3 weight gradients also load neighboring
+half activations together and transpose the strip during the SIMD load.
+The timestamp profile calls this kernel `simd_dw_half_3x3`. Inspect `conv_3x3`, `simd_conv_gradients` and
+`conv_half_gradients`. Unsupported shapes retain the WGSL kernels.
+
+Set `REASONSCRIPT_GPU_AUTOTUNE=1` for repeated convolutions. On first
+use of each eligible implicit or gradient shape the runtime benchmarks
+16×16 and 32×32 tiles on separate buffers. It compares three GPU
+timestamp samples per candidate after warm-up in one submission, adding
+one synchronization per shape. The device retains up to 64 choices.
+Set `REASONSCRIPT_GPU_TUNE_DIR` to an absolute writable directory to
+reuse them across processes. The cache contains dimensions and tile
+indices keyed by adapter and kernel source. Missing or invalid records
+trigger fresh measurements. Without a writable directory, choices
+remain in memory. Check `autotune_disk_hits` for cross-process reuse.
+The default is 32×32, also used when probes need more than 32 MiB or
+the smaller tile exceeds dispatch limits. Check `autotune_shapes` and
+`conv_tiles_16`.
+SIMD uses FP16 inputs with FP32 accumulation, so rounding can differ
+from scalar half multiplication. Measure with
+`python3 benchmarks/gpu_conv_simd.py /path/to/phase12-host`.
+
+The runtime caches conversions of immutable, in-range uploads used by
+mixed SIMD operations, up to 32 MiB. Dropping the last source handle
+releases its conversion. Computed weights and speculative updates bypass
+the cache. Inspect `pack_cache_hits`, `pack_cache_bytes` and `fp16_packs`.
+Use `REASONSCRIPT_GPU_PACK_CACHE=0` to disable conversion caching.
+
+With native mixed precision, set `REASONSCRIPT_GPU_ACTIVATIONS_F16=1`
+to store ReLU, MaxPool2D and AvgPool2D outputs in binary16 on the GPU.
+This opt-in path can change rounding, fusion and overflow behavior.
+Compatible consumers read packed values directly. Other kernels widen
+their operands in GPU scratch space. Reading the tensor returns its
+rounded values. `activation_saved_bytes` is the cumulative reduction
+in output allocations, not a peak measurement.
+
+Native FP16 training scales the loss gradient by 1024 initially and
+unscales requested gradients before an optimizer can consume them. The
+scale doubles after 32 successful passes, up to 32768. A non-finite
+backward result halves the scale and retries from the original inputs
+and state. Persistent failures at 1/256, forward errors and optimizer
+errors propagate as diagnostics. See `loss_scale`, `scale_growths` and
+`scale_retries`.
+
+For resident mini-batches, load a dataset once with `tensor.load` before
+the loop. Use `tensor.narrow(samples, 0, start, length)` for an in-bounds
+contiguous range or `tensor.gather(samples, ids, 0)` with i32 or i64
+indices for reordered rows. Repeat with the same range or ids for labels.
+File decoding and index validation run on the CPU. The first GPU selection
+uploads the dataset, and subsequent batches read its resident buffer.
+This path supports untracked f32 datasets. Automatic placement selects it
+from 65,536 dataset elements or for resident inputs. See `loader_batches`
+and [the mini-batch example](../benchmarks/gpu_loader.rsn).
+With native mixed precision, `REASONSCRIPT_GPU_STORAGE_F16=1` stores
+host-backed f32 datasets in packed binary16 on first row selection.
+Rows expand to f32 during selection. Existing full-precision GPU inputs
+keep their storage. The host copy stays unchanged. Check
+`fp16_storage_bytes` for the current packed allocation including padding.
+
+The GPU keeps up to 16 execution plans. Graph uniforms, scratch buffers,
+private binding storage and the idle buffer pool share one 64 MiB
+budget. Set `REASONSCRIPT_GPU_CACHE_MIB` to an integer from 0 to 256
+before starting the worker. Zero disables retention and compiled replay.
+Inspect `cache_total_bytes`, `cache_budget_bytes` and `memory_evictions`.
+As live storage grows the runtime reclaims idle buffers and retires old
+plans. These counters cover managed buffers and exclude Metal driver
+allocations. Plans on one queue share same-size
+scratch buffers across replays. Each plan keeps distinct simultaneous
+slots, and `graph_bytes` counts each retained allocation once. Matching batches reuse pipelines,
+dispatch geometry, logical binding slots and uniform buffers. Replay binds
+current tensors, updates changed uniforms and combines dispatches into a
+single compute pass outside profiling. See `graph_captures`, `graph_replays`,
+`graph_bytes` and `merged_passes` (pass boundaries removed).
+Set `REASONSCRIPT_GPU_GRAPH=0` to disable reuse.
+
+The graph planner computes first definitions and last uses across each
+recorded batch. It shares equal-sized allocations between disjoint
+intervals, reserving inputs, observable results and saved tensors. Fusion
+boundaries keep all operands of a dispatch live together.
+`planned_reuse_bytes` counts cumulative bytes reassigned by the planner.
+
+For WGSL matrix products with both output dimensions at least 32
+and divisible by four, FP32 and native mixed precision use a 4×4 register
+tile per invocation. Other shapes use the guarded shared-memory kernel.
+Reverse matrix products read transposed operands directly. The reverse
+tape reuses expired temporary buffers with matching sizes. Check
+`reverse_reuses` and `peak_resident_bytes` for temporary reuse and peak
+live tensor storage. The peak excludes pooled storage and graph caches.
+
+The VM queues forward, reverse and update work in dependency order. It
+can overlap subsequent loop bookkeeping and recording with submitted
+work, draining at bounded intervals and before host access.
+In native mixed precision the GPU checks status flags and adjusts the
+scale on the queue. Check `scale_decisions`. Mixed mode keeps up to four steps
+for recovery. An overflow retries the
+failed reverse pass and replays dependent speculative work in order.
+Private workspaces return to the pool after encoding. The next backward
+pass also releases saved activations whose last VM reference has expired. A retry
+reconstructs them from the recorded operations and live dependencies.
+`recovery_released_bytes` counts these releases cumulatively. Disable
+pipelining to further reduce retention.
+Check `pipelined_steps`, `async_submissions` and `synchronizations`.
+Set `REASONSCRIPT_GPU_PIPELINE=0` to wait at step boundaries while
+retaining asynchronous forward submission. Profiling or
+`REASONSCRIPT_GPU_ASYNC=0` uses synchronous submission.
+
+Run `python3 benchmarks/gpu_execution.py /path/to/phase12-host --ablation`
+to compare training and isolate graph reuse, asynchronous execution and
+step pipelining. Add `--width 256 --batch 256 --storage` to exercise
+SIMD-group training and the optional packed dataset path. Use `python3 benchmarks/gpu_matmul.py /path/to/phase12-host`
+for 512×512 GPU dispatch timings and elementwise accuracy comparisons.
+
+Set `REASONSCRIPT_GPU_TIMING=1` to record GPU timestamp pairs around
+individual compute passes. Each pass dispatches one kernel. In
+`runtime_result.runtime_metrics.gpu`, `kernel_ns` groups nanosecond
+samples by kernel and `timing_dropped` counts missing or invalid pairs.
+`kernel_ns` is null when disabled or unsupported. Use untimed runs for
+wall-clock comparisons. On Unix GPU hosts with timestamps, `gpu.profile`
+reports VM elapsed time (`wall_ns`), VM thread CPU time (`cpu_thread_ns`),
+the sum of valid kernel samples (`gpu_compute_ns`) and explicit GPU waits
+(`gpu_wait_ns`). These intervals can overlap. CPU time excludes worker
+threads and GPU timestamps exclude transfers. Timing separates dispatches
+into passes and can change execution cost. Run
+`python3 benchmarks/gpu_optimizers.py /path/to/phase6-host` to compare
+both precision modes with an earlier host and CPU reference, with
+profiling in separate runs.
+
+Automatic placement keeps supported operations on GPU for resident inputs.
+For host inputs, standalone ReLU stays on CPU. Addition, subtraction, multiplication,
+Softmax and reductions use GPU at 65,536 elements or more. Matrix products
+and Linear use GPU with at least 1,024³ multiply-adds and at least 16
+output rows and columns. Convolution uses GPU from 262,144 multiply-adds
+based on output size and kernel size per group. Pooling and transpose use
+GPU from 65,536 input elements. These are initial
+heuristics. The adapter is initialized on demand. If unavailable, or if a
+dispatch would exceed the workgroup limit or the per-VM 512 MiB resident
+Tensor budget, automatic mode uses the CPU. Forced mode reports
+`RT-GPU-001` for initialization failures and `RT-GPU-002` for resource
+limits or readback failures.
+
+Input buffers are cached by handle. GPU results remain on device until
+a CPU consumer needs their values. Inspection of shape, rank, size and
+dtype avoids readback. Buffers follow handle, command and gradient tape
+lifetimes. After the last reference is released, the device can reuse
+same-size Tensor storage. The pool retains up to 64 buffers within the
+shared cache budget and the 512 MiB residency budget. Inspect `buffer_pool_hits`,
+`buffer_pool_misses` and `pooled_bytes` for reuse, allocations and idle
+storage. Live Tensor bytes are reported separately.
+
+Consecutive simple Tensor assignments can share a batch of up to 32 logical
+operations. The VM submits pending work before CPU consumers, side effects
+and control flow. Each batch checks the first non-finite index per logical
+operation in program order for `TSF-010`. Adjacent dependent pairs of `add`
+and `multiply` can share one dispatch while preserving both outputs.
+Large reductions may require multiple dispatches in the same batch.
+
+In GPU metrics, `operations` counts logical operations, `fused_pairs` counts
+merged pairs, `reductions` counts GPU reductions and `dispatches` counts
+kernel launches. `synchronizations` counts one status wait per batch plus
+one wait per Tensor readback. To measure end-to-end performance and compare
+saved outputs against a GPU host from before batching, run
+`python3 benchmarks/gpu_batch.py /path/to/earlier-host`.
+
+To compare a saved earlier GPU host against the current release build, run
+`python3 benchmarks/gpu_residency.py /path/to/earlier-host`. Add `--constant`
+to measure a 13-operation chain without random input generation. The script
+checks all saved f32 values and reports median CLI wall time including I/O.
+
+Compare the existing CPU kernels with synchronized GPU operations using
+
+```sh
+cargo run --release --manifest-path ReasonRuntime/Cargo.toml -p reasonscript-tensor-gpu --example compare
+```
+
+The benchmark reports initialization separately, then the median of seven
+warm runs including GPU conversion and transfers. Errors use the CPU f64
+result for the same f32 inputs. `f32_match` counts matches after rounding
+the reference to f32. Times exclude CLI startup and VM bookkeeping.
+
 ## Optimizer
 
-Optimizer calls are pure functions that return a new, untracked Tensor. The
+Optimizer updates are pure functions that return a new, untracked Tensor. The
 caller owns the state Tensor and positive integer step counter.
 
 ```text
+optimizer.training_stream(current_path, next_path) -> Tensor
+optimizer.training_batch_norm(images, gamma, beta, epsilon) -> Tensor
+optimizer.training_dropout(images, seed, stream, probability) -> Tensor
+optimizer.training_image(images, seed, stream, flip_probability, padding, mean, stddev) -> Tensor
+optimizer.running_stats(images, previous, decay) -> Tensor
+optimizer.inference_batch_norm(images, stats, gamma, beta, epsilon) -> Tensor
+optimizer.fold_batch_norm(weights, stats, gamma, beta, bias, epsilon) -> Tensor[]
+optimizer.learning_rate(completed, milestones, rates) -> float
+optimizer.save_best(packet, path, score, previous_best) -> float
+optimizer.training_shuffle(size, seed, stream) -> Tensor
+optimizer.training_uniform(size, seed, stream) -> Tensor
+optimizer.training_augment(images, seed, stream, flip_probability, noise) -> Tensor
+optimizer.training_checkpoint(states, completed_step, metadata, order) -> Tensor
+optimizer.training_restore(packet) -> Tensor[]
+optimizer.training_keep(states, completed_step, metadata, order) -> int
+optimizer.training_resume() -> Tensor[]
+optimizer.adamw_checkpoint([weight, m, v, ...], completed_step) -> Tensor
+optimizer.adamw_restore(packet) -> Tensor[]
+optimizer.train_conv_adamw(samples, targets, parameter, steps, lr, beta1, beta2, eps, decay) -> Tensor
+optimizer.train_mse_sgd(samples, targets, parameter, steps, lr) -> Tensor
+optimizer.microbatch_size(samples, targets, parameter) -> int
+optimizer.accumulate(total, grad, weight)
 optimizer.sgd(param, grad, lr)
 optimizer.momentum_velocity(grad, velocity, momentum)
 optimizer.momentum(param, grad, velocity, lr, momentum)
@@ -79,6 +413,385 @@ optimizer.adamw(param, grad, m, v, step, lr, beta1, beta2, eps, weight_decay)
 ```
 
 All arguments are positional. There is no mutable optimizer-handle API.
+
+Use `optimizer.train_conv_adamw` for full-batch convolutional regression.
+It takes nonempty f32 samples [B,C,H,W], targets [B,O,H,W] and initial
+weights [O,C,K,K]. K is 1 or 3. Each step computes a bias-free, unit-stride
+convolution with same padding, ReLU, the mean squared error gradient and
+AdamW. Moments start at zero on every call. Steps range from 1 to 256
+with B×O×H×W×C×K²×steps at most 2³². Each beta is in [0,1), and epsilon
+must be positive. The returned f32 weights are independent of the inputs.
+
+On GPU, the host encodes all steps in a single command buffer. The queue
+executes the graph without intermediate host reads. Mixed mode uses FP32
+master weights and moments. Native mixed mode halves the loss scale on
+gradient overflow and doubles it every 32 successful steps up to 32768.
+An overflow blocks the failed update and all later updates in that
+submission. The runtime resumes at the failed step with the saved moments.
+Non-finite forward values or updates and overflow at the minimum scale
+fail the call. Inspect `cnn_steps`, `cnn_submissions` and `scale_retries`.
+See [the example](../benchmarks/gpu_cnn.rsn) and compare with
+`python3 benchmarks/gpu_cnn.py /path/to/phase12-host`.
+
+### Training a multilayer CNN and resuming AdamW
+
+Compose supported tensor operations directly in the loop. Keep the loss,
+`tensor.grad(loss, [a,b,...])` and the optimizer calls together. The GPU
+records the convolutional forward graph, reverse pass and updates as a
+single batch per step. Depth and branches follow the tensor dependencies.
+See [a residual CNN with pooling](../benchmarks/gpu_multilayer.rsn).
+With `--device gpu`, use a single loop
+body as in the example and increment the integer step by one up to a
+literal or an invariant local integer bound. The runtime compiles segments of up to 256 iterations
+(up to 128 GPU commands per iteration), alternating weights and moments
+between two buffer sets. A batch shape change or a new epoch stream starts
+another submission, including a single short batch at the end of an epoch. Use constant AdamW hyperparameters,
+update both moments in parameter order and wrap each new FP32 weight
+with `tensor.parameter`. Inspect `compiled_runs`, `compiled_steps`,
+`compiled_fallbacks` and `tensor_handles_created`. Tracing, branches within
+the loop, host reads or observing intermediate activations after the loop
+can keep execution in the VM. Set `REASONSCRIPT_GPU_COMPILE=0` to force
+that path.
+
+To vary batches inside a compiled loop, select rows
+along axis zero. Use separate assignments for sampling and slicing.
+For example, with ten input and label rows and a one-based step, use
+
+```rsn
+let order = optimizer.training_shuffle(10,157,step)
+let ids = tensor.narrow(order,0,((step-1)%5)*2,2)
+let batch = tensor.gather(samples,ids,0)
+let target = tensor.gather(labels,ids,0)
+let views = optimizer.training_augment(batch,221,step,0.5,0.03)
+```
+
+This draws a fresh permutation each step, so the same row can occur
+in successive batches. For a sequential pass, slice the samples and
+labels directly at the same offset. Start and length can use integer
+constants, invariant integers, the step, `+`, `-`, `*`, `%` and `math.min`.
+The compiler checks each window before submission. For
+`training_shuffle`, `training_uniform` and `training_augment` inside the
+loop, use the step or an integer arithmetic expression as the stream.
+Resume at the next step with the same dataset and seeds.
+See the [dynamic loader](../benchmarks/gpu_dynamic.rsn).
+
+For one permutation per epoch, use the zero-based first step of the epoch
+as its stream. With 3,823 examples, 59 batches of 64 and a final batch of
+47 cover every example exactly once.
+
+```rsn
+let order = optimizer.training_shuffle(3823,157,(step-1)-((step-1)%60))
+let ids = tensor.narrow(order,0,((step-1)%60)*64,math.min(64,3823-((step-1)%60)*64))
+```
+
+To train the [four-layer CNN](../benchmarks/gpu_epochs.rsn), download
+[UCI Optdigits by Alpaydin and Kaynak](https://archive.ics.uci.edu/dataset/80/optical+recognition+of+handwritten+digits)
+and keep the original ZIP. With NumPy installed, run
+`python3 benchmarks/gpu_epochs.py /path/to/phase17-host /path/to/digits.zip`.
+The benchmark uses the supplied training and test split, reports held-out
+mean squared error and correct classifications, and checks the checkpoint
+and scores after each epoch.
+
+For classification, see the [five-layer MNIST CNN](../benchmarks/gpu_mnist.rsn).
+For logits and labels shaped `[batch, classes, 1, 1]`, use the following loss.
+
+```rsn
+let probs = tensor.softmax(logits,1)
+let logs = tensor.log(probs)
+let terms = tensor.multiply(logs,targets)
+let sums = tensor.sum(terms,[1,2,3])
+let nll = tensor.negate(sums)
+let loss = tensor.mean(nll)
+```
+
+The compiled loop can combine the backward operations for up to 256
+contiguous classes when the intermediate gradients are private. Inspect
+`cross_entropy_fusions` and `cross_entropy_backward_fusions`.
+To check convergence, download the [Keras MNIST archive](https://storage.googleapis.com/tensorflow/tf-keras-datasets/mnist.npz).
+With NumPy installed, run
+`python3 benchmarks/gpu_mnist.py /path/to/phase18-host /path/to/mnist.npz --copies`.
+The benchmark removes two border pixels on each side, averages 2×2 blocks
+and trains on all 60,000 images in order at 12×12. It checks the AdamW
+checkpoint after each epoch and compares [FP32 inference](../benchmarks/gpu_mnist_eval.rsn)
+on all 10,000 test images with an independent NumPy FP64 forward pass.
+Only resident training requests including loads and checkpoint writes are timed.
+
+On a resident worker, repeat the same shapes, operations, segment length,
+sampling parameters and offsets to reuse the schedule. Each plan retains
+one schedule with up to 1 MiB of step uniforms within the graph budget.
+When only the starting AdamW step changes, compatible schedules refresh
+the correction tables in place (`schedule_rebases`). A sampler advancing
+with the step still requires the same starting step.
+If the budget permits, the runtime reuses bind groups with private storage.
+It skips input copies for identical live dataset buffers and for unchanged
+weights and moments returned by an even-length segment using the same bindings.
+The VM receives a separate snapshot at each boundary. Loading new tensors,
+even with identical shapes, refreshes the corresponding storage.
+Check `compiled_copy_bytes` for explicit input and output buffer copies and
+`dataset_reuse_bytes` and `state_reuse_bytes` for avoided copies. Set
+`REASONSCRIPT_GPU_RESIDENT_REUSE=0` to force input copies.
+For a repeated request on the same GPU worker, loading an unchanged
+FP32 tensor file in `native-fast` mode can reuse a graph input directly.
+The loader validates the file and its payload checksum on every request.
+The verified content, element count and device storage precision must match.
+Only immutable dataset inputs to row selection qualify. A live reader
+prevents a subsequent request from overwriting its data. Graph eviction
+also retires the dataset entry. The runtime conservatively charges live
+views against the resident limit. Inspect `dataset_view_hits` and
+`dataset_view_bytes` for avoided uploads. Use
+`REASONSCRIPT_GPU_DATASET_CACHE=0` to disable cross-request sharing.
+
+To compare full-resolution classifiers, use the Keras MNIST archive above
+and the [CIFAR-10 binary archive](https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz).
+With NumPy installed, run
+`python3 benchmarks/gpu_images.py /path/to/phase19-host /path/to/mnist.npz /path/to/cifar-10-binary.tar.gz`.
+This benchmark times repeated 25-step requests in both precisions, then
+continues mixed-precision training in 2,500-image shards. Every shard
+restores the preceding AdamW checkpoint, except for the initial shard.
+Epoch checks compare the saved state, test logits and an FP64 reference.
+Use `REASONSCRIPT_GPU_BIND_CACHE=0` to disable binding reuse alone.
+Inspect `compiled_cache_hits`, `bind_groups_created` and
+`bind_groups_reused`. Unix hosts report thread CPU time spent preparing
+the schedule and bindings in `compiled_prepare_ns` and encoding copies
+and dispatches in `compiled_encode_ns`. Both exclude IR recognition and
+GPU waits. Checkpoint creation stages resident weights and moments in
+a single readback for transfers up to 64 MiB.
+Set `REASONSCRIPT_GPU_SCHEDULE_CACHE=0` to measure preparation without
+schedule reuse. Compare runs with
+`python3 benchmarks/gpu_schedule.py /path/to/phase16-host`.
+
+Set `REASONSCRIPT_GPU_FUSE_DW=1` to combine eligible private convolution
+weight gradients with AdamW and moment updates on devices supporting ten
+storage bindings. Check `conv_adamw_fusions`. SIMD and shared gradients
+retain separate passes. The fused kernel separately rounds the variance
+used for the update and the variance stored for the next step. Rounding
+can still depend on the device and compiler. Keep this setting
+fixed across checkpoint and resume for reproducibility. Compare against
+a saved host with `python3 benchmarks/gpu_compiled.py /path/to/phase15-host`.
+
+For VM-controlled loops, host reads, unsupported operators and control
+flow can split a graph. Tensor and device memory limits still apply.
+Inspect `joined_training_graphs`, `graph_replays` and `optimizer_steps`.
+The default asynchronous path submits up to four joined steps together
+in FP32 and two in mixed precision. Each step keeps its own Adam correction,
+loader offsets and overflow flags. Status is mapped once per submission.
+Inspect `multi_step_submissions` and `async_submissions`. Set
+`REASONSCRIPT_GPU_STEPS=1` for individual submission or select 2 through 8
+for the FP32 group size. Mixed mode caps the group at two. Profiling,
+synchronous execution and disabled pipelining bypass grouping.
+
+At a completed step, save each weight followed by its updated first and
+second moments, in a fixed order. Give the program write access.
+
+```rsn
+let packet = optimizer.adamw_checkpoint([a,ma,va,b,mb,vb],step)
+tensor.save(packet,"cnn.rstensor",true)
+```
+
+Use read access to restore before the next forward pass.
+
+```rsn
+let saved = optimizer.adamw_restore(tensor.load("cnn.rstensor"))
+let step = tensor.scalar(saved[0]) + 1
+let a = tensor.parameter(saved[1])
+let ma = saved[2]
+let va = saved[3]
+let b = tensor.parameter(saved[4])
+let mb = saved[5]
+let vb = saved[6]
+```
+
+The checksummed f64 packet stores shapes, floating dtypes, values, the
+positive completed step (up to 2147483647), loss scale and growth counter.
+All three tensors per group must have equal shapes and the variance must
+be nonnegative. A malformed packet raises `OPT-006`. Restore also sets the
+active mixed GPU scale. For reproducibility, supply the same architecture,
+precision, hyperparameters, random seeds and data order. The packet omits
+the data cursor and RNG state. Run `python3 benchmarks/gpu_resume.py
+/path/to/phase13-host` to compare uninterrupted and resumed training.
+
+### Resuming a shuffled training loop
+
+Use [the GPU loader example](../benchmarks/gpu_sampling.rsn) to generate
+an i32 permutation for `tensor.gather`, uniform f32 samples in [0, 1)
+and augmented f32 NCHW images. Augmentation flips each image horizontally
+with the given probability, then adds independent uniform noise of the
+specified nonnegative amplitude per element. Set both arguments to zero
+for identity. These operations create untracked data. Use nonempty inputs
+and at most 2²⁴ output elements within device limits. Supply unsigned
+32-bit seed and stream values. Advance the stream for fresh samples and
+save it for replay. This counter sequence is separate from `tensor.random_*`.
+
+Use `training_checkpoint` to extend the AdamW packet with data order and
+the state of an explicit random stream. Save after advancing the cursor
+and stream to the **next** batch. The step is the last completed update.
+
+```rsn
+let meta = [epoch,cursor,rows,seed,stream]
+let weights = [a,ma,va,b,mb,vb]
+let state = optimizer.training_checkpoint(weights,step,meta,order)
+tensor.save(state,"train.rstensor",true)
+```
+
+`order` is a one-dimensional i32 or i64 permutation of 0 through N−1.
+Epoch and cursor start at zero. A cursor of N denotes an exhausted epoch.
+Batch size must be in 1 through N. All five integers must be exactly
+representable with at most 53 magnitude bits. ReasonScript random tensor
+calls take explicit seeds and stream indices. Use the restored seed and
+next stream for both shuffling and augmentation, advancing the stream
+after every call. Keep the same input dataset, model, optimizer settings,
+precision and stream consumption order. Dataset contents, independent
+random generators and external file positions are outside the packet.
+
+`optimizer.training_restore(tensor.load("train.rstensor"))` returns
+`[step,epoch,cursor,rows,seed,stream,order,a,ma,va,b,mb,vb,...]`.
+Read the first six scalar tensors with `tensor.scalar`. Wrap each weight
+with `tensor.parameter`. Use `adamw_restore` for older AdamW-only packets.
+
+For repeated requests to one private GPU worker, call
+`optimizer.training_resume()` at the start. It returns the same layout
+or a single zero step tensor when empty. Call
+`optimizer.training_keep(weights,step,meta,order)` after training.
+The last staged state replaces the previous state only on successful
+completion. The operation returns the completed step. Model and moment
+buffers stay on the GPU. Loader metadata stays in the worker. These two
+operations require `--device gpu --resident` without profiling (`OPT-007`).
+Use disk checkpoints for durability. See [the complete loop](../benchmarks/gpu_continue.rsn)
+and run `python3 benchmarks/gpu_continuation.py /path/to/phase14-host` to
+check disk and resident restart, failed requests, reset and Metal timings.
+
+### Streaming a training dataset
+
+Use one resident worker for all shards. For example, read the current
+image and label files and stage the following pair on the GPU.
+
+```rsn
+let images = optimizer.training_stream("train0.rstensor","train1.rstensor")
+let labels = optimizer.training_stream("labels0.rstensor","labels1.rstensor")
+```
+
+The next request uses those staged files as its current inputs.
+Pass an empty next path at the end of a stream. The same read permissions
+and relative paths apply as for `tensor.load`. The worker rechecks the
+current file digest before accepting a staged tensor. Changed files, failed
+prefetches and unsupported modes use the normal load path. Up to two
+FP32 files can be staged concurrently in native-fast mode. With
+`REASONSCRIPT_GPU_STORAGE_F16=1` and native mixed precision, workers
+also support FP16 files and pack FP32 inputs to FP16 for GPU gathers.
+Other operations retain the original decoded values. Reservations count toward the resident limit. Use
+`REASONSCRIPT_GPU_PREFETCH=0` to disable lookahead and inspect
+`prefetch_started`, `prefetch_hits` and `prefetch_reserved_bytes`.
+Use `training_resume` and `training_keep` to carry model and optimizer
+buffers between requests. Set the loop limit to the completed step plus
+the number of batches in the shard.
+
+For a ten-epoch full-resolution CIFAR-10 run with NumPy, use
+`python3 benchmarks/gpu_stream.py /path/to/phase20-host /path/to/current-host /path/to/cifar-10-binary.tar.gz`.
+The benchmark alternates two workers for the first epoch and verifies
+the checkpoint before continuing the current worker. It scores the full
+test split for every epoch and compares logits against CPU FP64 inference.
+
+### Training layers
+
+Both training layers record gradients. Use FP32 inputs. BatchNorm accepts
+a tensor of rank at least two, one-dimensional scale and shift tensors of
+length C on axis 1, and a finite positive epsilon. It uses the current
+batch population variance over all other axes. Update moving
+statistics explicitly as shown below. Dropout multiplies retained values by
+`1/(1-probability)` for a probability in [0, 1). Its backward pass reuses
+the same mask. Pass the step as the stream for a new mask each iteration.
+Omit Dropout for evaluation. See the [layer check](../benchmarks/gpu_layers.rsn)
+and [CNN with trainable scale and shift](../benchmarks/gpu_regularized.rsn).
+
+### Image augmentation, frozen BatchNorm and checkpoint selection
+
+For NCHW FP32 images use
+`optimizer.training_image(batch,42,step,0.5,4,0.48,0.25)`. Each image
+gets independent horizontal and vertical crop offsets in the inclusive
+range from −4 to 4. Missing pixels are zero. The horizontal flip follows
+the crop and is shared across channels, as are the offsets. The last
+two arguments specify a scalar mean and positive standard deviation
+for all channels. Padding is an integer from zero through the smaller
+spatial dimension. For evaluation set both padding and flip probability
+to zero. This loader operation has no input gradient.
+
+Keep moving statistics in a separate FP32 tensor of shape [2,C]. The
+first row holds channel means and the second holds population variances.
+Use decay zero for the first observation, then choose a decay in [0,1].
+Each call returns decay times the previous state plus (1−decay) times
+the new observation. Update only from training data. Include the returned
+state in the checkpoint. The example uses a zero-moment triple for it.
+
+```rsn
+let stats = optimizer.running_stats(features,previous,0.9)
+let y = optimizer.inference_batch_norm(features,stats,gamma,beta,0.00001)
+let pair = optimizer.fold_batch_norm(weights,stats,gamma,beta,bias,0.00001)
+let fused = tensor.conv2d(images,pair[0],pair[1],[1,1],[1,1],[1,1],1)
+```
+
+For frozen inference supply length-C scale, shift and bias vectors. Pass
+zero bias for bias-free convolutions. Folding computes OIHW weights and
+bias once on the host. Reuse both for GPU inference until the parameters
+or statistics change. These operations do not record gradients.
+
+```rsn
+let rate = optimizer.learning_rate(completed,[8100,11250],[0.0015,0.00045,0.00012])
+let best = optimizer.save_best(packet,"best.rstensor",accuracy,previous_best)
+```
+
+Milestones are strictly increasing positive counts of completed steps.
+Supply one more positive rate than milestones. A new rate applies when
+the completed count reaches its milestone. Split compiled loops at these
+boundaries and pass the invariant rate to AdamW. For a strictly larger
+score, `save_best` uses the same atomic overwrite and write permissions
+as `tensor.save`. Pass negative loss to minimize loss. Retain the returned
+maximum for the next comparison.
+
+Run `python3 benchmarks/gpu_cifar.py /path/to/host /path/to/cifar-10-binary.tar.gz best.rstensor --epochs 30`
+with a new output path and NumPy. The example trains on 45,000 images,
+updates moving statistics on 100 clean images after each shard, ranks
+checkpoints by accuracy on the other 5,000 training images and breaks
+ties by lower cross entropy. It tests the selected model on the separate
+10,000-image test split and compares fused logits to CPU FP64 inference.
+
+### Full-batch linear regression
+
+Use `optimizer.train_mse_sgd` for full-batch linear regression without
+bias. Supply nonempty f32 matrices X[M,K], Y[M,N] and W[K,N]. Each
+step subtracts `lr * 2/(M*N) * transpose(X) @ (X @ W - Y)` from the
+current weights. The result is a new f32 tensor. K is at most 256,
+M, N and steps are each in 1..65535, and M×K×N×steps cannot exceed 2³⁰.
+On GPU one workgroup per output column runs every step in FP32, including
+in mixed mode. Check `training_loop_steps`. General loops, other losses,
+and other optimizers retain VM control. See [the example](../benchmarks/gpu_loop.rsn)
+or run `python3 benchmarks/gpu_loop.py /path/to/phase12-host` on Apple silicon.
+
+Call `optimizer.microbatch_size(samples, targets, parameter)` at the start
+of each logical batch. It reads shapes without downloading tensors.
+On an active GPU, consecutive calls with the same row dimensions and
+parameter size use the intervening increase in peak live tensor bytes
+plus graph and conversion cache sizes. Over budget, the row count shrinks
+proportionally. At or below 75% usage it can grow up to twofold, subject
+to the shape estimate. Check `microbatch_rows` and `microbatch_adjustments`.
+A single call or CPU execution uses only the estimate. Samples
+and targets need matching nonempty leading axes. The estimate reserves
+eight parameter buffers and six input plus ten target buffers per row,
+all costed at four bytes per element. The default workspace budget is
+64 MiB, capped by the runtime residency limit and remaining space on an
+active GPU. Override it in bytes with `REASONSCRIPT_MICROBATCH_BYTES`.
+The result is at least one and at most the logical batch size. Partial
+batches of 32 or more round down to a multiple of 32. This heuristic
+cannot predict all intermediate allocations in an arbitrary model.
+Clamp the final slice to the remaining row count.
+
+For micro-batches, initialize a zero total per parameter at the start of
+each logical batch. Slice rows with `tensor.narrow`, compute gradients
+against unchanged weights, and use `optimizer.accumulate(total, grad, weight)`
+to return `total + weight * grad`. For mean losses, use the actual row
+count divided by the logical batch size, including a short last slice.
+For summed losses, use weight 1. Apply the optimizer and advance its
+state once per logical batch. On GPU the accumulator uses FP32 and
+consumes unscaled gradients. See [the complete example](../benchmarks/gpu_microbatch.rsn).
 
 ## Relation
 

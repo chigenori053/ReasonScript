@@ -1,0 +1,26 @@
+module MiniBatch {
+  calculation Train -> float {
+    let samples = tensor.random_normal([128, 16], 0.0, 0.5, 42, 0, "f32")
+    let labels = tensor.random_normal([128, 8], 0.0, 0.5, 42, 1, "f32")
+    let w = tensor.parameter(tensor.zeros([16, 8], "f32"))
+    let i = 0
+    let start = 0
+    while i < 64 {
+      let x = tensor.narrow(samples, 0, start, 32)
+      let y = tensor.narrow(labels, 0, start, 32)
+      let prediction = tensor.matmul(x, w)
+      let error = tensor.subtract(prediction, y)
+      let loss = tensor.mean(tensor.multiply(error, error))
+      let grad = tensor.grad(loss, [w])
+      let next = optimizer.sgd(w, grad[0], 0.05)
+      w = tensor.parameter(tensor.cast(next, "f32"))
+      start = (start + 32) % 128
+      i = i + 1
+    }
+    let ids = tensor.create([0, 37, 89, -1], "i32")
+    let test = tensor.gather(samples, ids, 0)
+    let expected = tensor.gather(labels, ids, 0)
+    let residual = tensor.subtract(tensor.matmul(test, w), expected)
+    result = tensor.scalar(tensor.mean(tensor.multiply(residual, residual)))
+  }
+}

@@ -1,0 +1,39 @@
+module ResidualCNN {
+  calculation Train -> float {
+    let x = tensor.random_normal([2, 8, 16, 16], 0.0, 0.25, 42, 1, "f32")
+    let y = tensor.random_normal([2, 8, 8, 8], 0.0, 0.1, 42, 2, "f32")
+    let a = tensor.parameter(tensor.random_normal([8,8,3,3],0.0,0.04,42,3,"f32"))
+    let b = tensor.parameter(tensor.random_normal([8,8,3,3],0.0,0.04,42,4,"f32"))
+    let ma = tensor.zeros([8,8,3,3],"f32")
+    let va = tensor.zeros([8,8,3,3],"f32")
+    let mb = tensor.zeros([8,8,3,3],"f32")
+    let vb = tensor.zeros([8,8,3,3],"f32")
+    let step = 1
+    while step <= 40 {
+      let z = tensor.conv2d(x,a,null,[1,1],[1,1],[1,1],1)
+      let h = tensor.relu(z)
+      let q = tensor.conv2d(h,b,null,[1,1],[1,1],[1,1],1)
+      let skip = tensor.add(q,h)
+      let pooled = tensor.avg_pool2d(skip,[2,2],[2,2],[0,0])
+      let error = tensor.subtract(pooled,y)
+      let loss = tensor.mean(tensor.multiply(error,error))
+      let g = tensor.grad(loss,[a,b])
+      let na = optimizer.adamw(a,g[0],ma,va,step,0.001,0.9,0.999,0.00001,0.01)
+      let nb = optimizer.adamw(b,g[1],mb,vb,step,0.001,0.9,0.999,0.00001,0.01)
+      ma = optimizer.adam_moment1(g[0],ma,0.9)
+      va = optimizer.adam_moment2(g[0],va,0.999)
+      mb = optimizer.adam_moment1(g[1],mb,0.9)
+      vb = optimizer.adam_moment2(g[1],vb,0.999)
+      a = tensor.parameter(tensor.cast(na,"f32"))
+      b = tensor.parameter(tensor.cast(nb,"f32"))
+      step = step + 1
+    }
+    let state = optimizer.adamw_checkpoint([a,ma,va,b,mb,vb],step-1)
+    tensor.save(state,"cnn.rstensor",true)
+    let hidden = tensor.relu(tensor.conv2d(x,a,null,[1,1],[1,1],[1,1],1))
+    let output = tensor.conv2d(hidden,b,null,[1,1],[1,1],[1,1],1)
+    let final = tensor.avg_pool2d(tensor.add(output,hidden),[2,2],[2,2],[0,0])
+    let residual = tensor.subtract(final,y)
+    result = tensor.scalar(tensor.mean(tensor.multiply(residual,residual)))
+  }
+}

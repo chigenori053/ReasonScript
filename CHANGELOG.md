@@ -1,5 +1,129 @@
 # Changelog
 
+## Unreleased
+
+- Vectorize convolution weight gradients for packed FP16 inputs and
+  prefetch packed training shards asynchronously.
+- Add seeded crop, flip and normalization, explicit BatchNorm moving
+  statistics, frozen inference and Conv2D folding. Support milestone
+  learning rates, invariant rates in compiled AdamW loops and conditional
+  checkpoint saves based on validation scores.
+
+- Stream FP32 training shards with bounded GPU prefetch and compile loops
+  whose upper bound is an invariant local. Keep AdamW weights and moments
+  resident while moving across shards.
+- Add differentiable training BatchNorm and seeded inverted Dropout to
+  the optimizer namespace. Fuse permutation windows with paired gathers
+  and interleave FP16 convolution input gradients across channels.
+
+- Share verified dataset storage with cached GPU training graphs across
+  requests. Combine paired gathers, vectorize small FP16 convolutions and
+  read packed activations directly during backpropagation.
+- Add a full-resolution MNIST and CIFAR-10 classification benchmark.
+
+- Compile CNN classification loops with cross-entropy gradients. Reuse
+  resident datasets and AdamW state across compatible epochs, refresh
+  step corrections in place and precompute command binding choices.
+- Add a five-layer MNIST benchmark with held-out FP64 reference scoring.
+
+- Compile CNN training across changing row windows and epoch boundaries.
+  Reuse GPU bind groups on resident workers, batch AdamW checkpoint reads
+  and specialize the unit-stride 3×3 convolution input gradient.
+- Share one configurable memory budget between the GPU graph cache and
+  buffer pool. Report binding reuse, command encoding time and evictions.
+
+- Report the scope of the native host's unsafe-code check and GPU exceptions.
+
+- Compile step-dependent sampling, row windows and augmentation inside
+  GPU CNN training loops. Reuse schedules and step uniforms across
+  resident requests and expose preparation CPU time.
+- Recycle private activations before AdamW updates and align fused
+  second-moment rounding with the separate Metal kernels.
+
+- Compile eligible fixed-input CNN training loops into one GPU submission.
+  Enable fused convolution weight gradients and AdamW with
+  `REASONSCRIPT_GPU_FUSE_DW=1`.
+- Add seeded `optimizer.training_shuffle`, `optimizer.training_uniform`
+  and `optimizer.training_augment` on CPU and GPU.
+- Separate VM thread CPU time, GPU kernel samples and GPU waits in Unix
+  GPU profiles.
+
+- Submit multiple CNN training steps per GPU command buffer, reclaim
+  expired recovery storage and specialize packed 3×3 weight gradients.
+- Save AdamW, loader and explicit random stream state together with
+  `optimizer.training_checkpoint` and `optimizer.training_restore`.
+- Keep GPU models across successful worker requests with
+  `optimizer.training_keep` and `optimizer.training_resume`. Send `reset`
+  to clear a resident worker.
+
+- Batch multilayer CNN forward, reverse and optimizer work together.
+  Retry mixed-precision convolution training after gradient overflow.
+- Save and resume AdamW weights, moments, step and dynamic loss scale with
+  `optimizer.adamw_checkpoint` and `optimizer.adamw_restore`.
+- Reuse the GPU across `reason run --resident` requests and cache compiled
+  standalone calculations with `REASONSCRIPT_IR_CACHE_DIR`.
+
+- Add `optimizer.train_conv_adamw` for full-batch Conv2D, ReLU and MSE
+  training with AdamW and a single GPU submission.
+- Specialize 3×3 Metal forward convolution, consume FP16 activations in
+  SIMD weight gradients and support persistent convolution tile choices.
+- Defer GPU pipeline creation and add `reason run --runtime-only` for
+  compact standalone calculation output.
+
+- Add `optimizer.train_mse_sgd` for full-batch linear regression and
+  adapt micro-batch sizes to measured GPU memory use between calls.
+- Use implicit GEMM and SIMD-group convolution gradients on eligible
+  Metal devices, share graph scratch buffers and offer opt-in tile timing.
+
+- Add `optimizer.microbatch_size(samples, targets, parameter)` to choose
+  a row count from the workspace budget and tensor shapes.
+- Select Metal SIMD-group kernels for eligible Conv2D and matrix products.
+  Cache immutable FP16 operands, support optional packed ReLU and pooling
+  outputs and release temporary gradient storage before retry decisions.
+
+- Add `optimizer.accumulate(total, grad, weight)` for weighted micro-batch
+  gradients and include it in the runtime manifest.
+- Support opt-in FP16 storage for f32 tensor files and resident datasets.
+  Add Apple Metal SIMD-group matrix products, GPU loss-scale decisions,
+  mixed-precision step replay and graph-wide temporary storage reuse.
+
+- Accelerate aligned FP32 and native FP16 matrix products with register
+  tiles. Reuse reverse temporaries, read transposed operands directly and
+  merge graph replay passes. Pipeline GPU training steps by default with
+  `REASONSCRIPT_GPU_PIPELINE=0` available for step-by-step synchronization.
+
+- Upgrade the optional GPU backend to wgpu 27. Add native FP16 products
+  and dynamic loss scaling, cached execution graphs, resident mini-batches
+  through narrow and gather, and asynchronous forward submission.
+
+- Run Momentum, Adam, AdamW and their state updates on GPU. Batch
+  backpropagation with updates, fuse common MSE and cross-entropy
+  expressions and add opt-in packed FP16 inputs and GPU kernel timings.
+
+- Tile common 3×3 GPU convolutions and run supported f32 reverse passes
+  and SGD updates on device. Reuse resident Tensor storage across training
+  steps and report tiled convolution, backward pass and update counts.
+- Release unreachable autograd branches in the native VM on CPU and GPU
+  so obsolete training steps no longer exhaust the live Tensor limit.
+
+- Accelerate f32 Conv2D, MaxPool2D, AvgPool2D and Transpose on GPU.
+  Fuse Conv2D with optional channel bias and ReLU, reuse released Tensor
+  buffers and expose fusion and buffer pool metrics.
+
+- Accelerate f32 ReLU, Linear and Softmax on GPU and fuse matrix product,
+  bias addition and ReLU. Expose the fusion count in GPU metrics.
+- Support ReLU gradients in the native backward pass and sum Linear bias
+  gradients over the broadcast dimensions.
+
+- Batch GPU Tensor commands, fuse dependent elementwise pairs and accelerate
+  f32 sum and mean reductions. GPU reductions can differ from CPU rounding.
+
+- Keep intermediate f32 Tensor results on the GPU and add automatic CPU/GPU
+  selection with `reason run --device auto` and transfer metrics.
+
+- Add opt-in GPU acceleration for native-fast f32 Tensor addition, multiplication
+  and matrix products, with adapter metrics and a CPU comparison benchmark.
+
 ## [0.5.6.10] - 2026-10-31
 
 - Consolidate native argument evaluation while preserving order, Tensor roots,

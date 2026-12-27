@@ -1,0 +1,10 @@
+module GpuExample {
+  calculation GpuTensor -> float {
+    let a = tensor.create([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], "f32")
+    let b = tensor.create([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], "f32")
+    let product = tensor.matmul(a, b)
+    let doubled = tensor.add(product, product)
+    let squared = tensor.multiply(doubled, doubled)
+    result = tensor.scalar(tensor.sum(squared))
+  }
+}

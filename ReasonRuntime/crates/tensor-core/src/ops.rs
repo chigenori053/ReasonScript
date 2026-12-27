@@ -103,6 +103,14 @@ pub fn unary_parallel(
 }
 
 pub fn reshape(tensor: &TensorData, target: &[i64]) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
+    Ok((
+        reshape_shape(tensor.data.len(), target)?,
+        tensor.dtype,
+        tensor.data.clone(),
+    ))
+}
+
+pub fn reshape_shape(len: usize, target: &[i64]) -> Result<Vec<usize>> {
     let inferred_count = target.iter().filter(|&&value| value == -1).count();
     if inferred_count > 1 {
         return Err(TensorCoreError::new(
@@ -113,13 +121,13 @@ pub fn reshape(tensor: &TensorData, target: &[i64]) -> Result<(Vec<usize>, Dtype
     let mut resolved: Vec<usize> = Vec::with_capacity(target.len());
     if inferred_count == 1 {
         let known: i64 = target.iter().filter(|&&value| value != -1).product();
-        if known == 0 || tensor.data.len() as i64 % known != 0 {
+        if known == 0 || len as i64 % known != 0 {
             return Err(TensorCoreError::new(
                 "TSF-007",
                 "reshape element count mismatch",
             ));
         }
-        let inferred = tensor.data.len() as i64 / known;
+        let inferred = len as i64 / known;
         for &value in target {
             resolved.push(if value == -1 {
                 inferred as usize
@@ -130,13 +138,13 @@ pub fn reshape(tensor: &TensorData, target: &[i64]) -> Result<(Vec<usize>, Dtype
     } else {
         resolved = target.iter().map(|&value| value as usize).collect();
     }
-    if product(&resolved) != tensor.data.len() {
+    if product(&resolved) != len {
         return Err(TensorCoreError::new(
             "TSF-007",
             "reshape element count mismatch",
         ));
     }
-    Ok((resolved, tensor.dtype, tensor.data.clone()))
+    Ok(resolved)
 }
 
 pub fn transpose(
@@ -446,16 +454,40 @@ fn nonnegative_pair(values: &[i64], label: &str, code: &str) -> Result<(usize, u
     Ok((values[0] as usize, values[1] as usize))
 }
 
-pub fn conv2d(
-    source: &TensorData,
-    kernel: &TensorData,
-    bias: Option<&TensorData>,
+fn window_extent(
+    input: usize,
+    kernel: usize,
+    pad: usize,
+    stride: usize,
+    dilation: usize,
+    code: &str,
+    op: &str,
+) -> Result<usize> {
+    let padded = input as u128 + 2 * pad as u128;
+    let effective = (kernel - 1) as u128 * dilation as u128 + 1;
+    if padded < effective {
+        return Err(TensorCoreError::new(
+            code,
+            format!("{op} output shape is empty"),
+        ));
+    }
+    let output = (padded - effective) / stride as u128 + 1;
+    if padded > i64::MAX as u128 || output > usize::MAX as u128 {
+        return Err(TensorCoreError::new(code, format!("{op} shape overflow")));
+    }
+    Ok(output as usize)
+}
+
+pub fn conv2d_shape(
+    source: &[usize],
+    kernel: &[usize],
+    bias: Option<&[usize]>,
     stride: &[i64],
     padding: &[i64],
     dilation: &[i64],
     groups: i64,
-) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
-    if source.shape.len() != 4 || kernel.shape.len() != 4 {
+) -> Result<[usize; 4]> {
+    if source.len() != 4 || kernel.len() != 4 {
         return Err(TensorCoreError::new(
             "TSF-024",
             "conv2d requires NCHW input and OIHW weight",
@@ -464,18 +496,9 @@ pub fn conv2d(
     let (stride_h, stride_w) = positive_pair(stride, "conv2d stride", "TSF-024")?;
     let (dilation_h, dilation_w) = positive_pair(dilation, "conv2d dilation", "TSF-024")?;
     let (pad_h, pad_w) = nonnegative_pair(padding, "conv2d padding", "TSF-024")?;
-    let (batch, in_channels, in_h, in_w) = (
-        source.shape[0],
-        source.shape[1],
-        source.shape[2],
-        source.shape[3],
-    );
-    let (out_channels, kernel_channels, kernel_h, kernel_w) = (
-        kernel.shape[0],
-        kernel.shape[1],
-        kernel.shape[2],
-        kernel.shape[3],
-    );
+    let (batch, in_channels, in_h, in_w) = (source[0], source[1], source[2], source[3]);
+    let (out_channels, kernel_channels, kernel_h, kernel_w) =
+        (kernel[0], kernel[1], kernel[2], kernel[3]);
     if groups <= 0
         || in_channels % groups as usize != 0
         || out_channels % groups as usize != 0
@@ -486,24 +509,46 @@ pub fn conv2d(
             "invalid conv2d groups or channel dimensions",
         ));
     }
-    let effective_h = dilation_h * (kernel_h - 1) + 1;
-    let effective_w = dilation_w * (kernel_w - 1) + 1;
-    if in_h + 2 * pad_h < effective_h || in_w + 2 * pad_w < effective_w {
-        return Err(TensorCoreError::new(
-            "TSF-024",
-            "conv2d output shape is empty",
-        ));
-    }
-    let out_h = (in_h + 2 * pad_h - effective_h) / stride_h + 1;
-    let out_w = (in_w + 2 * pad_w - effective_w) / stride_w + 1;
+    let out_h = window_extent(
+        in_h, kernel_h, pad_h, stride_h, dilation_h, "TSF-024", "conv2d",
+    )?;
+    let out_w = window_extent(
+        in_w, kernel_w, pad_w, stride_w, dilation_w, "TSF-024", "conv2d",
+    )?;
     if let Some(bias) = bias {
-        if bias.shape != vec![out_channels] {
+        if bias != [out_channels] {
             return Err(TensorCoreError::new(
                 "TSF-024",
                 "conv2d bias must have shape [out_channels]",
             ));
         }
     }
+    Ok([batch, out_channels, out_h, out_w])
+}
+
+pub fn conv2d(
+    source: &TensorData,
+    kernel: &TensorData,
+    bias: Option<&TensorData>,
+    stride: &[i64],
+    padding: &[i64],
+    dilation: &[i64],
+    groups: i64,
+) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
+    let [batch, out_channels, out_h, out_w] = conv2d_shape(
+        &source.shape,
+        &kernel.shape,
+        bias.map(|v| v.shape.as_slice()),
+        stride,
+        padding,
+        dilation,
+        groups,
+    )?;
+    let (in_h, in_w) = (source.shape[2], source.shape[3]);
+    let (kernel_channels, kernel_h, kernel_w) = (kernel.shape[1], kernel.shape[2], kernel.shape[3]);
+    let (stride_h, stride_w) = (stride[0], stride[1]);
+    let (pad_h, pad_w) = (padding[0], padding[1]);
+    let (dilation_h, dilation_w) = (dilation[0], dilation[1]);
     let dtype = promote(source.dtype, kernel.dtype);
     if !matches!(dtype, Dtype::F32 | Dtype::F64) {
         return Err(TensorCoreError::new(
@@ -522,14 +567,14 @@ pub fn conv2d(
                     for local_channel in 0..kernel_channels {
                         let in_channel = group * kernel_channels + local_channel;
                         for kernel_y in 0..kernel_h {
-                            let input_y = out_y as i64 * stride_h as i64 - pad_h as i64
-                                + kernel_y as i64 * dilation_h as i64;
+                            let input_y =
+                                out_y as i64 * stride_h - pad_h + kernel_y as i64 * dilation_h;
                             if input_y < 0 || input_y >= in_h as i64 {
                                 continue;
                             }
                             for kernel_x in 0..kernel_w {
-                                let input_x = out_x as i64 * stride_w as i64 - pad_w as i64
-                                    + kernel_x as i64 * dilation_w as i64;
+                                let input_x =
+                                    out_x as i64 * stride_w - pad_w + kernel_x as i64 * dilation_w;
                                 if input_x < 0 || input_x >= in_w as i64 {
                                     continue;
                                 }
@@ -551,15 +596,16 @@ pub fn conv2d(
     Ok((vec![batch, out_channels, out_h, out_w], dtype, data))
 }
 
-pub fn pool2d(
-    source: &TensorData,
+pub fn pool2d_shape(
+    source: &[usize],
+    dtype: Dtype,
     kernel: &[i64],
     stride: Option<&[i64]>,
     padding: &[i64],
     maximum: bool,
     count_include_pad: bool,
-) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
-    if source.shape.len() != 4 || !matches!(source.dtype, Dtype::F32 | Dtype::F64) {
+) -> Result<[usize; 4]> {
+    if source.len() != 4 || !matches!(dtype, Dtype::F32 | Dtype::F64) {
         return Err(TensorCoreError::new(
             "TSF-025",
             "pool2d requires floating-point NCHW input",
@@ -568,20 +614,41 @@ pub fn pool2d(
     let (kernel_h, kernel_w) = positive_pair(kernel, "pool2d kernel", "TSF-025")?;
     let (stride_h, stride_w) = positive_pair(stride.unwrap_or(kernel), "pool2d stride", "TSF-025")?;
     let (pad_h, pad_w) = nonnegative_pair(padding, "pool2d padding", "TSF-025")?;
-    let (batch, channels, in_h, in_w) = (
-        source.shape[0],
-        source.shape[1],
-        source.shape[2],
-        source.shape[3],
-    );
-    if in_h + 2 * pad_h < kernel_h || in_w + 2 * pad_w < kernel_w {
+    let (batch, channels, in_h, in_w) = (source[0], source[1], source[2], source[3]);
+    let out_h = window_extent(in_h, kernel_h, pad_h, stride_h, 1, "TSF-025", "pool2d")?;
+    let out_w = window_extent(in_w, kernel_w, pad_w, stride_w, 1, "TSF-025", "pool2d")?;
+    // A first window entirely inside the padding has no valid samples.
+    if (maximum || !count_include_pad) && (kernel_h <= pad_h || kernel_w <= pad_w) {
         return Err(TensorCoreError::new(
             "TSF-025",
-            "pool2d output shape is empty",
+            "pool2d window has no values",
         ));
     }
-    let out_h = (in_h + 2 * pad_h - kernel_h) / stride_h + 1;
-    let out_w = (in_w + 2 * pad_w - kernel_w) / stride_w + 1;
+    Ok([batch, channels, out_h, out_w])
+}
+
+pub fn pool2d(
+    source: &TensorData,
+    kernel: &[i64],
+    stride: Option<&[i64]>,
+    padding: &[i64],
+    maximum: bool,
+    count_include_pad: bool,
+) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
+    let [batch, channels, out_h, out_w] = pool2d_shape(
+        &source.shape,
+        source.dtype,
+        kernel,
+        stride,
+        padding,
+        maximum,
+        count_include_pad,
+    )?;
+    let (in_h, in_w) = (source.shape[2], source.shape[3]);
+    let stride = stride.unwrap_or(kernel);
+    let (stride_h, stride_w) = (stride[0], stride[1]);
+    let (pad_h, pad_w) = (padding[0], padding[1]);
+    let (kernel_h, kernel_w) = (kernel[0] as usize, kernel[1] as usize);
     let mut data = Vec::with_capacity(batch * channels * out_h * out_w);
     for n in 0..batch {
         for channel in 0..channels {
@@ -589,11 +656,9 @@ pub fn pool2d(
                 for out_x in 0..out_w {
                     let mut values = Vec::new();
                     for kernel_y in 0..kernel_h {
-                        let input_y =
-                            out_y as i64 * stride_h as i64 - pad_h as i64 + kernel_y as i64;
+                        let input_y = out_y as i64 * stride_h - pad_h + kernel_y as i64;
                         for kernel_x in 0..kernel_w {
-                            let input_x =
-                                out_x as i64 * stride_w as i64 - pad_w as i64 + kernel_x as i64;
+                            let input_x = out_x as i64 * stride_w - pad_w + kernel_x as i64;
                             if input_y >= 0
                                 && input_y < in_h as i64
                                 && input_x >= 0

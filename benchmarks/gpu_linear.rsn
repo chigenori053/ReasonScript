@@ -1,0 +1,11 @@
+module GpuLinear {
+  calculation Prediction -> float {
+    let input = tensor.create([[1.0, -2.0], [0.0, 3.0]], "f32")
+    let weight = tensor.create([[2.0, 0.0, -1.0], [1.0, 2.0, -3.0]], "f32")
+    let bias = tensor.create([0.5, 1.0, -2.0], "f32")
+    let logits = tensor.linear(input, weight, bias)
+    let hidden = tensor.relu(logits)
+    let probabilities = tensor.softmax(hidden, 1)
+    result = tensor.scalar(tensor.max(probabilities))
+  }
+}

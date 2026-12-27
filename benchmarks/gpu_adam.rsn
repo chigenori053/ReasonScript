@@ -1,0 +1,28 @@
+module Classifier {
+  calculation Train -> float {
+    let x = tensor.create([[1.0, 0.0], [0.0, 1.0]], "f32")
+    let labels = tensor.create([[1.0, 0.0], [0.0, 1.0]], "f32")
+    let w = tensor.parameter(tensor.zeros([2, 2], "f32"))
+    let m = tensor.zeros([2, 2], "f32")
+    let v = tensor.zeros([2, 2], "f32")
+    let step = 1
+    while step <= 8 {
+      let logits = tensor.matmul(x, w)
+      let probabilities = tensor.softmax(logits, 1)
+      let logp = tensor.log(probabilities)
+      let terms = tensor.multiply(labels, logp)
+      let rows = tensor.sum(terms, 1)
+      let loss = tensor.mean(tensor.negate(rows))
+      let g = tensor.grad(loss, [w])
+      let next = optimizer.adamw(w, g[0], m, v, step, 0.05, 0.9, 0.999, 0.00000001, 0.01)
+      m = optimizer.adam_moment1(g[0], m, 0.9)
+      v = optimizer.adam_moment2(g[0], v, 0.999)
+      w = tensor.parameter(tensor.cast(next, "f32"))
+      step = step + 1
+    }
+    let scores = tensor.matmul(x, w)
+    let logs = tensor.log(tensor.softmax(scores, 1))
+    let sums = tensor.sum(tensor.multiply(labels, logs), 1)
+    result = tensor.scalar(tensor.mean(tensor.negate(sums)))
+  }
+}

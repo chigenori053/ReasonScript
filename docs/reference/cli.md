@@ -11,6 +11,15 @@ command is consumed by an agent, script, or CI job.
 
 Runs the canonical v0.5 validation pipeline.
 
+## Inspecting a native host
+
+Run `reason-runtime-host verify-native` on the exact executable being deployed.
+For scoped reports, `unsafe_blocks` covers the crates listed in `unsafe_scope`.
+The host and VM forbid unsafe Rust at compile time. A GPU build reports
+`gpu_enabled` and lists first-party GPU exceptions in `gpu_unsafe_sites`,
+one file per block. Third-party crates and drivers are outside this check.
+Earlier hosts omit the scope and GPU fields.
+
 ## Native SVG plots
 
 ```sh
@@ -60,6 +69,34 @@ Executes a standalone source file or a package project.
 ./reason run --entry <entry>
 ./reason run --package <pkg> --json
 ```
+
+Use `--device cpu`, `--device auto` or `--device gpu` to select Tensor
+execution. The default remains CPU. The latter two select `native-fast`
+unless `REASONSCRIPT_NUMERIC_MODE` is already set. Explicit
+`compat-reference` keeps automatic execution on CPU and rejects forced GPU
+execution. `REASONSCRIPT_GPU=0|auto|1` provides the equivalent host selection
+with numeric mode configured separately. The CLI device flag takes precedence.
+For GPU execution, `REASONSCRIPT_GPU_MIXED=1` enables native FP16 products
+with FP32 accumulation and dynamic loss scaling where supported, with a
+packed-input fallback. `REASONSCRIPT_GPU_TIMING=1` enables per-dispatch
+timestamp queries on supported adapters. Both default to off. Disable
+graph reuse with `REASONSCRIPT_GPU_GRAPH=0`, inter-step pipelining with
+`REASONSCRIPT_GPU_PIPELINE=0`, or all asynchronous submission with `REASONSCRIPT_GPU_ASYNC=0`.
+Set `REASONSCRIPT_GPU_AUTOTUNE=1` to benchmark convolution tile sizes
+on first use of eligible mixed-precision shapes. Set
+`REASONSCRIPT_GPU_TUNE_DIR` to an absolute directory for reuse across runs.
+Profiling creates all pipelines up front. Normal runs compile WGSL entry
+points and Metal convolution variants on demand. `initialization_us`
+measures device setup before the first dispatch.
+On supported Apple GPUs `REASONSCRIPT_GPU_SIMD=0` disables SIMD-group
+products. `REASONSCRIPT_GPU_PACK_CACHE=0` disables cached matrix
+conversions. With native mixed precision, `REASONSCRIPT_GPU_ACTIVATIONS_F16=1`
+packs ReLU and pooling outputs. `REASONSCRIPT_MICROBATCH_BYTES` sets the
+workspace budget for `optimizer.microbatch_size`.
+Set `REASONSCRIPT_GPU_STORAGE_F16=1` with native mixed precision
+for compact dataset storage. Independently, `REASONSCRIPT_TENSOR_SAVE_F16=1`
+writes f32 tensor files in the optional lossy binary16 format.
+See [GPU setup and supported operations](../standard-library.md#experimental-gpu-computation).
 
 - **On-Demand Build**: If runtime artifacts are not built yet, `reason run` automatically triggers `reason build` to lower the source into computation IR before execution.
 - **Deterministic Entry Resolution**:
@@ -542,3 +579,51 @@ The input file is a JSON object keyed by parameter name. Different values do not
 change compilation identity. Missing/extra arguments or fields, wrong types,
 out-of-range integers, non-finite numbers and excessive nesting/element counts
 fail before the function runs. Private functions cannot be input entries.
+
+## Standalone calculation output
+
+For a standalone numerical calculation, use
+`./reason run benchmarks/gpu_cnn.rsn --device gpu --runtime-only --json`
+to compile, validate and run the calculation without building IDE views.
+Read the result and metrics from `runtime_result`. Compact output omits
+the full CLI schema, project state and duplicated numerical artifacts.
+Use the default output for consumers of the full CLI schema. Compilation
+errors and symbolic programs use the existing diagnostic and analysis path.
+File access still requires the usual flags.
+
+### Repeated calculations
+
+Use a private process for a single trusted standalone calculation.
+
+```sh
+printf 'run\nrun\nquit\n' | ./reason run benchmarks/gpu_cnn.rsn --device gpu --resident
+```
+
+Each `run` reads the source again and prints one JSON line. Check `ok`
+before reading `runtime_result`. The worker exits on `quit` or EOF.
+Each run starts a fresh VM. The worker retains the GPU, pipelines and
+graph recipes between requests outside profiling. Inspect
+`runtime_result.runtime_metrics.gpu.resident_reuse`. Permissions apply to every run.
+To continue learning in the same worker, use the [training state functions](../standard-library.md#resuming-a-shuffled-training-loop).
+
+```sh
+printf 'run\nrun\nreset\nrun\nquit\n' | ./reason run benchmarks/gpu_continue.rsn --device gpu --resident
+```
+
+The first two runs train 17 steps each. `reset` closes the current host,
+clears in-memory state and acknowledges with a JSON line. The next run
+starts from the initial weights. Changing the source also starts a new
+worker. Exit, timeout or worker failure discards all resident state.
+Save a file checkpoint to resume across processes.
+Restart after changing compiler code or device settings. The host uses
+private stdin/stdout pipes and opens no listening port.
+
+For disk reuse across invocations, set `REASONSCRIPT_IR_CACHE_DIR` to an
+absolute path in a trusted private location on POSIX. For example,
+`export REASONSCRIPT_IR_CACHE_DIR="$HOME/.cache/reasonscript-ir"`.
+The CLI creates the directory with mode 0700. It skips shared, unowned
+or symlink directories. Both `--runtime-only` and `--resident` cache
+optimized IR, which can contain source literals. Source, compiler mode,
+frontend or toolchain Python changes invalidate disk entries at startup.
+The `ir_cache` field reports `miss`, `disk` or `memory`. Results and file
+permissions are evaluated anew. Entries can be removed when idle.

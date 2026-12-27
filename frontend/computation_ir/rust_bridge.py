@@ -76,6 +76,7 @@ def run_ir(
     limits: dict[str, int] | None = None,
     entry: str | None = None,
     inputs: dict[str, Any] | None = None,
+    worker: Any = None,
 ) -> RustRunResult:
     resolved = binary or find_binary()
     if resolved is None:
@@ -109,15 +110,18 @@ def run_ir(
     }
     if entry is not None or inputs is not None:
         request.update(entry=entry, inputs=inputs)
-    completed = subprocess.run(
-        [str(resolved)],
-        input=json.dumps(request),
-        text=True,
-        capture_output=True,
-        timeout=float(os.environ.get("REASONSCRIPT_RUNTIME_TIMEOUT", "30")),
-        cwd=str(cwd) if cwd is not None else None,
-    )
-    payload = json.loads(completed.stdout)
+    if worker is not None:
+        payload = worker.exchange(resolved, request, cwd, float(os.environ.get("REASONSCRIPT_RUNTIME_TIMEOUT", "30")))
+    else:
+        completed = subprocess.run(
+            [str(resolved)],
+            input=json.dumps(request),
+            text=True,
+            capture_output=True,
+            timeout=float(os.environ.get("REASONSCRIPT_RUNTIME_TIMEOUT", "30")),
+            cwd=str(cwd) if cwd is not None else None,
+        )
+        payload = json.loads(completed.stdout)
     console_output = payload.get("console_output") or payload.get("metadata", {}).get("console_output") or []
     if payload.get("ok"):
         return RustRunResult(

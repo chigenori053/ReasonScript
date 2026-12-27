@@ -1,0 +1,10 @@
+module AugmentedLoader {
+  calculation BatchMean -> float {
+    let images = tensor.random_normal([17,3,16,16],0.0,0.25,42,1,"f32")
+    let order = optimizer.training_shuffle(17,42,2)
+    let batch = tensor.gather(images,order,0)
+    let views = optimizer.training_augment(batch,42,3,0.5,0.03)
+    let variates = optimizer.training_uniform(1025,42,4)
+    result = tensor.scalar(tensor.mean(views)) + tensor.scalar(tensor.mean(variates))
+  }
+}

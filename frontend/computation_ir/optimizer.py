@@ -918,9 +918,11 @@ def _is_side_effect_free(expr: dict[str, Any]) -> bool:
     if op in ("call_ruo", "call_reasoning"):
         return False  # may mutate, diagnose, or emit observable trace
     if op == "call_optimizer":
-        # Every `optimizer.*` function is a pure elementwise step over its
-        # Tensor/scalar arguments (see frontend/tensor/optimizers.py) --
-        # no load/save equivalent exists in this namespace.
+        # Retention stages a commit. Restores also set the GPU loss scale.
+        if expr["function_id"].split(".")[-1] in {
+            "save_best", "training_keep", "training_resume", "training_restore", "adamw_restore"
+        }:
+            return False
         return all(_is_side_effect_free(argument) for argument in expr["arguments"])
     if op == "call_relation":
         # Every `relation.*` function is a pure read over an

@@ -24,8 +24,136 @@ pub struct TensorData {
     pub data: Vec<f64>,
 }
 
+#[cfg(feature = "gpu")]
+use reasonscript_tensor_gpu::{DeviceTensor, Gpu};
+
+/// Immutable handles share both copies until the VM releases the last root.
+/// Shape and dtype are available without forcing a device-to-host transfer.
+pub struct StoredTensor {
+    pub shape: Vec<usize>,
+    pub dtype: Dtype,
+    host: std::cell::OnceCell<Result<TensorData>>,
+    #[cfg(feature = "gpu")]
+    device: std::cell::OnceCell<DeviceTensor>,
+    #[cfg(feature = "gpu")]
+    checksum: Option<[u8; 32]>,
+    #[cfg(feature = "gpu")]
+    packed: std::cell::OnceCell<DeviceTensor>,
+}
+
+impl StoredTensor {
+    #[cfg(feature = "gpu")]
+    pub fn prefetch_host<'a>(values: impl Iterator<Item = &'a Self>) -> Result<()> {
+        let mut pending = Vec::new();
+        let mut buffers = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for value in values {
+            if value.host.get().is_none() && seen.insert(value as *const Self) {
+                if let Some(buffer) = value.device.get() {
+                    pending.push(value);
+                    buffers.push(buffer);
+                }
+            }
+        }
+        if pending.len() > 1 {
+            let rows = DeviceTensor::download_many(&buffers)
+                .map_err(|e| TensorCoreError::new("RT-GPU-002", e))?;
+            for (v, data) in pending.into_iter().zip(rows) {
+                let _ = v.host.set(Ok(TensorData {
+                    shape: v.shape.clone(),
+                    dtype: v.dtype,
+                    data,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn device_name(&self) -> &'static str {
+        #[cfg(feature = "gpu")]
+        if self.device.get().is_some() && self.host.get().is_none() {
+            return "gpu";
+        }
+        "cpu"
+    }
+
+    fn host(&self) -> Result<&TensorData> {
+        self.host
+            .get_or_init(|| {
+                #[cfg(feature = "gpu")]
+                if let Some(buffer) = self.device.get() {
+                    let data = buffer
+                        .download()
+                        .map_err(|e| TensorCoreError::new("RT-GPU-002", e))?;
+                    return Ok(TensorData {
+                        shape: self.shape.clone(),
+                        dtype: self.dtype,
+                        data,
+                    });
+                }
+                Err(TensorCoreError::new("TSF-001", "missing tensor storage"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn device_buffer(&self) -> Option<&DeviceTensor> {
+        self.device.get()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn resident(&self) -> bool {
+        self.device.get().is_some()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn dataset(&self, gpu: &std::rc::Rc<Gpu>) -> Result<&DeviceTensor> {
+        if let Some(key) = self.checksum.filter(|_| self.device.get().is_none()) {
+            let slot = if gpu.half_storage {
+                &self.packed
+            } else {
+                &self.device
+            };
+            if let Some(existing) = slot.get() {
+                return Ok(existing);
+            }
+            let buf = gpu
+                .dataset(key, &self.host()?.data)
+                .map_err(|e| TensorCoreError::new("RT-GPU-002", e))?;
+            return Ok(slot.get_or_init(|| buf));
+        }
+        if !gpu.half_storage || self.device.get().is_some() {
+            return self.upload(gpu);
+        }
+        if let Some(buffer) = self.packed.get() {
+            return Ok(buffer);
+        }
+        let buffer = gpu
+            .upload_half(&self.host()?.data)
+            .map_err(|e| TensorCoreError::new("RT-GPU-002", e))?;
+        Ok(self.packed.get_or_init(|| buffer))
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn packed_dataset(&self) -> bool {
+        self.packed.get().is_some()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn upload(&self, gpu: &std::rc::Rc<Gpu>) -> Result<&DeviceTensor> {
+        if let Some(buffer) = self.device.get() {
+            return Ok(buffer);
+        }
+        let buffer = gpu
+            .upload(&self.host()?.data)
+            .map_err(|e| TensorCoreError::new("RT-GPU-002", e))?;
+        Ok(self.device.get_or_init(|| buffer))
+    }
+}
+
 pub struct TensorStore {
-    refs: HashMap<String, TensorData>,
+    refs: HashMap<String, StoredTensor>,
     next_id: u64,
     pub autograd: Autograd,
     numeric_mode: NumericMode,
@@ -119,7 +247,7 @@ impl TensorStore {
                     "shape": tensor.shape,
                     "rank": tensor.shape.len(),
                     "dtype": tensor.dtype.name(),
-                    "device": "cpu",
+                    "device": tensor.device_name(),
                     "backend": "rust",
                     "storage_ref": format!("runtime://tensor/{id}"),
                     "lifecycle": "available",
@@ -134,14 +262,26 @@ impl TensorStore {
                 "tensor_id": id,
                 "shape": tensor.shape,
                 "dtype": tensor.dtype.name(),
-                "device": "cpu",
+                "device": tensor.device_name(),
                 "backend": "rust",
             })
         })
     }
 
+    #[cfg(feature = "gpu")]
+    pub fn handles_created(&self) -> u64 {
+        self.next_id - 1
+    }
+
     pub fn is_empty(&self) -> bool {
         self.refs.is_empty()
+    }
+
+    /// Extend the VM root set with the tape closure once. This avoids
+    /// cloning the reachable set and scanning every retained node twice.
+    pub fn collect_frame(&mut self, roots: &mut std::collections::HashSet<String>) {
+        self.autograd.mark_reachable(roots);
+        self.refs.retain(|id, _| roots.contains(id));
     }
 
     pub fn collect(&mut self, roots: &std::collections::HashSet<String>) -> usize {
@@ -213,10 +353,30 @@ impl TensorStore {
         }
     }
 
+    /// Check output policy before allocating an accelerator buffer.
+    pub fn check_output_shape(&self, shape: &[usize], dtype: Dtype) -> Result<()> {
+        validate_shape(shape, dtype, &self.policy)
+    }
+
     pub fn get(&self, id: &str) -> Result<&TensorData> {
+        self.entry(id)?.host()
+    }
+
+    pub fn entry(&self, id: &str) -> Result<&StoredTensor> {
         self.refs
             .get(id)
             .ok_or_else(|| TensorCoreError::new("TSF-001", format!("unknown Tensor handle: {id}")))
+    }
+
+    /// Validate each file before exposing its identity for device reuse.
+    pub fn insert_file(&mut self, bytes: &[u8]) -> Result<String> {
+        let (t, _checksum) = crate::io::decode_verified(bytes)?;
+        let id = self.insert(t.shape, t.dtype, t.data)?;
+        #[cfg(feature = "gpu")]
+        if t.dtype == Dtype::F32 && self.numeric_mode == NumericMode::NativeFast {
+            self.refs.get_mut(&id).unwrap().checksum = Some(_checksum);
+        }
+        Ok(id)
     }
 
     /// Validates shape/dtype/finiteness and stores a fresh Tensor,
@@ -241,16 +401,114 @@ impl TensorStore {
             .map(|value| dtype.round_for_mode(*value, self.numeric_mode))
             .collect();
         validate_finite(&casted)?;
-        let id = format!("tensor_{:04}", self.next_id);
-        self.next_id += 1;
-        self.refs.insert(
-            id.clone(),
-            TensorData {
+        Ok(self.register(StoredTensor {
+            shape: shape.clone(),
+            dtype,
+            host: Ok(TensorData {
                 shape,
                 dtype,
                 data: casted,
-            },
-        );
+            })
+            .into(),
+            #[cfg(feature = "gpu")]
+            checksum: None,
+            #[cfg(feature = "gpu")]
+            device: Default::default(),
+            #[cfg(feature = "gpu")]
+            packed: Default::default(),
+        }))
+    }
+
+    fn register(&mut self, tensor: StoredTensor) -> String {
+        let id = format!("tensor_{:04}", self.next_id);
+        self.next_id += 1;
+        self.refs.insert(id.clone(), tensor);
+        id
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn insert_device(
+        &mut self,
+        shape: Vec<usize>,
+        dtype: Dtype,
+        buffer: DeviceTensor,
+        op: GradOp,
+    ) -> Result<String> {
+        self.insert_buffer(shape, dtype, buffer, Some(op))
+    }
+
+    #[cfg(feature = "gpu")]
+    /// Retain original FP32 values for non-loader consumers. Only gathers
+    /// may bind the packed buffer directly.
+    pub fn insert_prefetched(
+        &mut self,
+        shape: Vec<usize>,
+        data: Vec<f64>,
+        buffer: DeviceTensor,
+    ) -> Result<String> {
+        self.check_output_shape(&shape, Dtype::F32)?;
+        if self.refs.len() >= self.policy.max_live_tensors {
+            return Err(TensorCoreError::new(
+                "TSF-013",
+                "maximum live Tensor count exceeded",
+            ));
+        }
+        if data.len() != product(&shape)
+            || buffer.len() != data.len()
+            || !data.iter().all(|x| x.is_finite())
+        {
+            return Err(TensorCoreError::new("TSF-009", "invalid packed tensor"));
+        }
+        Ok(self.register(StoredTensor {
+            shape: shape.clone(),
+            dtype: Dtype::F32,
+            checksum: None,
+            device: Default::default(),
+            packed: buffer.into(),
+            host: Ok(TensorData {
+                shape,
+                dtype: Dtype::F32,
+                data,
+            })
+            .into(),
+        }))
+    }
+    #[cfg(feature = "gpu")]
+    pub fn insert_buffer(
+        &mut self,
+        shape: Vec<usize>,
+        dtype: Dtype,
+        buffer: DeviceTensor,
+        op: Option<GradOp>,
+    ) -> Result<String> {
+        self.check_output_shape(&shape, dtype)?;
+        if self.refs.len() >= self.policy.max_live_tensors {
+            return Err(TensorCoreError::new(
+                "TSF-013",
+                "maximum live Tensor count exceeded",
+            ));
+        }
+        if buffer.len() != product(&shape) {
+            return Err(TensorCoreError::new(
+                "TSF-009",
+                "Tensor element count does not match shape",
+            ));
+        }
+        let record = match op {
+            Some(op) if self.check_grad(dtype, buffer.len(), &op)? => Some(op),
+            _ => None,
+        };
+        let id = self.register(StoredTensor {
+            shape,
+            dtype,
+            host: Default::default(),
+            checksum: None,
+            device: buffer.into(),
+            packed: Default::default(),
+        });
+        if let Some(op) = record {
+            self.autograd.record(&id, op);
+        }
         Ok(id)
     }
 
@@ -265,8 +523,16 @@ impl TensorStore {
         data: Vec<f64>,
         op: GradOp,
     ) -> Result<String> {
+        let should_record = self.check_grad(dtype, data.len(), &op)?;
+        let id = self.insert(shape, dtype, data)?;
+        if should_record {
+            self.autograd.record(&id, op);
+        }
+        Ok(id)
+    }
+    fn check_grad(&self, dtype: Dtype, len: usize, op: &GradOp) -> Result<bool> {
         let should_record =
-            matches!(dtype, Dtype::F32 | Dtype::F64) && self.autograd.would_record(&op);
+            matches!(dtype, Dtype::F32 | Dtype::F64) && self.autograd.would_record(op);
         if should_record && self.autograd.node_count() >= self.policy.max_autograd_nodes {
             return Err(TensorCoreError::new(
                 "AD-005",
@@ -279,9 +545,9 @@ impl TensorStore {
                 .live_tensor_ids()
                 .iter()
                 .filter_map(|id| self.refs.get(id))
-                .map(|tensor| tensor.data.len().saturating_mul(tensor.dtype.byte_width()))
+                .map(|tensor| product(&tensor.shape).saturating_mul(tensor.dtype.byte_width()))
                 .sum::<usize>()
-                .saturating_add(data.len().saturating_mul(dtype.byte_width()));
+                .saturating_add(len.saturating_mul(dtype.byte_width()));
             if saved_bytes > self.policy.max_saved_tensor_bytes {
                 return Err(TensorCoreError::new(
                     "AD-005",
@@ -289,11 +555,7 @@ impl TensorStore {
                 ));
             }
         }
-        let id = self.insert(shape, dtype, data)?;
-        if should_record {
-            self.autograd.record(&id, op);
-        }
-        Ok(id)
+        Ok(should_record)
     }
 }
 

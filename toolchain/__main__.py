@@ -2,12 +2,37 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 
 def main() -> int:
     args = sys.argv[1:]
+    if args[:1] != ["run"] or "--device" not in args or any(a in ("-h", "--help") for a in args):
+        return _dispatch(args)
+    index = args.index("--device")
+    devices = {"auto": "auto", "cpu": "0", "gpu": "1"}
+    if args.count("--device") != 1 or index + 1 >= len(args) or args[index + 1] not in devices:
+        print("Expected --device cpu, auto or gpu", file=sys.stderr)
+        return 2
+    device = devices[args[index + 1]]
+    overrides = {"REASONSCRIPT_GPU": device}
+    if device != "0" and "REASONSCRIPT_NUMERIC_MODE" not in os.environ:
+        overrides["REASONSCRIPT_NUMERIC_MODE"] = "native-fast"
+    previous = {key: os.environ.get(key) for key in overrides}
+    try:
+        os.environ.update(overrides)
+        return _dispatch(args[:index] + args[index + 2:])
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _dispatch(args: list[str]) -> int:
     if args and args[0] in {"--version", "-V"}:
         from toolchain.install_foundation import version_command
         return version_command(args[1:])
@@ -363,6 +388,9 @@ def _command_usage(command: str) -> None:
         print("  <entry>            Run a specific calculation or module entry in project mode")
         print()
         print("Options:")
+        print("  --resident         read run, reset or quit on stdin for a standalone calculation")
+        print("  --runtime-only     omit IDE views for standalone calculations")
+        print("  --device <mode>    cpu, auto or gpu (auto and gpu default to native-fast)")
         print("  --entry <entry>    Specify calculation entry point (e.g. Main or Module::Calc)")
         print("  --package <pkg>    Target a specific workspace package")
         print("  --trace[=MODE]     Record a trace: off (default), delta, full, or sampled;")

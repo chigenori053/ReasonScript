@@ -28,6 +28,250 @@ from frontend.language_surface.parser import SurfaceSyntaxError
 
 
 class OptimizerMathTests(SourceParityMixin, unittest.TestCase):
+    def test_image_crop_flip_and_normalize(self):
+        results, error = self.assert_parity("""
+            module M {
+                calculation Answer {
+                    let x = tensor.create([[[[1.0,2.0,3.0],[4.0,5.0,6.0]]]],"f32")
+                    let y = optimizer.training_image(x,1,5,1.0,0,1.0,2.0)
+                    let crop = optimizer.training_image(x,7,3,0.5,1,1.0,2.0)
+                    result = [tensor.to_array(tensor.flatten(y)),tensor.to_array(tensor.flatten(crop))]
+                }
+            }
+        """)
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"][0], [1, 0.5, 0, 2.5, 2, 1.5])
+        self.assertIn(-0.5, results["Answer"][1])
+
+    def test_frozen_stats_and_schedule(self):
+        results, error = self.assert_parity("""
+            module M {
+                calculation Answer {
+                    let x = tensor.create([[[[1.0,3.0]]]],"f32")
+                    let p = tensor.create([[2.0],[1.0]],"f32")
+                    let stats = optimizer.running_stats(x,p,0.5)
+                    let gamma = tensor.create([2.0],"f32")
+                    let beta = tensor.create([1.0],"f32")
+                    let w = tensor.ones([1,1,1,1],"f32")
+                    let y = optimizer.inference_batch_norm(x,stats,gamma,beta,3.0)
+                    let pair = optimizer.fold_batch_norm(w,stats,gamma,beta,beta,3.0)
+                    let lr = optimizer.learning_rate(4,[4,7],[0.5,0.25,0.125])
+                    let best = optimizer.save_best(x,"skip.rstensor",0.3,0.5)
+                    result = [tensor.scalar(tensor.mean(y)),tensor.scalar(pair[0]),tensor.scalar(pair[1]),lr,best]
+                }
+            }
+        """)
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"], [1, 1, 0, 0.25, 0.5])
+
+    def test_invalid_schedule_and_image_parameters(self):
+        for expr, code in (
+            ("optimizer.learning_rate(0,[2,2],[0.5,0.4,0.2])", "OPT-003"),
+            ("optimizer.learning_rate(0,[1],[0.5])", "OPT-003"),
+            ("optimizer.running_stats(x,x,0.1)", "OPT-003"),
+            ("optimizer.training_image(x,1,0,0.5,1,0.0,0.0)", "RNG-001"),
+            ("optimizer.training_image(x,1,0,0.5,2,0.0,1.0)", "RNG-001"),
+        ):
+            with self.subTest(expr=expr):
+                _, error = self.assert_parity("""
+                    module M {
+                        calculation Answer {
+                            let x = tensor.ones([1,1,1,1],"f32")
+                            result = EXPR
+                        }
+                    }
+                """.replace("EXPR", expr))
+                self.assertEqual(error, code)
+
+    def test_training_normalization_and_dropout(self):
+        results, error = self.assert_parity("""
+            module M {
+                calculation Answer {
+                    let x = tensor.create([[1.0,2.0],[1.0,2.0]],"f32")
+                    let scale = tensor.ones([2],"f32")
+                    let shift = tensor.create([2.0,3.0],"f32")
+                    let y = optimizer.training_batch_norm(x,scale,shift,0.00001)
+                    let z = optimizer.training_dropout(y,7,1,0.0)
+                    let mask = optimizer.training_dropout(x,7,8,0.5)
+                    result = [tensor.to_array(tensor.flatten(z)),tensor.to_array(tensor.flatten(mask))]
+                }
+            }
+        """)
+        self.assertIsNone(error)
+        y, mask = results["Answer"]
+        self.assertEqual(y, [2, 3, 2, 3])
+        self.assertTrue(all(v in (0, 2, 4) for v in mask))
+
+    def test_counter_loader_permutation_and_flip(self):
+        results, error = self.assert_parity("""
+            module M {
+                calculation Answer {
+                    let order = optimizer.training_shuffle(17,42,2)
+                    let images = tensor.create([[[[1.0,2.0,3.0],[4.0,5.0,6.0]]]],"f32")
+                    let flipped = optimizer.training_augment(images,13,2,1.0,0.0)
+                    let u = optimizer.training_uniform(11,42,7)
+                    result = [tensor.to_array(order),tensor.to_array(tensor.flatten(flipped)),tensor.to_array(u)]
+                }
+            }
+        """)
+        self.assertIsNone(error)
+        ids, flipped, uniform = results["Answer"]
+        self.assertEqual(sorted(ids), list(range(17)))
+        self.assertNotEqual(ids, sorted(ids))
+        self.assertEqual(flipped, [3,2,1,6,5,4])
+        self.assertTrue(all(0 <= x < 1 for x in uniform))
+
+    def test_counter_loader_checks_stream_and_shape(self):
+        for expr in ("optimizer.training_shuffle(0,1,0)", "optimizer.training_uniform(3,1,-1)",
+                     "optimizer.training_uniform(2,4294967296,1)",
+                     "optimizer.training_augment(x,1,2,0.5,0.0)"):
+            with self.subTest(expr=expr):
+                _, error = self.assert_parity("""
+                    module M {
+                        calculation Answer {
+                            let x = tensor.ones([2,3],"f32")
+                            result = EXPR
+                        }
+                    }
+                """.replace("EXPR",expr))
+                self.assertEqual(error,"RNG-001")
+
+    def test_checkpoint_preserves_loader_and_random_stream(self):
+        results, error = self.assert_parity("""
+            module M {
+                calculation Answer {
+                    let a = tensor.ones([1],"f32")
+                    let ids = tensor.create([2,0,1],"i64")
+                    let packet = optimizer.training_checkpoint([a,a,a],17,[3,2,1,42,19],ids)
+                    let s = optimizer.training_restore(packet)
+                    let first = tensor.scalar(tensor.narrow(s[6],0,0,1))
+                    result = [tensor.scalar(s[0]),tensor.scalar(s[1]),tensor.scalar(s[2]),tensor.scalar(s[3]),tensor.scalar(s[4]),tensor.scalar(s[5]),first,tensor.scalar(s[9])]
+                }
+            }
+        """)
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"], [17,3,2,1,42,19,2,1])
+
+    def test_invalid_loader_and_missing_worker(self):
+        for expr, code in (
+            ("optimizer.training_checkpoint([a,a,a],1,[1,0,1,1,0],ids)", "OPT-006"),
+            ("optimizer.training_checkpoint([a,a,a],1,[1,3,1,1,0],valid)", "OPT-006"),
+            ("optimizer.training_restore(optimizer.adamw_checkpoint([a,a,a],1))", "OPT-006"),
+            ("optimizer.training_resume()", "OPT-007"),
+        ):
+            with self.subTest(expr=expr):
+                _, error = self.assert_parity("""
+                    module M {
+                        calculation Answer {
+                            let a = tensor.ones([1],"f32")
+                            let ids = tensor.create([1,1],"i64")
+                            let valid = tensor.create([1,0],"i64")
+                            result = EXPR
+                        }
+                    }
+                """.replace("EXPR", expr))
+                self.assertEqual(error, code)
+
+    def test_adamw_checkpoint_multiple_shapes(self):
+        results, error = self.assert_parity("""
+            module M {
+                calculation Answer {
+                    let a = tensor.ones([2,2],"f32")
+                    let b = tensor.full([1],3.0,"f64")
+                    let packet = optimizer.adamw_checkpoint([a,a,a,b,b,b],17)
+                    let saved = optimizer.adamw_restore(packet)
+                    result = tensor.scalar(saved[0]) + tensor.scalar(tensor.sum(saved[1])) + tensor.scalar(saved[6])
+                }
+            }
+        """)
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"], 24)
+
+    def test_adamw_rejects_malformed_checkpoints(self):
+        for expr in ("optimizer.adamw_checkpoint([a,a],1)",
+                     "optimizer.adamw_checkpoint([a,a,b],1)",
+                     "optimizer.adamw_restore(a)"):
+            with self.subTest(expr=expr):
+                _, error = self.assert_parity("""
+                    module M {
+                        calculation Answer {
+                            let a = tensor.ones([1],"f64")
+                            let b = tensor.full([1],-1.0,"f64")
+                            result = EXPR
+                        }
+                    }
+                """.replace("EXPR", expr))
+                self.assertEqual(error, "OPT-006")
+
+    def test_conv_adamw_preserves_initial_weights_and_applies_decay(self):
+        results, error = self.assert_parity(
+            """
+            module M {
+                calculation Answer {
+                    let x = tensor.zeros([1,1,2,2], "f32")
+                    let w = tensor.ones([1,1,1,1], "f32")
+                    let trained = optimizer.train_conv_adamw(x,x,w,2,0.5,0.9,0.999,0.00001,0.5)
+                    result = tensor.scalar(tensor.subtract(trained,w))
+                }
+            }
+            """
+        )
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"], -0.4375)
+
+    def test_full_batch_training_does_not_change_initial_weights(self):
+        results, error = self.assert_parity(
+            """
+            module M {
+                calculation Answer {
+                    let x = tensor.ones([2, 1], "f32")
+                    let y = tensor.ones([2, 1], "f32")
+                    let w = tensor.zeros([1, 1], "f32")
+                    let learned = optimizer.train_mse_sgd(x, y, w, 2, 0.25)
+                    result = tensor.scalar(tensor.subtract(learned, w))
+                }
+            }
+            """
+        )
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"], 0.75)
+
+    def test_auto_microbatch_size_handles_short_tail(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", REASONSCRIPT_MICROBATCH_BYTES="30000"):
+            results, error = self.assert_parity(
+                """
+                module M {
+                    calculation Answer -> int {
+                        let x = tensor.zeros([130, 16], "f32")
+                        let y = tensor.zeros([130, 8], "f32")
+                        let w = tensor.zeros([16, 8], "f32")
+                        result = optimizer.microbatch_size(x, y, w)
+                    }
+                }
+                """
+            )
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"], 32)
+
+    def test_weighted_microbatch_accumulation(self):
+        results, error = self.assert_parity(
+            """
+            module M {
+                calculation Answer {
+                    let total = tensor.zeros([2], "f32")
+                    let a = tensor.create([3.0, 5.0], "f32")
+                    let b = tensor.create([-1.0, 1.0], "f32")
+                    let partial = optimizer.accumulate(total, a, 0.75)
+                    let combined = optimizer.accumulate(partial, b, 0.25)
+                    result = tensor.to_array(combined)
+                }
+            }
+            """
+        )
+        self.assertIsNone(error)
+        self.assertEqual(results["Answer"], [2.0, 4.0])
+
     def test_sgd_step_matches_closed_form(self):
         results, error = self.assert_parity(
             """

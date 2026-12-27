@@ -12,6 +12,9 @@ use crate::error::{Result, TensorCoreError};
 use crate::shape::{all_coords, broadcast_flat_index, coords, flat_index, normalize_axis, product};
 use crate::store::{TensorData, TensorStore};
 
+#[cfg(feature = "gpu")]
+mod device;
+
 type GradientData = (Vec<usize>, crate::dtype::Dtype, Vec<f64>);
 
 /// One recorded forward operation, enough information to compute its
@@ -22,6 +25,12 @@ type GradientData = (Vec<usize>, crate::dtype::Dtype, Vec<f64>);
 /// branches).
 #[derive(Clone, Debug)]
 pub enum GradOp {
+    BatchNorm {
+        input: String,
+        gamma: String,
+        beta: String,
+        epsilon: f64,
+    },
     Broadcast2 {
         name: String,
         left: String,
@@ -123,6 +132,9 @@ impl GradOp {
             GradOp::Concat { inputs, .. } => inputs.iter().map(String::as_str).collect(),
             GradOp::Slice { input, .. } => vec![input.as_str()],
             GradOp::Gather { input, .. } => vec![input.as_str()],
+            GradOp::BatchNorm {
+                input, gamma, beta, ..
+            } => vec![input, gamma, beta],
             GradOp::Softmax { input, .. } => vec![input.as_str()],
             GradOp::Linear { left, right, bias } => {
                 let mut inputs = vec![left.as_str(), right.as_str()];
@@ -150,12 +162,34 @@ impl GradOp {
 
 #[derive(Default)]
 pub struct Autograd {
+    #[cfg(feature = "gpu")]
+    seed: std::cell::OnceCell<reasonscript_tensor_gpu::DeviceTensor>,
     pub requires_grad: HashSet<String>,
     nodes: Vec<(String, GradOp)>,
     parameters: HashSet<String>,
 }
 
 impl Autograd {
+    /// The VM has a complete set of active handles at instruction boundaries.
+    /// Keep the ancestors of every live result, including shared subgraphs.
+    pub fn retain_reachable(&mut self, roots: &HashSet<String>) {
+        self.mark_reachable(&mut roots.clone());
+    }
+
+    pub(crate) fn mark_reachable(&mut self, live: &mut HashSet<String>) {
+        if self.requires_grad.is_empty() {
+            return;
+        }
+        for (id, op) in self.nodes.iter().rev() {
+            if live.contains(id) {
+                live.extend(op.input_ids().into_iter().map(str::to_owned));
+            }
+        }
+        self.nodes.retain(|(id, _)| live.contains(id));
+        self.parameters.retain(|id| live.contains(id));
+        self.requires_grad.retain(|id| live.contains(id));
+    }
+
     pub fn live_tensor_ids(&self) -> HashSet<String> {
         let mut ids = self.requires_grad.clone();
         for (output, op) in &self.nodes {
@@ -334,6 +368,25 @@ fn vjp(
             indices,
             axis,
         } => gather_vjp(input, indices, *axis, upstream, store),
+        GradOp::BatchNorm {
+            input,
+            gamma,
+            beta,
+            epsilon,
+        } => {
+            let (dx, dg, db) = batch_norm(
+                store.get(input)?,
+                store.get(gamma)?,
+                store.get(beta)?,
+                *epsilon,
+                Some(upstream),
+            );
+            Ok(vec![
+                (input.clone(), dx),
+                (gamma.clone(), dg),
+                (beta.clone(), db),
+            ])
+        }
         GradOp::Softmax { input, axis } => softmax_vjp(input, output_id, *axis, upstream, store),
         GradOp::Linear { left, right, bias } => {
             linear_vjp(left, right, bias.as_deref(), upstream, store)
@@ -446,6 +499,13 @@ fn unary1_vjp(
     for (&item, &grad_value) in source.data.iter().zip(upstream.iter()) {
         let derivative = match name {
             "negate" => -1.0,
+            "relu" => {
+                if item > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             "abs" => {
                 if item > 0.0 {
                     1.0
@@ -826,16 +886,28 @@ fn linear_vjp(
     upstream: &[f64],
     store: &TensorStore,
 ) -> Result<Vec<(String, Vec<f64>)>> {
-    let mut results = matmul_vjp(left, right, upstream, store)?;
-    if let Some(bias_id) = bias {
-        let bias_tensor = store.get(bias_id)?;
-        let right_tensor = store.get(right)?;
-        let mut gradient = vec![0.0; bias_tensor.data.len()];
-        for (index, value) in upstream.iter().enumerate() {
-            gradient[index % right_tensor.shape[1]] += value;
+    let Some(bias_id) = bias else {
+        return matmul_vjp(left, right, upstream, store);
+    };
+    let bias_shape = &store.get(bias_id)?.shape;
+    let matrix = [store.get(left)?.shape[0], store.get(right)?.shape[1]];
+    let shape = crate::shape::broadcast_shape(&matrix, bias_shape)?;
+    let mut gradient = vec![0.; product(bias_shape)];
+    // The product itself can be broadcast by a higher-rank CPU bias.
+    let mut collapsed = (shape != matrix).then(|| vec![0.; product(&matrix)]);
+    for (index, &value) in upstream.iter().enumerate() {
+        if bias_shape.as_slice() == [matrix[1]] && collapsed.is_none() {
+            gradient[index % matrix[1]] += value;
+        } else {
+            let coord = coords(index, &shape);
+            gradient[broadcast_flat_index(&coord, bias_shape)] += value;
+            if let Some(values) = &mut collapsed {
+                values[broadcast_flat_index(&coord, &matrix)] += value;
+            }
         }
-        results.push((bias_id.to_string(), gradient));
     }
+    let mut results = matmul_vjp(left, right, collapsed.as_deref().unwrap_or(upstream), store)?;
+    results.push((bias_id.into(), gradient));
     Ok(results)
 }
 
@@ -1190,6 +1262,30 @@ mod tests {
     }
 
     #[test]
+    fn live_branch_keeps_its_shared_ancestors_only() {
+        let mut tape = Autograd::default();
+        tape.mark_parameter("weight");
+        tape.mark_parameter("obsolete");
+        for (output, input) in [("shared", "weight"), ("dead", "shared"), ("loss", "shared")] {
+            tape.record(
+                output,
+                GradOp::ShapePassthrough {
+                    input: input.into(),
+                },
+            );
+        }
+        tape.retain_reachable(&HashSet::from(["loss".into()]));
+        assert_eq!(tape.node_count(), 2);
+        assert_eq!(
+            tape.live_tensor_ids(),
+            HashSet::from(["weight".into(), "shared".into(), "loss".into()])
+        );
+        tape.retain_reachable(&HashSet::new());
+        assert!(tape.live_tensor_ids().is_empty());
+        assert_eq!(tape.node_count(), 0);
+    }
+
+    #[test]
     fn grad_of_non_parameter_is_rejected() {
         let mut store = TensorStore::new();
         let a_id = store.insert(vec![1], Dtype::F64, vec![1.0]).unwrap();
@@ -1200,4 +1296,78 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, "AD-003");
     }
+
+    #[test]
+    fn relu_gradient_is_zero_at_origin() {
+        let mut store = TensorStore::new();
+        let x = store
+            .insert(vec![3], Dtype::F32, vec![-2., 0., 2.])
+            .unwrap();
+        let values = unary1_vjp("relu", &x, &[3., 4., 5.], &store).unwrap();
+        assert_eq!(values[0].1, [0., 0., 5.]);
+    }
+
+    #[test]
+    fn linear_gradient_respects_bias_dimensions() {
+        let mut store = TensorStore::new();
+        let x = store.insert(vec![2, 1], Dtype::F32, vec![1., 2.]).unwrap();
+        let w = store
+            .insert(vec![1, 3], Dtype::F32, vec![3., 4., 5.])
+            .unwrap();
+        for (shape, expected) in [
+            (vec![], vec![21.]),
+            (vec![2, 1], vec![6., 15.]),
+            (vec![3], vec![5., 7., 9.]),
+            (vec![2, 3], vec![1., 2., 3., 4., 5., 6.]),
+        ] {
+            let bias = store
+                .insert(shape, Dtype::F32, vec![0.; expected.len()])
+                .unwrap();
+            let grads =
+                super::linear_vjp(&x, &w, Some(&bias), &[1., 2., 3., 4., 5., 6.], &store).unwrap();
+            assert_eq!(grads[2].1, expected);
+        }
+    }
+}
+
+/// Population statistics over all axes except channel 1.
+pub fn batch_norm(
+    x: &TensorData,
+    gamma: &TensorData,
+    beta: &TensorData,
+    eps: f64,
+    dy: Option<&[f64]>,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let c = x.shape[1];
+    let n = x.data.len() / c;
+    let spatial = product(&x.shape[2..]);
+    let mut y = vec![0.; x.data.len()];
+    let mut dg = vec![0.; c];
+    let mut db = vec![0.; c];
+    for k in 0..c {
+        let positions = (0..n).map(|j| (j / spatial * c + k) * spatial + j % spatial);
+        let mean = positions.clone().map(|i| x.data[i]).sum::<f64>() / n as f64;
+        let var = positions
+            .clone()
+            .map(|i| (x.data[i] - mean).powi(2))
+            .sum::<f64>()
+            / n as f64;
+        let inv = 1. / (var + eps).sqrt();
+        for i in positions.clone() {
+            let z = (x.data[i] - mean) * inv;
+            if let Some(d) = dy {
+                db[k] += d[i];
+                dg[k] += d[i] * z;
+                y[i] = z;
+            } else {
+                y[i] = gamma.data[k] * z + beta.data[k];
+            }
+        }
+        if let Some(d) = dy {
+            for i in positions {
+                y[i] = gamma.data[k] * inv * (d[i] - (db[k] + y[i] * dg[k]) / n as f64);
+            }
+        }
+    }
+    (y, dg, db)
 }

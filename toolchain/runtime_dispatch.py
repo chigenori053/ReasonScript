@@ -85,6 +85,7 @@ def execute_rust_ir(
     max_input_bytes: int | None = None,
     entry: str | None = None,
     inputs: dict[str, Any] | None = None,
+    worker: Any = None,
 ) -> dict[str, Any]:
     from frontend.computation_ir.rust_bridge import find_binary, run_ir
 
@@ -125,6 +126,7 @@ def execute_rust_ir(
         outcome = run_ir(
             ir_document,
             binary=binary,
+            **({"worker": worker} if worker is not None else {}),
             cwd=resource_root,
             filesystem_read=filesystem_read,
             filesystem_write=filesystem_write,

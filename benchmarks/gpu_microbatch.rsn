@@ -1,0 +1,32 @@
+module MicroBatch {
+  calculation Train -> float {
+    let samples = tensor.random_normal([130, 16], 0.0, 0.5, 42, 0, "f32")
+    let labels = tensor.random_normal([130, 8], 0.0, 0.5, 42, 1, "f32")
+    let w = tensor.parameter(tensor.zeros([16, 8], "f32"))
+    let step = 0
+    while step < 8 {
+      let batch_rows = optimizer.microbatch_size(samples, labels, w)
+      let total = tensor.zeros([16, 8], "f32")
+      let start = 0
+      while start < 130 {
+        let rows = batch_rows
+        if start + rows > 130 {
+          rows = 130 - start
+        }
+        let weight = rows / 130.0
+        let x = tensor.narrow(samples, 0, start, rows)
+        let y = tensor.narrow(labels, 0, start, rows)
+        let error = tensor.subtract(tensor.matmul(x, w), y)
+        let loss = tensor.mean(tensor.multiply(error, error))
+        let grad = tensor.grad(loss, [w])
+        total = optimizer.accumulate(total, grad[0], weight)
+        start = start + rows
+      }
+      let next = optimizer.sgd(w, total, 0.05)
+      w = tensor.parameter(tensor.cast(next, "f32"))
+      step = step + 1
+    }
+    let residual = tensor.subtract(tensor.matmul(samples, w), labels)
+    result = tensor.scalar(tensor.mean(tensor.multiply(residual, residual)))
+  }
+}

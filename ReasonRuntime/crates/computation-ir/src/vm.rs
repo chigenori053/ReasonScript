@@ -9,6 +9,9 @@
 //! Vision and Reason Object calls are dispatched in-process to their Rust
 //! libraries; no per-operation subprocess bridge remains on this path.
 
+#[cfg(feature = "gpu")]
+#[path = "training_loop.rs"]
+mod training_loop;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -145,6 +148,8 @@ pub struct Vm<'a> {
     max_call_depth: u32,
     max_sequence_elements: usize,
     max_artifact_text_bytes: usize,
+    #[cfg(feature = "gpu")]
+    gpu: Option<crate::gpu::Session>,
     tensors: RefCell<reasonscript_tensor_core::TensorStore>,
     reason_objects: RefCell<HashMap<String, Value>>,
     reasoning_bindings: HashMap<String, Value>,
@@ -316,6 +321,8 @@ impl<'a> Vm<'a> {
             max_call_depth,
             max_sequence_elements: crate::foundation_dispatch::DEFAULT_MAX_SEQUENCE_ELEMENTS,
             max_artifact_text_bytes: crate::foundation_dispatch::DEFAULT_MAX_ARTIFACT_TEXT_BYTES,
+            #[cfg(feature = "gpu")]
+            gpu: None,
             tensors: RefCell::new(tensors),
             reason_objects: RefCell::new(HashMap::new()),
             reasoning_bindings: program
@@ -466,6 +473,12 @@ impl<'a> Vm<'a> {
                 .as_object(),
         ) {
             target.extend(extra.clone());
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(session) = &self.gpu {
+            metrics["gpu"] = session.metrics();
+            metrics["gpu"]["tensor_handles_created"] =
+                self.tensors.borrow().handles_created().into();
         }
         metrics
     }
@@ -629,6 +642,34 @@ impl<'a> Vm<'a> {
         self.complex_trace.borrow().clone()
     }
 
+    pub fn enable_gpu(&mut self) -> Result<(), String> {
+        self.configure_gpu(false)
+    }
+
+    pub fn configure_gpu(&mut self, automatic: bool) -> Result<(), String> {
+        if automatic
+            && (!cfg!(feature = "gpu")
+                || self.tensors.borrow().numeric_mode()
+                    != reasonscript_tensor_core::NumericMode::NativeFast)
+        {
+            return Ok(());
+        }
+        if self.tensors.borrow().numeric_mode() != reasonscript_tensor_core::NumericMode::NativeFast
+        {
+            return Err("GPU requires REASONSCRIPT_NUMERIC_MODE=native-fast".into());
+        }
+        #[cfg(feature = "gpu")]
+        {
+            if self.gpu.is_some() {
+                return Err("GPU already configured".into());
+            }
+            self.gpu = Some(crate::gpu::Session::new(automatic)?);
+            Ok(())
+        }
+        #[cfg(not(feature = "gpu"))]
+        Err("runtime host built without the gpu feature".into())
+    }
+
     pub fn tensor_trace(&self) -> Vec<serde_json::Value> {
         self.tensor_trace.borrow().clone()
     }
@@ -744,16 +785,41 @@ impl<'a> Vm<'a> {
     }
 
     /// The request host constructs a fresh VM for each execution.
-    pub fn run_entry(&self, program: &Program, entry: &str, inputs: &serde_json::Value) -> Result<Vec<(String, Value)>, RuntimeError> {
-        self.run_entry_with_limits(program, entry, inputs, crate::input_abi::InputLimits::default())
+    pub fn run_entry(
+        &self,
+        program: &Program,
+        entry: &str,
+        inputs: &serde_json::Value,
+    ) -> Result<Vec<(String, Value)>, RuntimeError> {
+        self.run_entry_with_limits(
+            program,
+            entry,
+            inputs,
+            crate::input_abi::InputLimits::default(),
+        )
     }
 
-    pub fn run_entry_with_limits(&self, program: &Program, entry: &str, inputs: &serde_json::Value, limits: crate::input_abi::InputLimits) -> Result<Vec<(String, Value)>, RuntimeError> {
+    pub fn run_entry_with_limits(
+        &self,
+        program: &Program,
+        entry: &str,
+        inputs: &serde_json::Value,
+        limits: crate::input_abi::InputLimits,
+    ) -> Result<Vec<(String, Value)>, RuntimeError> {
         let (id, values) = crate::input_abi::arguments_with_limits(program, entry, inputs, limits)?;
-        let function = self.function_ids.get(id.as_str()).map(|&position| &self.functions[position]).ok_or_else(|| RuntimeError::new("RTH-INPUT-001", "unknown input entry"))?;
+        let function = self
+            .function_ids
+            .get(id.as_str())
+            .map(|&position| &self.functions[position])
+            .ok_or_else(|| RuntimeError::new("RTH-INPUT-001", "unknown input entry"))?;
         let parameters = &function.function.parameters;
-        if parameters.len() != values.len() || parameters.iter().any(|name| !values.contains_key(name)) {
-            return Err(RuntimeError::new("RTH-INPUT-001", "input layout does not match function parameters"));
+        if parameters.len() != values.len()
+            || parameters.iter().any(|name| !values.contains_key(name))
+        {
+            return Err(RuntimeError::new(
+                "RTH-INPUT-001",
+                "input layout does not match function parameters",
+            ));
         }
         self.initialize_objects(program)?;
         let mut frame = Frame::new(function.layout.clone());
@@ -770,7 +836,10 @@ impl<'a> Vm<'a> {
         let env = Rc::new(RefCell::new(frame));
         match self.run_function(function, &env, 0)? {
             Outcome::Return(value) | Outcome::Result(value) => Ok(vec![(id, value)]),
-            Outcome::NoValue => Err(RuntimeError::new("RT-CALL-004", "input entry returned no value")),
+            Outcome::NoValue => Err(RuntimeError::new(
+                "RT-CALL-004",
+                "input entry returned no value",
+            )),
         }
     }
 
@@ -874,6 +943,8 @@ impl<'a> Vm<'a> {
             return Err(unknown_block(&function.entry_block));
         };
         let mut visits = vec![0_u64; function.blocks.len()];
+        #[cfg(feature = "gpu")]
+        let mut next_segment = None;
         loop {
             visits[current] += 1;
             if visits[current] > self.max_loop_iterations {
@@ -881,11 +952,91 @@ impl<'a> Vm<'a> {
             }
             let block = &function.blocks[current];
             let successors = &prepared.successors[current];
+            #[cfg(feature = "gpu")]
+            let mut compiled = if (visits[current] == 1 || next_segment == Some(current))
+                && !self.trace_enabled
+                && self.gpu.as_ref().is_some_and(|s| s.can_compile())
+            {
+                training_loop::recognize(prepared, current, env, &visits, self.max_loop_iterations)
+            } else {
+                None
+            };
+            #[cfg(feature = "gpu")]
+            if let Some(ref mut plan) = compiled {
+                self.gpu.as_ref().unwrap().capture(
+                    plan.first,
+                    plan.count,
+                    plan.parameters,
+                    std::mem::take(&mut plan.samplers),
+                    std::mem::take(&mut plan.offsets),
+                )?;
+            }
             for instruction in &block.instructions {
                 self.vm_instruction_count
                     .set(self.vm_instruction_count.get() + 1);
-                self.execute_instruction(instruction, env, call_depth)?;
-                self.collect_tensors();
+                #[cfg(feature = "gpu")]
+                if let Some(gpu) = &self.gpu {
+                    gpu.begin(instruction)?;
+                }
+                if let Err(error) = self.execute_instruction(instruction, env, call_depth) {
+                    #[cfg(feature = "gpu")]
+                    if let Some(gpu) = &self.gpu {
+                        gpu.flush()?;
+                    }
+                    return Err(error);
+                }
+                // The recognizer has proved these locals cannot escape or
+                // carry values to the next iteration. Drop their VM roots
+                // before allocating moments and alternate parameter banks.
+                #[cfg(feature = "gpu")]
+                if let Some(p) = &compiled {
+                    if matches!(instruction,Instruction::Assign{target,..} if target==p.gradient) {
+                        let mut frame = env.borrow_mut();
+                        for name in &p.release {
+                            frame.remove(name);
+                        }
+                        drop(frame);
+                        self.collect_tensors();
+                        self.gpu.as_ref().unwrap().compact_tape();
+                        continue;
+                    }
+                }
+                if !matches!(
+                    instruction,
+                    Instruction::TraceLoopStart { .. } | Instruction::TraceLoopEnd { .. }
+                ) {
+                    self.collect_tensors();
+                }
+            }
+            #[cfg(feature = "gpu")]
+            if let Some(plan) = compiled {
+                next_segment = None;
+                if self.gpu.as_ref().unwrap().compiled() {
+                    next_segment = Some(current);
+                    let n = plan.count as u64 - 1;
+                    visits[current] += n;
+                    visits[plan.condition] += n;
+                    self.loop_iterations.set(self.loop_iterations.get() + n);
+                    self.branch_count.set(self.branch_count.get() + n);
+                    let mut values = env.borrow_mut();
+                    for name in [plan.step, plan.counter] {
+                        if let Some(Value::Int(i)) = values.get(name).cloned() {
+                            values.insert(name, Value::Int(i + n as i64));
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "gpu")]
+            if let Some(gpu) = &self.gpu {
+                match &block.terminator {
+                    Terminator::Jump { .. } => gpu.checkpoint()?,
+                    Terminator::Branch { condition, .. }
+                        if crate::gpu::Session::metadata(condition) =>
+                    {
+                        gpu.checkpoint()?
+                    }
+                    _ => gpu.flush()?,
+                }
             }
             match &block.terminator {
                 Terminator::Jump { target } => {
@@ -999,8 +1150,6 @@ impl<'a> Vm<'a> {
     }
 
     fn collect_tensors(&self) {
-        // ponytail: tensor programs still walk every root per instruction;
-        // collect only after tensor-creating ops if that profiles hot.
         if self.tensors.borrow().is_empty() {
             return;
         }
@@ -1034,7 +1183,7 @@ impl<'a> Vm<'a> {
             collect_tensor_ids(value, &mut roots, &mut visited_arrays, &mut visited_structs);
         }
 
-        self.tensors.borrow_mut().collect(&roots);
+        self.tensors.borrow_mut().collect_frame(&mut roots);
     }
 
     fn execute_instruction(
@@ -1373,9 +1522,18 @@ impl<'a> Vm<'a> {
             } => {
                 let _guard = TempRootGuard::new(self);
                 let values = self.eval_arguments(arguments, env, call_depth)?;
-                let result =
-                    crate::tensor_dispatch::call(function_id, values.clone(), &self.tensors)
-                        .map_err(|error| error.with_source_location(source_span.as_ref()))?;
+                #[cfg(feature = "gpu")]
+                if let Some(gpu) = &self.gpu {
+                    gpu.set_span(source_span.as_ref());
+                }
+                let result = crate::tensor_dispatch::dispatch(
+                    function_id,
+                    values.clone(),
+                    &self.tensors,
+                    #[cfg(feature = "gpu")]
+                    self.gpu.as_ref(),
+                )
+                .map_err(|error| error.with_source_location(source_span.as_ref()))?;
                 if self.trace_enabled && !self.trace_suppressed.get() {
                     let mut trace = self.tensor_trace.borrow_mut();
                     let ordinal = trace.len() + 1;
@@ -1448,16 +1606,22 @@ impl<'a> Vm<'a> {
             } => {
                 let _guard = TempRootGuard::new(self);
                 let values = self.eval_arguments(arguments, env, call_depth)?;
-                crate::optimizer_dispatch::call(function_id, values, &self.tensors)
-                    // Optimizer dispatch previously discarded the expression
-                    // span, making TSF-001 impossible to locate in source.
-                    .map_err(|error| {
-                        RuntimeError::new(
-                            &error.code,
-                            format!("{} (while executing {function_id})", error.message),
-                        )
-                        .with_source_location(source_span.as_ref())
-                    })
+                crate::optimizer_dispatch::dispatch(
+                    function_id,
+                    values,
+                    &self.tensors,
+                    #[cfg(feature = "gpu")]
+                    self.gpu.as_ref(),
+                )
+                // Optimizer dispatch previously discarded the expression
+                // span, making TSF-001 impossible to locate in source.
+                .map_err(|error| {
+                    RuntimeError::new(
+                        &error.code,
+                        format!("{} (while executing {function_id})", error.message),
+                    )
+                    .with_source_location(source_span.as_ref())
+                })
             }
             Expr::CallReasoning {
                 function_id,
@@ -1859,12 +2023,17 @@ impl<'a> Vm<'a> {
                     max_artifact_bytes: self.max_artifact_text_bytes,
                 };
                 let result = crate::foundation_dispatch::call(function_id, values, &context)?;
-                if self.trace_enabled && !self.trace_suppressed.get() && function_id.starts_with("complex.") {
+                if self.trace_enabled
+                    && !self.trace_suppressed.get()
+                    && function_id.starts_with("complex.")
+                {
                     let mut trace = self.complex_trace.borrow_mut();
                     let sequence = trace.len() + 1;
                     let event = serde_json::json!({"sequence": sequence, "operation": function_id,
                         "result": crate::foundation_dispatch::serialize_json(&result)?});
-                    if self.reserve_trace(&event).is_some() { trace.push(event); }
+                    if self.reserve_trace(&event).is_some() {
+                        trace.push(event);
+                    }
                 }
                 Ok(result)
             }

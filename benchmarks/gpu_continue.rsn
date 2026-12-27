@@ -1,0 +1,71 @@
+module ShuffledTrainingWorker {
+  calculation ContinueTraining -> float {
+    let samples = tensor.random_normal([10, 8, 16, 16], 0.0, 0.25, 42, 1, "f32")
+    let labels = tensor.random_normal([10, 8, 8, 8], 0.0, 0.1, 42, 2, "f32")
+    let a = tensor.parameter(tensor.random_normal([8,8,3,3],0.0,0.04,42,3,"f32"))
+    let b = tensor.parameter(tensor.random_normal([8,8,3,3],0.0,0.04,42,4,"f32"))
+    let ma = tensor.zeros([8,8,3,3],"f32")
+    let va = tensor.zeros([8,8,3,3],"f32")
+    let mb = tensor.zeros([8,8,3,3],"f32")
+    let vb = tensor.zeros([8,8,3,3],"f32")
+    let saved = optimizer.training_resume()
+    let completed = tensor.scalar(saved[0])
+    let epoch = 0
+    let cursor = 0
+    let rows = 2
+    let seed = 157
+    let stream = 1
+    let order = tensor.random_permutation(10,seed,0)
+    if completed > 0 {
+      epoch = tensor.scalar(saved[1])
+      cursor = tensor.scalar(saved[2])
+      rows = tensor.scalar(saved[3])
+      seed = tensor.scalar(saved[4])
+      stream = tensor.scalar(saved[5])
+      order = saved[6]
+      a = tensor.parameter(saved[7])
+      ma = saved[8]
+      va = saved[9]
+      b = tensor.parameter(saved[10])
+      mb = saved[11]
+      vb = saved[12]
+    }
+    let step = completed + 1
+    while step <= completed + 17 {
+      if cursor == 10 {
+        epoch = epoch + 1
+        order = tensor.random_permutation(10,seed,stream)
+        stream = stream + 1
+        cursor = 0
+      }
+      let ids = tensor.narrow(order,0,cursor,rows)
+      let x = tensor.gather(samples,ids,0)
+      let target = tensor.gather(labels,ids,0)
+      let noise = tensor.random_normal([2,8,8,8],0.0,0.01,seed,stream,"f32")
+      let y = tensor.add(target,noise)
+      let z = tensor.conv2d(x,a,null,[1,1],[1,1],[1,1],1)
+      let h = tensor.relu(z)
+      let q = tensor.conv2d(h,b,null,[1,1],[1,1],[1,1],1)
+      let skip = tensor.add(q,h)
+      let pooled = tensor.avg_pool2d(skip,[2,2],[2,2],[0,0])
+      let error = tensor.subtract(pooled,y)
+      let loss = tensor.mean(tensor.multiply(error,error))
+      let g = tensor.grad(loss,[a,b])
+      let na = optimizer.adamw(a,g[0],ma,va,step,0.001,0.9,0.999,0.00001,0.01)
+      let nb = optimizer.adamw(b,g[1],mb,vb,step,0.001,0.9,0.999,0.00001,0.01)
+      ma = optimizer.adam_moment1(g[0],ma,0.9)
+      va = optimizer.adam_moment2(g[0],va,0.999)
+      mb = optimizer.adam_moment1(g[1],mb,0.9)
+      vb = optimizer.adam_moment2(g[1],vb,0.999)
+      a = tensor.parameter(tensor.cast(na,"f32"))
+      b = tensor.parameter(tensor.cast(nb,"f32"))
+      cursor = cursor + rows
+      stream = stream + 1
+      step = step + 1
+    }
+    let meta = [epoch,cursor,rows,seed,stream]
+    let weights = [a,ma,va,b,mb,vb]
+    let kept = optimizer.training_keep(weights,step-1,meta,order)
+    result = tensor.scalar(tensor.mean(a))
+  }
+}

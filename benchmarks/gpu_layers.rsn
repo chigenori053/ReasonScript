@@ -1,0 +1,18 @@
+module TrainingLayers {
+  calculation Layers -> float {
+    let x = tensor.parameter(tensor.random_normal([4,3,8,9],0.0,0.5,42,3,"f32"))
+    let g = tensor.parameter(tensor.random_normal([3],1.0,0.25,42,4,"f32"))
+    let b = tensor.parameter(tensor.random_normal([3],0.0,0.1,42,5,"f32"))
+    let y = optimizer.training_batch_norm(x,g,b,0.00001)
+    let z = optimizer.training_dropout(y,123,7,0.25)
+    let sq = tensor.multiply(z,z)
+    let loss = tensor.mean(sq)
+    let grad = tensor.grad(loss,[x,g,b])
+    tensor.save(y,"normalized.rstensor",true)
+    tensor.save(z,"masked.rstensor",true)
+    tensor.save(grad[0],"dx.rstensor",true)
+    tensor.save(grad[1],"dg.rstensor",true)
+    tensor.save(grad[2],"db.rstensor",true)
+    result = tensor.scalar(loss)
+  }
+}

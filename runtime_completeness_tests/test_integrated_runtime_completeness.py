@@ -36,6 +36,55 @@ class IntegratedRuntimeCompletenessTests(unittest.TestCase):
         self.assertIn(result["execution_mode"], {"integrated", "integrated-rust"})
         self.assertEqual(result["runtime_result"]["result"], 0.5)
 
+    def test_resident_isolates_requests_and_reuses_ir(self):
+        import subprocess
+        from frontend.computation_ir.rust_bridge import find_binary
+
+        if find_binary() is None:
+            self.skipTest("requires the native runtime host")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hello.rsn"
+            path.write_text("module M {\n  calculation Run {\n    result = 42\n  }\n}")
+            proc = subprocess.run([str(Path(__file__).resolve().parents[1] / "reason"), "run", str(path),
+                                   "--resident", "--device", "cpu"], text=True, capture_output=True,
+                                  input="run\ninvalid\nrun\nquit\n", check=True, timeout=30)
+            first, error, second = map(json.loads, proc.stdout.splitlines())
+            self.assertEqual(first["runtime_result"]["result"], 42)
+            self.assertFalse(error["ok"])
+            self.assertEqual(second["runtime_result"]["result"], 42)
+            self.assertEqual(second["ir_cache"], "memory")
+
+    def test_ir_cache_invalidates_source_mode_and_damaged_files(self):
+        import os
+        from unittest.mock import patch
+        from toolchain.calculation_cache import compile_calculation
+
+        source = "module M {\n  calculation Run {\n    result = 42\n  }\n}"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REASONSCRIPT_IR_CACHE_DIR": tmp}):
+            ir, state = compile_calculation(source, "normal")
+            self.assertEqual(state, "miss")
+            self.assertEqual(compile_calculation(source, "normal", (source, "normal", ir))[1], "memory")
+            if os.name == "posix":
+                self.assertEqual(compile_calculation(source, "normal"), (ir, "disk"))
+                next(Path(tmp).glob("*.ir.json")).write_bytes(b"broken")
+                self.assertEqual(compile_calculation(source, "normal")[1], "miss")
+                self.assertEqual(compile_calculation(source.replace("42", "43"), "normal")[1], "miss")
+                self.assertEqual(compile_calculation(source, "strict")[1], "miss")
+                os.chmod(tmp, 0o755)
+                self.assertEqual(compile_calculation(source, "normal")[1], "miss")
+
+    def test_runtime_only_validates_and_preserves_calculation_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "scalar.rsn"
+            source.write_text("module M {\n  calculation Run {\n    result = 6 * 7\n  }\n}")
+            compact = _run_result(source, "normal", include_trace=False, runtime_only=True)
+            self.assertEqual(compact["runtime_result"]["result"], 42)
+            self.assertNotIn("project_state", compact)
+            source.write_text("module M {\n  calculation Run {\n    result = optimizer.sgd(1)\n  }\n}")
+            invalid = _run_result(source, "normal", include_trace=False, runtime_only=True)
+            self.assertFalse(invalid["ok"])
+            self.assertNotIn("runtime_result", invalid)
+
     def test_index_function_struct_and_array_append_execute_together(self):
         program = parse(
             """

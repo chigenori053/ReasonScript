@@ -51,7 +51,9 @@ RELATION_FUNCTIONS = tuple(
 OPTIMIZER_FUNCTIONS = tuple(
     f"optimizer.{name}"
     for name in (
-        "sgd", "momentum_velocity", "momentum", "adam_moment1",
+        "training_shuffle", "training_uniform", "running_stats", "inference_batch_norm", "fold_batch_norm", "learning_rate", "save_best", "training_image", "training_augment", "training_stream", "training_batch_norm", "training_dropout",
+        "training_checkpoint", "training_restore", "training_keep", "training_resume",
+        "adamw_checkpoint", "adamw_restore", "train_conv_adamw", "train_mse_sgd", "microbatch_size", "accumulate", "sgd", "momentum_velocity", "momentum", "adam_moment1",
         "adam_moment2", "adam", "adamw",
     )
 )

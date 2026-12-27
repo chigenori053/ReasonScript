@@ -405,7 +405,7 @@ ambient behavior:
 - `runtime.*` — input/output and reasoning operations.
 - `tensor.*` — Tensor creation, shape, math, reduction, linear algebra,
   inference, autograd, random generation, conversion, and file I/O.
-- `optimizer.*` — pure SGD, Momentum, Adam, and AdamW update functions.
+- `optimizer.*` — seeded training permutations, uniform samples and image augmentation, integer micro-batch sizing, weighted gradient accumulation, SGD, Momentum, Adam and AdamW updates, [AdamW checkpoints](standard-library.md#training-a-multilayer-cnn-and-resuming-adamw) and [shuffled training state](standard-library.md#resuming-a-shuffled-training-loop).
 - `relation.*` — filtering, counting, sorting, and deduplication over arrays of
   structs.
 - `array.builder()` — transient bulk array construction with `append` and `finish`.

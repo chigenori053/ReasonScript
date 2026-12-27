@@ -1030,7 +1030,8 @@ class TensorRuntime:
         target = self._resolve_tensor_path(path)
         if target.exists() and not overwrite:
             raise TensorError("TIO-005", "Tensor file already exists")
-        payload, checksum = self._encode_tensor_file(value)
+        use_half = os.environ.get("REASONSCRIPT_TENSOR_SAVE_F16") == "1" and self._tensor(value).dtype == "f32"
+        payload, checksum = self._encode_tensor_file(value, use_half=use_half)
         if len(payload) > self.policy.max_artifact_bytes:
             raise TensorError("TIO-003", "Tensor file exceeds resource policy")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1050,7 +1051,7 @@ class TensorRuntime:
                 pass
             raise TensorError("TIO-005", "atomic Tensor write failed") from error
         return {
-            "profile": "reasonscript-tensor-file/1.0",
+            "profile": "reasonscript-tensor-file/f16-1.0" if use_half else "reasonscript-tensor-file/1.0",
             "path": path,
             "byte_size": len(payload),
             "checksum": f"sha256:{checksum}",
@@ -1070,17 +1071,22 @@ class TensorRuntime:
         return candidate
 
     def _encode_tensor_file(
-        self, value: TensorValueRef
+        self, value: TensorValueRef, *, use_half: bool = False
     ) -> tuple[bytes, str]:
         tensor = self._tensor(value)
         body = _pack_tensor_data(tensor)
+        if use_half:
+            try:
+                body = struct.pack(f"<{len(tensor.data)}e", *(v for v, in struct.iter_unpack("<f", body)))
+            except (OverflowError, struct.error) as error:
+                raise TensorError("TSF-010", "Tensor value outside FP16 range") from error
         digest = hashlib.sha256(body).hexdigest()
         header = json.dumps(
             {
                 "byte_size": len(body),
-                "dtype": tensor.dtype,
+                "dtype": "f16" if use_half else tensor.dtype,
                 "payload_sha256": digest,
-                "profile": "reasonscript-tensor-file/1.0",
+                "profile": "reasonscript-tensor-file/f16-1.0" if use_half else "reasonscript-tensor-file/1.0",
                 "shape": list(tensor.shape),
             },
             ensure_ascii=False,
@@ -1104,12 +1110,18 @@ class TensorRuntime:
             raise TensorError("TIO-003", "invalid Tensor file header") from error
         body = payload[12 + header_size :]
         if (
-            header.get("profile") != "reasonscript-tensor-file/1.0"
+            header.get("profile") not in ("reasonscript-tensor-file/1.0", "reasonscript-tensor-file/f16-1.0")
             or header.get("byte_size") != len(body)
             or header.get("payload_sha256") != hashlib.sha256(body).hexdigest()
         ):
             raise TensorError("TIO-004", "Tensor file checksum or size mismatch")
-        values = _unpack_tensor_data(dtype, body)
+        if header["profile"] == "reasonscript-tensor-file/f16-1.0":
+            if dtype != "f16" or len(body) % 2:
+                raise TensorError("TIO-003", "invalid FP16 payload")
+            dtype = "f32"
+            values = [v for v, in struct.iter_unpack("<e", body)]
+        else:
+            values = _unpack_tensor_data(dtype, body)
         if len(values) != _product(shape):
             raise TensorError("TSF-003", "Tensor file shape mismatch")
         return self._new(shape, dtype, values)
@@ -1594,6 +1606,28 @@ class TensorRuntime:
         return results
 
     _OPTIMIZER_ARGUMENT_COUNTS: dict[str, int] = {
+        "optimizer.training_shuffle": 3,
+        "optimizer.training_uniform": 3,
+        "optimizer.training_batch_norm": 4,
+        "optimizer.training_dropout": 4,
+        "optimizer.training_stream": 2,
+        "optimizer.running_stats": 3,
+        "optimizer.inference_batch_norm": 5,
+        "optimizer.fold_batch_norm": 6,
+        "optimizer.learning_rate": 3,
+        "optimizer.save_best": 4,
+        "optimizer.training_image": 7,
+        "optimizer.training_augment": 5,
+        "optimizer.training_checkpoint": 4,
+        "optimizer.training_restore": 1,
+        "optimizer.training_keep": 4,
+        "optimizer.training_resume": 0,
+        "optimizer.adamw_checkpoint": 2,
+        "optimizer.adamw_restore": 1,
+        "optimizer.train_conv_adamw": 9,
+        "optimizer.train_mse_sgd": 5,
+        "optimizer.microbatch_size": 3,
+        "optimizer.accumulate": 3,
         "optimizer.sgd": 3,
         "optimizer.momentum_velocity": 3,
         "optimizer.momentum": 5,
@@ -1608,17 +1642,14 @@ class TensorRuntime:
         function_id: str,
         *args: Any,
         _source_location: dict[str, int] | None = None,
-    ) -> TensorValueRef:
+    ) -> TensorValueRef | list[TensorValueRef] | int | float:
         """Dispatch an `optimizer.*` step function.
 
         Deliberately separate from `call()`/`self.contracts`: Optimizer
         functions are not Tensor Standard Functions (they are not part of
         the `tensor_function_manifest.json` stability contract), have no
-        autograd/trace bookkeeping (their output is a fresh, untracked
-        Tensor -- like `tensor.detach`, never wired onto the grad tape),
-        and every argument is a required positional Tensor or scalar (no
-        `**kwargs`, no argument_contract inference), so reusing `call()`'s
-        machinery would add indirection without buying anything back.
+        autograd bookkeeping and use required positional arguments.
+        Checkpoint operations also accept or return arrays of tensors.
         `_source_location` is still threaded through and attached to any
         raised `TensorError`, matching `call()`'s diagnostics.
         """
@@ -1649,6 +1680,334 @@ class TensorRuntime:
             if _source_location is not None and error.diagnostic.details.get("source_location") is None:
                 error.diagnostic.details["source_location"] = dict(_source_location)
             raise
+
+    @staticmethod
+    def _validate_loader(fields, order):
+        if (len(fields) != 5 or any(int(n) != n or abs(n) >= 2**53 for n in fields)
+                or fields[0] < 0 or not 0 <= fields[1] <= len(order)
+                or not 1 <= fields[2] <= len(order) or sorted(order) != list(range(len(order)))):
+            raise TensorError("OPT-006", "invalid loader state")
+
+    @staticmethod
+    def _word(value):
+        value &= 0xffffffff
+        value = ((value ^ (value >> 16)) * 0x7feb352d) & 0xffffffff
+        value = ((value ^ (value >> 15)) * 0x846ca68b) & 0xffffffff
+        return value ^ (value >> 16)
+
+    def _stream(self, size, seed, stream):
+        if (any(type(n) is not int or not 0 <= n < 2**32 for n in (size, seed, stream))
+                or not 1 <= size <= 2**24):
+            raise TensorError("RNG-001", "invalid training sampler arguments")
+        return self._word(seed ^ self._word(stream + 0x9e3779b9))
+
+    def training_shuffle(self, size, seed, stream):
+        key = self._stream(size, seed, stream)
+        self._validate_shape((size,), "i32")
+        keys = [self._word(key + i) for i in range(24)]
+        order = []
+        for x in range(size):
+            for k in keys:
+                y = (k - x) % size
+                if self._word(k ^ min(x, y) ^ 0x85ebca6b) & 1:
+                    x = y
+            order.append(x)
+        return self._new((size,), "i32", order)
+
+    def training_uniform(self, size, seed, stream):
+        key = self._stream(size, seed, stream)
+        self._validate_shape((size,), "f32")
+        return self._new((size,), "f32", [(self._word(key + i) >> 8) / 2**24 for i in range(size)])
+
+    def training_dropout(self, images, seed, stream, probability):
+        x = self._tensor(images)
+        if not 0 <= probability < 1:
+            raise TensorError("RNG-001", "invalid training sampler arguments")
+        p = struct.unpack("f", struct.pack("f", probability))[0]
+        if x.dtype != "f32" or not 0 <= p < 1:
+            raise TensorError("RNG-001", "invalid training sampler arguments")
+        key = self._stream(len(x.data), seed, stream)
+        keep = struct.unpack("f", struct.pack("f", 1-p))[0]
+        scale = struct.unpack("f", struct.pack("f", 1/keep))[0]
+        mask = [0.0 if (self._word(key+i) >> 8) / 2**24 < p else scale
+                for i in range(len(x.data))]
+        return self.call("tensor.multiply", images, self._new(x.shape, "f32", mask))
+
+    def training_batch_norm(self, images, gamma, beta, epsilon):
+        x = self._tensor(images)
+        if (len(x.shape) < 2 or not all(x.shape) or not 0 < epsilon <= 3.4028234663852886e38
+                or x.dtype != "f32" or any(self._tensor(t).shape != (x.shape[1],)
+                or self._tensor(t).dtype != "f32" for t in (gamma, beta))):
+            raise TensorError("OPT-003", "invalid batch normalization arguments")
+        axes = [i for i in range(len(x.shape)) if i != 1]
+        epsilon = struct.unpack("f", struct.pack("f", epsilon))[0]
+        if not epsilon:
+            raise TensorError("OPT-003", "invalid batch normalization arguments")
+        centered = self.call("tensor.subtract", images, self.call("tensor.mean", images, axes, True))
+        variance = self.call("tensor.mean", self.call("tensor.multiply", centered, centered), axes, True)
+        std = self.call("tensor.sqrt", self.call("tensor.add", variance, epsilon))
+        z = self.call("tensor.divide", centered, std)
+        shape = [1, x.shape[1]] + [1]*(len(x.shape)-2)
+        scaled = self.call("tensor.multiply", z, self.call("tensor.reshape", gamma, shape))
+        y = self.call("tensor.add", scaled, self.call("tensor.reshape", beta, shape))
+        return self.call("tensor.cast", y, "f32")
+
+    def learning_rate(self, completed, milestones, rates):
+        if (type(completed) is not int or completed < 0
+                or not isinstance(milestones, list) or not isinstance(rates, list)
+                or len(rates) != len(milestones)+1
+                or any(type(t) is not int or t <= prev
+                       for prev, t in zip([0]+milestones, milestones))
+                or any(type(r) not in (float, int) or not math.isfinite(r) or r <= 0 for r in rates)):
+            raise TensorError("OPT-003", "invalid learning rate schedule")
+        return float(rates[sum(t <= completed for t in milestones)])
+
+    def save_best(self, packet, path, score, best):
+        if not math.isfinite(score) or not math.isfinite(best):
+            raise TensorError("OPT-003", "invalid validation score")
+        if score > best:
+            self.save(packet, path, True)
+        return float(max(score, best))
+
+    def training_image(self, images, seed, stream, flip, padding, mean, stddev):
+        x = self._tensor(images)
+        if (len(x.shape) != 4 or not all(x.shape) or x.dtype != "f32" or not 0 <= flip <= 1
+                or type(padding) is not int or not 0 <= padding <= min(x.shape[2:])
+                or not abs(mean) <= 3.4028234663852886e38 or not 0 < stddev <= 3.4028234663852886e38):
+            raise TensorError("RNG-001", "invalid training sampler arguments")
+
+        def f32(n):
+            return struct.unpack("f", struct.pack("f", n))[0]
+
+        flip, mean, stddev = map(f32, (flip, mean, stddev))
+        if not stddev:
+            raise TensorError("RNG-001", "invalid training sampler arguments")
+        key = self._stream(len(x.data), seed, stream)
+        batch, channels, height, width = x.shape
+        span = 2*padding+1
+        data = []
+        for n in range(batch):
+            dx = self._word((key ^ 0x5bd1e995) + n) % span - padding
+            dy = self._word((key ^ 0x85ebca6b) + n) % span - padding
+            reverse = (self._word((key ^ 0x27d4eb2d) + n) >> 8) / 2**24 < flip
+            for c in range(channels):
+                for y in range(dy, height+dy):
+                    for col in range(width):
+                        j = (width-1-col if reverse else col) + dx
+                        index = ((n*channels+c)*height+y)*width+j
+                        v = x.data[index] if 0 <= j < width and 0 <= y < height else 0
+                        data.append(f32(f32(f32(v)-mean)/stddev))
+        return self._new(x.shape, "f32", data)
+
+    def _normalization(self, source, stats, fold=False):
+        x, s = self._tensor(source), self._tensor(stats)
+        if (len(x.shape) < 2 or not all(x.shape) or x.dtype != "f32" or s.dtype != "f32"
+                or (fold and len(x.shape) != 4) or s.shape != (2, x.shape[0 if fold else 1])):
+            raise TensorError("OPT-003", "invalid batch normalization arguments")
+        return x, s, s.shape[1]
+
+    def running_stats(self, images, previous, decay):
+        x, s, c = self._normalization(images, previous)
+        if not 0 <= decay <= 1:
+            raise TensorError("OPT-003", "invalid batch normalization arguments")
+        spatial, count = _product(x.shape[2:]), len(x.data)//c
+        stats = [0.]*(2*c)
+        for i, v in enumerate(x.data):
+            stats[i//spatial % c] += v/count
+        for i, v in enumerate(x.data):
+            j = i//spatial % c
+            stats[c+j] += (v-stats[j])**2/count
+        decay = struct.unpack("f", struct.pack("f", decay))[0]
+        return self._new(s.shape, "f32", [v*(1-decay)+p*decay for v, p in zip(stats, s.data)])
+
+    def _affine(self, source, stats, gamma, beta, bias, epsilon, fold):
+        x, s, c = self._normalization(source, stats, fold)
+        params = [self._tensor(a) for a in ([gamma, beta, bias] if fold else [gamma, beta])]
+        if (not 0 < epsilon <= 3.4028234663852886e38 or min(s.data[c:]) < 0
+                or any(a.shape != (c,) or a.dtype != "f32" for a in params)):
+            raise TensorError("OPT-003", "invalid batch normalization arguments")
+        eps = struct.unpack("f", struct.pack("f", epsilon))[0]
+        if not eps:
+            raise TensorError("OPT-003", "invalid batch normalization arguments")
+        k = [v/math.sqrt(var+eps) for v, var in zip(params[0].data, s.data[c:])]
+        b = params[2].data if fold else [0]*c
+        offset = [params[1].data[i]+(b[i]-s.data[i])*k[i] for i in range(c)]
+        if fold:
+            data = [v*k[i//(len(x.data)//c)] for i, v in enumerate(x.data)]
+            return [self._new(x.shape, "f32", data), self._new((c,), "f32", offset)]
+        spatial = _product(x.shape[2:])
+        return self._new(x.shape, "f32", [v*k[i//spatial % c]+offset[i//spatial % c]
+                                          for i, v in enumerate(x.data)])
+
+    def inference_batch_norm(self, images, stats, gamma, beta, epsilon):
+        return self._affine(images, stats, gamma, beta, None, epsilon, False)
+
+    def fold_batch_norm(self, weights, stats, gamma, beta, bias, epsilon):
+        return self._affine(weights, stats, gamma, beta, bias, epsilon, True)
+
+    def training_stream(self, current, following):
+        result = self.load(current)
+        if following != "":
+            self._resolve_tensor_path(following)
+        return result
+
+    def training_augment(self, images, seed, stream, flip, noise):
+        x = self._tensor(images)
+        if (len(x.shape) != 4 or not all(x.shape) or x.dtype != "f32"
+                or not 0 <= flip <= 1 or not 0 <= noise <= 3.4028234663852886e38):
+            raise TensorError("RNG-001", "invalid training sampler arguments")
+        key = self._stream(len(x.data), seed, stream)
+        width, size = x.shape[3], _product(x.shape[1:])
+        def f32(n):
+            return struct.unpack("f", struct.pack("f", n))[0]
+        data = []
+        for i in range(len(x.data)):
+            reverse = (self._word((key ^ 0x27d4eb2d) + i // size) >> 8) / 2**24 < f32(flip)
+            j = i // width * width + width - 1 - i % width if reverse else i
+            unit = (self._word(key + i) >> 8) / 2**24
+            data.append(f32(f32(x.data[j]) + f32((2 * unit - 1) * f32(noise))))
+        return self._new(x.shape, "f32", data)
+
+    def training_checkpoint(self, states, step, fields, order):
+        ids = self._tensor(order)
+        if (not isinstance(fields, list) or any(type(n) is not int for n in fields)
+                or ids.dtype not in ("i32", "i64") or len(ids.shape) != 1):
+            raise TensorError("OPT-006", "invalid loader state")
+        self._validate_loader(fields, ids.data)
+        return self._checkpoint(states, step, [*fields, len(ids.data), *ids.data])
+
+    def training_restore(self, packet):
+        return self._restore(packet, 2)
+
+    def training_resume(self, *args):
+        raise TensorError("OPT-007", "training state requires a resident GPU without profiling")
+
+    training_keep = training_resume
+
+    def adamw_checkpoint(self, states: list[TensorValueRef], step: int) -> TensorValueRef:
+        return self._checkpoint(states, step, [])
+
+    def _checkpoint(self, states, step, loader):
+        if type(step) is not int or step <= 0:
+            raise TensorError("OPT-005", "Optimizer step count must be a positive Int")
+        if not isinstance(states, list) or not states or len(states) % 3 or step > 2147483647:
+            raise TensorError("OPT-006", "invalid AdamW checkpoint")
+        data = [140401, 2 if loader else 1, step, 1, 0, len(states)//3, *loader]
+        for i, ref in enumerate(states):
+            t = self._tensor(ref)
+            if i % 3 == 0:
+                shape = t.shape
+                data.extend([len(shape), *shape])
+            if (t.shape != shape or len(shape) > 32 or not t.data or t.dtype not in ("f32", "f64")
+                    or (i % 3 == 2 and min(t.data) < 0)):
+                raise TensorError("OPT-006", "invalid AdamW state")
+            data.append(int(t.dtype[1:]))
+            data.extend(t.data)
+        return self._new((len(data),), "f64", data)
+
+    def adamw_restore(self, packet: TensorValueRef) -> list[TensorValueRef]:
+        return self._restore(packet, 1)
+
+    def _restore(self, packet, version):
+        t = self._tensor(packet)
+        data = iter(t.data)
+        def integer():
+            x = next(data)
+            if not 0 <= x <= 2147483647 or int(x) != x:
+                raise ValueError
+            return int(x)
+        try:
+            if t.dtype != "f64" or len(t.shape) != 1 or integer() != 140401 or integer() != version:
+                raise ValueError
+            step, scale, stable, count = integer(), next(data), integer(), integer()
+            if not step or not count or stable >= 32 or scale not in [2.0**j for j in range(-8, 16)]:
+                raise ValueError
+            result = [self._new((), "i32", [step])]
+            if version == 2:
+                fields = [next(data) for _ in range(5)]
+                order = [next(data) for _ in range(integer())]
+                self._validate_loader(fields, order)
+                result.extend(self._new((), "i64", [v]) for v in fields)
+                result.append(self._new((len(order),), "i64", order))
+            for _ in range(count):
+                rank = integer()
+                if rank > 32:
+                    raise ValueError
+                shape = tuple([integer() for _ in range(rank)])
+                for j in range(3):
+                    dtype = integer()
+                    if dtype not in (32, 64) or not 0 < _product(shape) <= len(t.data):
+                        raise ValueError
+                    values = [next(data) for _ in range(_product(shape))]
+                    if j == 2 and min(values) < 0:
+                        raise ValueError
+                    result.append(self._new(shape, f"f{dtype}", values))
+            if next(data, None) is not None:
+                raise ValueError
+            return result
+        except (StopIteration, ValueError):
+            raise TensorError("OPT-006", "invalid AdamW checkpoint") from None
+
+    def train_conv_adamw(self, samples: Any, targets: Any, parameter: Any, steps: int,
+                         lr: float, beta1: float, beta2: float, eps: float, decay: float) -> TensorValueRef:
+        x, y, w = (self._tensor(t) for t in (samples, targets, parameter))
+        if type(steps) is not int or steps < 1:
+            raise TensorError("OPT-005", "Optimizer step count must be a positive Int")
+        if (any(t.dtype != "f32" or len(t.shape) != 4 or 0 in t.shape for t in (x, y, w))
+                or x.shape[0] != y.shape[0] or x.shape[2:] != y.shape[2:]
+                or w.shape[:2] != (y.shape[1], x.shape[1]) or w.shape[2:] not in ((1, 1), (3, 3))
+                or steps > 256 or len(y.data)*_product(w.shape[1:])*steps > 1 << 32
+                or not all(math.isfinite(t) and abs(t) <= 3.40282347e38 for t in (lr, beta1, beta2, eps, decay))
+                or not (0 <= beta1 < 1 and 0 <= beta2 < 1 and eps > 0)):
+            raise TensorError("OPT-003", "invalid convolution training graph")
+        caller = set(self._refs)
+        m = v = self.zeros(list(w.shape), "f32")
+        for step in range(1, steps + 1):
+            args = (samples, parameter, None, [1, 1], [w.shape[2] // 2] * 2)
+            z = self.conv2d(*args)
+            dy = [2*(a-b)/len(y.data) if a > 0 else 0.0 for a, b in zip(self._tensor(z).data, y.data)]
+            node = _GradNode("tensor.conv2d", z.tensor_id, args, {})
+            g = self._new(w.shape, "f32", self._conv2d_vjp(node, dy)[1][1])
+            parameter = self.cast(self.adamw(parameter, g, m, v, step, lr, beta1, beta2, eps, decay), "f32")
+            m, v = self.adam_moment1(g, m, beta1), self.adam_moment2(g, v, beta2)
+            keep = {parameter.tensor_id}
+            if step < steps:
+                keep.update((m.tensor_id, v.tensor_id))
+            for temporary in set(self._refs) - caller - keep:
+                self.release(temporary)
+        return parameter
+
+    def train_mse_sgd(self, samples: Any, targets: Any, parameter: Any, steps: int, lr: float) -> TensorValueRef:
+        x, y, w = (self._tensor(v) for v in (samples, targets, parameter))
+        if type(steps) is not int or steps < 1:
+            raise TensorError("OPT-005", "Optimizer step count must be a positive Int")
+        if (any(t.dtype != "f32" or len(t.shape) != 2 or 0 in t.shape for t in (x, y, w))
+                or x.shape[0] != y.shape[0] or w.shape != (x.shape[1], y.shape[1])):
+            raise TensorError("OPT-003", "expected compatible f32 matrices")
+        m, k = x.shape
+        n = y.shape[1]
+        if max(m, n, steps) > 65535 or k > 256 or m*k*n*steps > 1 << 30:
+            raise TensorError("OPT-003", "training loop exceeds limits")
+        xt = self.transpose(samples)
+        for _ in range(steps):
+            error = self.subtract(self.matmul(samples, parameter), targets)
+            gradient = self.multiply(self.matmul(xt, error), 2.0 / (m*n))
+            parameter = self.cast(self.sgd(parameter, gradient, lr), "f32")
+        return parameter
+
+    def microbatch_size(self, samples: Any, targets: Any, parameter: Any) -> int:
+        x, y, w = (self._tensor(v).shape for v in (samples, targets, parameter))
+        if not x or not y or not x[0] or x[0] != y[0]:
+            raise TensorError("OPT-003", "expected matching nonempty sample axes")
+        raw = os.environ.get("REASONSCRIPT_MICROBATCH_BYTES", "")
+        budget = int(raw) if raw.isascii() and raw.isdecimal() and len(raw) <= 19 else 0
+        free = min(budget or (64 << 20), 512 << 20) - 32 * _product(w)
+        cost = max(1, 24 * _product(x[1:]) + 40 * _product(y[1:]))
+        rows = min(x[0], max(1, free // cost))
+        return rows if rows == x[0] or rows < 32 else rows // 32 * 32
+
+    def accumulate(self, total: Any, grad: Any, weight: Any) -> TensorValueRef:
+        return self.add(total, self.multiply(grad, weight))
 
     def sgd(self, param: Any, grad: Any, lr: Any) -> TensorValueRef:
         return self.subtract(param, self.multiply(grad, lr))

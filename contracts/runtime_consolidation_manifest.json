@@ -61,6 +61,12 @@
     ],
     "optimizer": [
       {
+        "name": "optimizer.accumulate",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
         "name": "optimizer.adam",
         "production_fallback": null,
         "python": "reference_only",
@@ -85,6 +91,42 @@
         "rust": "implemented"
       },
       {
+        "name": "optimizer.adamw_checkpoint",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.adamw_restore",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.fold_batch_norm",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.inference_batch_norm",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.learning_rate",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.microbatch_size",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
         "name": "optimizer.momentum",
         "production_fallback": null,
         "python": "reference_only",
@@ -97,7 +139,97 @@
         "rust": "implemented"
       },
       {
+        "name": "optimizer.running_stats",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.save_best",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
         "name": "optimizer.sgd",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.train_conv_adamw",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.train_mse_sgd",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_augment",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_batch_norm",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_checkpoint",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_dropout",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_image",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_keep",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_restore",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_resume",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_shuffle",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_stream",
+        "production_fallback": null,
+        "python": "reference_only",
+        "rust": "implemented"
+      },
+      {
+        "name": "optimizer.training_uniform",
         "production_fallback": null,
         "python": "reference_only",
         "rust": "implemented"

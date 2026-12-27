@@ -1,0 +1,10 @@
+module TrainingLoop {
+  calculation Train -> float {
+    let samples = tensor.random_normal([130, 16], 0.0, 0.5, 42, 0, "f32")
+    let targets = tensor.random_normal([130, 8], 0.0, 0.5, 42, 1, "f32")
+    let w = tensor.zeros([16, 8], "f32")
+    let trained = optimizer.train_mse_sgd(samples, targets, w, 256, 0.05)
+    let residual = tensor.subtract(tensor.matmul(samples, trained), targets)
+    result = tensor.scalar(tensor.mean(tensor.multiply(residual, residual)))
+  }
+}

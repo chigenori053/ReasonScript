@@ -2396,6 +2396,12 @@ def _expression_type(
                 validate_optimizer_call(value)
             except OptimizerSemanticError as error:
                 raise SurfaceValidationError(str(error)) from error
+            if optimizer_call_name(value) in ("optimizer.learning_rate", "optimizer.save_best"):
+                return PrimitiveTypeNode(PrimitiveKind.FLOAT)
+            if optimizer_call_name(value) in ("optimizer.fold_batch_norm","optimizer.adamw_restore","optimizer.training_restore","optimizer.training_resume"):
+                return ArrayTypeNode(NamedTypeNode("Tensor"))
+            if optimizer_call_name(value) in ("optimizer.microbatch_size","optimizer.training_keep"):
+                return PrimitiveTypeNode(PrimitiveKind.INT)
             return NamedTypeNode("Tensor")
         relation_function = relation_call_name(value)
         if relation_function is not None:

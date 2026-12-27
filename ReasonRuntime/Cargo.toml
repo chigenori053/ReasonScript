@@ -5,6 +5,7 @@ members = [
     "crates/vision-core",
     "crates/geometry-core",
     "crates/tensor-core",
+    "crates/tensor-gpu",
     "crates/reasoning-core",
     "crates/computation-ir",
     "crates/runtime-cli",

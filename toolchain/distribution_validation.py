@@ -101,6 +101,25 @@ def validate_source_targets(root: Path) -> None:
             raise DistributionError("IF-DC-002", "Required Python package is missing.", package, package)
 
 
+def _valid_host_safety(report: dict[str, Any]) -> bool:
+    """Accept legacy hosts, but never treat a partial scoped report as legacy."""
+    if type(report.get("unsafe_blocks")) is not int or report["unsafe_blocks"] != 0:
+        return False
+    if not {"unsafe_scope", "gpu_enabled", "gpu_unsafe_sites"}.intersection(report):
+        return True
+    if report.get("unsafe_scope") != ["runtime-cli", "computation-ir"]:
+        return False
+    gpu = report.get("gpu_enabled")
+    if not isinstance(gpu, bool):
+        return False
+    expected = []
+    if gpu:
+        expected = ["tensor-gpu/src/lib.rs", "tensor-gpu/src/simd.rs"]
+        if os.name == "posix":
+            expected.append("tensor-gpu/src/timing.rs")
+    return report.get("gpu_unsafe_sites") == expected
+
+
 def validate_staged_distribution(root: Path, repository_root: Path | None = None) -> dict[str, Any]:
     root = root.resolve()
     for component, relative in COMPONENTS:
@@ -231,8 +250,9 @@ def validate_staged_distribution(root: Path, repository_root: Path | None = None
         ) from error
     if (
         proc.returncode
+        or not isinstance(host_native, dict)
         or host_native.get("ok") is not True
-        or host_native.get("unsafe_blocks") != 0
+        or not _valid_host_safety(host_native)
         or host_native.get("profile") != "reasonscript-runtime-host/1.0"
     ):
         raise DistributionError(
@@ -242,7 +262,8 @@ def validate_staged_distribution(root: Path, repository_root: Path | None = None
     payload["runtime_host"] = {
         "path": str(runtime_host),
         "profile": host_native.get("profile"),
-        "unsafe_blocks": 0,
+        "unsafe_blocks": host_native["unsafe_blocks"],
+        **{key: host_native[key] for key in ("unsafe_scope", "gpu_enabled", "gpu_unsafe_sites") if key in host_native},
     }
     cluster_binary = _cluster_binary(root)
     if cluster_binary is None:

@@ -6,16 +6,9 @@ Adam/AdamW, expressed as pure step functions over Tensors, following the
 same "backend neutral registry + numeric execution stays in
 `.runtime`" split as `frontend.tensor.integration` for `tensor.*`.
 
-Unlike `tensor.*`, every `optimizer.*` function returns a single new
-Tensor (never a struct): ReasonScript's static type checker only
-resolves `.field` access on a `NamedTypeNode` that has a matching
-`StructDeclarationNode` in scope (see
-`frontend/language_surface/validation.py`'s `_expression_type` for
-`MemberAccessNode`), and there is no such declaration for a synthetic
-"optimizer step result" type. Returning one Tensor per call sidesteps
-that gap entirely rather than reintroducing it (the same gap is why
-`tensor.save`'s `TensorArtifactReceipt` result can be stored but not
-field-accessed today). Callers that need `param` and updated
+Updates return individual tensors. Checkpoint restores return tensor
+arrays. The resident commit and microbatch size return integers.
+Callers that need `param` and updated
 optimizer state (velocity / first and second moment) call the relevant
 functions for each value they want to keep, e.g.:
 
@@ -44,6 +37,28 @@ from .integration import _UNKNOWN, _literal
 # plain Int/Float scalar, exactly like `tensor.softmax(input, axis)`
 # mixes a Tensor and an Int today.
 OPTIMIZER_SIGNATURES: dict[str, int] = {
+    "optimizer.training_shuffle": 3,
+    "optimizer.training_uniform": 3,
+    "optimizer.training_batch_norm": 4,
+    "optimizer.training_dropout": 4,
+    "optimizer.training_stream": 2,
+    "optimizer.running_stats": 3,
+    "optimizer.inference_batch_norm": 5,
+    "optimizer.fold_batch_norm": 6,
+    "optimizer.learning_rate": 3,
+    "optimizer.save_best": 4,
+    "optimizer.training_image": 7,
+    "optimizer.training_augment": 5,
+    "optimizer.training_checkpoint": 4,
+    "optimizer.training_restore": 1,
+    "optimizer.training_keep": 4,
+    "optimizer.training_resume": 0,
+    "optimizer.adamw_checkpoint": 2,
+    "optimizer.adamw_restore": 1,
+    "optimizer.train_conv_adamw": 9,
+    "optimizer.train_mse_sgd": 5,
+    "optimizer.microbatch_size": 3,
+    "optimizer.accumulate": 3,
     "optimizer.sgd": 3,  # param, grad, lr
     "optimizer.momentum_velocity": 3,  # grad, velocity, momentum
     "optimizer.momentum": 5,  # param, grad, velocity, lr, momentum
@@ -58,6 +73,28 @@ OPTIMIZER_SIGNATURES: dict[str, int] = {
 # passed where a Tensor is required" static check `tensor.*` already
 # does (TSF-015's Optimizer counterpart).
 _TENSOR_ARGUMENT_POSITIONS: dict[str, tuple[int, ...]] = {
+    "optimizer.training_shuffle": (),
+    "optimizer.training_uniform": (),
+    "optimizer.training_batch_norm": (0, 1, 2),
+    "optimizer.training_dropout": (0,),
+    "optimizer.training_stream": (),
+    "optimizer.running_stats": (0, 1),
+    "optimizer.inference_batch_norm": (0, 1, 2, 3),
+    "optimizer.fold_batch_norm": (0, 1, 2, 3, 4),
+    "optimizer.learning_rate": (),
+    "optimizer.save_best": (0,),
+    "optimizer.training_image": (0,),
+    "optimizer.training_augment": (0,),
+    "optimizer.training_checkpoint": (3,),
+    "optimizer.training_restore": (0,),
+    "optimizer.training_keep": (3,),
+    "optimizer.training_resume": (),
+    "optimizer.adamw_checkpoint": (),
+    "optimizer.adamw_restore": (0,),
+    "optimizer.train_conv_adamw": (0, 1, 2),
+    "optimizer.train_mse_sgd": (0, 1, 2),
+    "optimizer.microbatch_size": (0, 1, 2),
+    "optimizer.accumulate": (0, 1),
     "optimizer.sgd": (0, 1),
     "optimizer.momentum_velocity": (0, 1),
     "optimizer.momentum": (0, 1, 2),

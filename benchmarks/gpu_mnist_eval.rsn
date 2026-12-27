@@ -1,0 +1,37 @@
+module MnistEval {
+  calculation Evaluate -> float {
+    let state = optimizer.adamw_restore(tensor.load("model.rstensor"))
+    let a = state[1]
+    let b = state[4]
+    let c = state[7]
+    let d = state[10]
+    let e = state[13]
+    let test = tensor.load("test.rstensor")
+    let expected = tensor.load("expected.rstensor")
+    let cursor = 0
+    let total = 0.0
+    while cursor < 10000 {
+      let x = tensor.narrow(test,0,cursor,1000)
+      let y = tensor.narrow(expected,0,cursor,1000)
+      let ta = tensor.conv2d(x,a,null,[1,1],[1,1],[1,1],1)
+      let tar = tensor.relu(ta)
+      let tpoola = tensor.avg_pool2d(tar,[2,2],[2,2],[0,0])
+      let tb = tensor.conv2d(tpoola,b,null,[1,1],[1,1],[1,1],1)
+      let tbr = tensor.relu(tb)
+      let tpoolb = tensor.avg_pool2d(tbr,[2,2],[2,2],[0,0])
+      let tc = tensor.conv2d(tpoolb,c,null,[1,1],[1,1],[1,1],1)
+      let tcr = tensor.relu(tc)
+      let td = tensor.conv2d(tcr,d,null,[1,1],[0,0],[1,1],1)
+      let tdr = tensor.relu(td)
+      let te = tensor.conv2d(tdr,e,null,[1,1],[0,0],[1,1],1)
+      let prediction = tensor.softmax(te,1)
+      let lp = tensor.log(prediction)
+      let weighted = tensor.multiply(lp,y)
+      let score = tensor.sum(weighted,[1,2,3])
+      total = total - tensor.scalar(tensor.sum(score))
+      tensor.save(te,string.concat(string.concat("scores",string.from_int(cursor)),".rstensor"),true)
+      cursor = cursor + 1000
+    }
+    result = total / 10000.0
+  }
+}

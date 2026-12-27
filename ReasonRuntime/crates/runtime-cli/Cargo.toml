@@ -17,3 +17,6 @@ reasonscript-computation-ir = { path = "../computation-ir" }
 # -- plain serde_json::Map is BTreeMap-backed and would silently
 # alphabetize the keys instead.
 serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[features]
+gpu = ["reasonscript-computation-ir/gpu"]

@@ -17,15 +17,42 @@ use crate::store::TensorData;
 const MAGIC: &[u8; 8] = b"RSNTNSR1";
 pub const PROFILE: &str = "reasonscript-tensor-file/1.0";
 
+pub const HALF_PROFILE: &str = "reasonscript-tensor-file/f16-1.0";
+
+pub fn encode_half(tensor: &TensorData) -> Result<(Vec<u8>, String)> {
+    if tensor.dtype != Dtype::F32 {
+        return Err(TensorCoreError::new("TSF-002", "FP16 storage expects f32"));
+    }
+    let mut bytes = Vec::with_capacity(tensor.data.len() * 2);
+    for &v in &tensor.data {
+        let x = half::f16::from_f32(v as f32);
+        if !x.is_finite() {
+            return Err(TensorCoreError::new(
+                "TSF-010",
+                "Tensor value outside FP16 range",
+            ));
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    Ok(encode_body(tensor, bytes, HALF_PROFILE, "f16"))
+}
+
 pub fn encode(tensor: &TensorData) -> (Vec<u8>, String) {
-    let body = pack(tensor);
+    encode_body(tensor, pack(tensor), PROFILE, tensor.dtype.name())
+}
+fn encode_body(
+    tensor: &TensorData,
+    body: Vec<u8>,
+    profile: &str,
+    dtype: &str,
+) -> (Vec<u8>, String) {
     let digest = Sha256::digest(&body);
     let checksum = hex(&digest);
     let header = serde_json::json!({
         "byte_size": body.len(),
-        "dtype": tensor.dtype.name(),
+        "dtype": dtype,
         "payload_sha256": checksum,
-        "profile": PROFILE,
+        "profile": profile,
         "shape": tensor.shape,
     });
     let header_bytes = serde_json::to_vec(&header).expect("header always serializes");
@@ -38,6 +65,11 @@ pub fn encode(tensor: &TensorData) -> (Vec<u8>, String) {
 }
 
 pub fn decode(payload: &[u8]) -> Result<TensorData> {
+    decode_verified(payload).map(|(t, _)| t)
+}
+
+/// Return the verified payload identity alongside the decoded tensor.
+pub(crate) fn decode_verified(payload: &[u8]) -> Result<(TensorData, [u8; 32])> {
     if payload.len() < 12 || &payload[..8] != MAGIC {
         return Err(TensorCoreError::new("TIO-003", "invalid Tensor file magic"));
     }
@@ -55,8 +87,10 @@ pub fn decode(payload: &[u8]) -> Result<TensorData> {
     let profile = header.get("profile").and_then(|v| v.as_str());
     let byte_size = header.get("byte_size").and_then(|v| v.as_u64());
     let payload_sha256 = header.get("payload_sha256").and_then(|v| v.as_str());
-    let digest = hex(&Sha256::digest(body));
-    if profile != Some(PROFILE)
+    let checksum = Sha256::digest(body);
+    let digest = hex(&checksum);
+    let half = profile == Some(HALF_PROFILE);
+    if (!half && profile != Some(PROFILE))
         || byte_size != Some(body.len() as u64)
         || payload_sha256 != Some(digest.as_str())
     {
@@ -70,7 +104,14 @@ pub fn decode(payload: &[u8]) -> Result<TensorData> {
         .get("dtype")
         .and_then(|v| v.as_str())
         .ok_or_else(|| TensorCoreError::new("TSF-002", "missing dtype in Tensor file header"))?;
-    let dtype = Dtype::parse(dtype_name)?;
+    let dtype = if half {
+        if dtype_name != "f16" || body.len() % 2 != 0 {
+            return Err(TensorCoreError::new("TIO-003", "invalid FP16 payload"));
+        }
+        Dtype::F32
+    } else {
+        Dtype::parse(dtype_name)?
+    };
     let shape: Vec<usize> = header
         .get("shape")
         .and_then(|v| v.as_array())
@@ -80,14 +121,20 @@ pub fn decode(payload: &[u8]) -> Result<TensorData> {
         .map(|v| v as usize)
         .collect();
 
-    let data = unpack(dtype, body)?;
+    let data = if half {
+        body.chunks_exact(2)
+            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f64())
+            .collect()
+    } else {
+        unpack(dtype, body)?
+    };
     if data.len() != product(&shape) {
         return Err(TensorCoreError::new(
             "TSF-003",
             "Tensor file shape mismatch",
         ));
     }
-    Ok(TensorData { shape, dtype, data })
+    Ok((TensorData { shape, dtype, data }, checksum.into()))
 }
 
 fn pack(tensor: &TensorData) -> Vec<u8> {
@@ -129,4 +176,27 @@ fn unpack(dtype: Dtype, body: &[u8]) -> Result<Vec<f64>> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+    #[test]
+    fn fp16_file_roundtrip_range_and_checksum() {
+        let mut t = TensorData {
+            shape: vec![3],
+            dtype: Dtype::F32,
+            data: vec![-2., 1.0001, 65504.],
+        };
+        let (mut payload, _) = encode_half(&t).unwrap();
+        let n = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+        assert_eq!(payload.len(), 12 + n + 6);
+        let result = decode(&payload).unwrap();
+        assert_eq!(result.dtype, Dtype::F32);
+        assert_eq!(result.data, [-2., 1., 65504.]);
+        *payload.last_mut().unwrap() ^= 1;
+        assert!(decode(&payload).is_err());
+        t.data[0] = 70000.;
+        assert!(encode_half(&t).is_err());
+    }
 }

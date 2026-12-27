@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `reason-runtime-host` -- versioned ReasonScript execution host.
 //!
 //! Reads a `reasonscript-runtime-request/1.0` envelope (file path argument,
@@ -63,6 +64,43 @@ fn main() -> ExitCode {
 
 fn run_main() -> ExitCode {
     let path = env::args().nth(1);
+    if path.as_deref() == Some("--serve") {
+        use std::io::BufRead;
+
+        // Release training state and the device before thread-local teardown,
+        // including EOF, input errors and unwinding.
+        #[cfg(feature = "gpu")]
+        struct WorkerGuard;
+        #[cfg(feature = "gpu")]
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                reasonscript_computation_ir::optimizer_dispatch::release_worker();
+            }
+        }
+        #[cfg(feature = "gpu")]
+        let _worker = WorkerGuard;
+
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else {
+                return ExitCode::FAILURE;
+            };
+            match serde_json::from_str::<serde_json::Value>(&line) {
+                Ok(request) if request["schema"] == REQUEST_SCHEMA => {
+                    let status = run_request(&request);
+                    #[cfg(feature = "gpu")]
+                    reasonscript_computation_ir::optimizer_dispatch::finish_request(
+                        status == ExitCode::SUCCESS,
+                    );
+                    #[cfg(not(feature = "gpu"))]
+                    let _ = status;
+                }
+                _ => {
+                    fail_request("", "RTH-PROTO-001", "expected one runtime request per line");
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     if path.as_deref() == Some("verify-native") {
         println!(
             "{}",
@@ -73,7 +111,11 @@ fn run_main() -> ExitCode {
                 "result_schema": RESULT_SCHEMA,
                 "runtime_abi": reasonscript_computation_ir::ir::RUNTIME_ABI,
                 "input_abi": "reasonscript-input/1.0",
+                // Enforced by forbid(unsafe_code) in both crate roots.
                 "unsafe_blocks": 0,
+                "unsafe_scope": ["runtime-cli", "computation-ir"],
+                "gpu_enabled": cfg!(feature = "gpu"),
+                "gpu_unsafe_sites": gpu_unsafe_sites(),
             })
         );
         return ExitCode::SUCCESS;
@@ -94,13 +136,37 @@ fn run_main() -> ExitCode {
     run_legacy(&source)
 }
 
+// First-party GPU exceptions are audited against rustc diagnostics in CI.
+fn gpu_unsafe_sites() -> &'static [&'static str] {
+    &[
+        #[cfg(feature = "gpu")]
+        "tensor-gpu/src/lib.rs",
+        #[cfg(feature = "gpu")]
+        "tensor-gpu/src/simd.rs",
+        #[cfg(all(feature = "gpu", unix))]
+        "tensor-gpu/src/timing.rs",
+    ]
+}
+
+fn configure_gpu(vm: &mut Vm<'_>) -> Result<(), String> {
+    match env::var("REASONSCRIPT_GPU").as_deref() {
+        Ok("1") => vm.enable_gpu(),
+        Ok("auto") => vm.configure_gpu(true),
+        Ok("0") | Err(env::VarError::NotPresent) => Ok(()),
+        _ => Err("REASONSCRIPT_GPU must be 0, 1 or auto".into()),
+    }
+}
+
 fn run_legacy(source: &str) -> ExitCode {
     let program = match decode(source) {
         Ok(program) => program,
         Err(error) => return fail("IR-DECODE-001", &error.to_string()),
     };
 
-    let vm = Vm::with_numeric_mode(&program, numeric_mode_from_env());
+    let mut vm = Vm::with_numeric_mode(&program, numeric_mode_from_env());
+    if let Err(message) = configure_gpu(&mut vm) {
+        return fail("RT-GPU-001", &message);
+    }
     match vm.run_calculations(&program) {
         Ok(calculations) => {
             let mut results = serde_json::Map::new();
@@ -197,15 +263,28 @@ fn run_request(request: &serde_json::Value) -> ExitCode {
         .get("limits")
         .and_then(serde_json::Value::as_object)
         .unwrap();
-    let max_input_elements = match input_limit(limits, "max_input_elements", reasonscript_computation_ir::input_abi::MAX_INPUT_ELEMENTS) {
-        Ok(value) => value.unwrap_or(reasonscript_computation_ir::input_abi::DEFAULT_MAX_INPUT_ELEMENTS),
+    let max_input_elements = match input_limit(
+        limits,
+        "max_input_elements",
+        reasonscript_computation_ir::input_abi::MAX_INPUT_ELEMENTS,
+    ) {
+        Ok(value) => {
+            value.unwrap_or(reasonscript_computation_ir::input_abi::DEFAULT_MAX_INPUT_ELEMENTS)
+        }
         Err(message) => return fail_request(request_id, "RTH-PROTO-004", &message),
     };
-    let max_input_bytes = match input_limit(limits, "max_input_bytes", reasonscript_computation_ir::input_abi::MAX_INPUT_BYTES) {
+    let max_input_bytes = match input_limit(
+        limits,
+        "max_input_bytes",
+        reasonscript_computation_ir::input_abi::MAX_INPUT_BYTES,
+    ) {
         Ok(value) => value,
         Err(message) => return fail_request(request_id, "RTH-PROTO-004", &message),
     };
-    let input_limits = reasonscript_computation_ir::input_abi::InputLimits { max_elements: max_input_elements, max_bytes: max_input_bytes };
+    let input_limits = reasonscript_computation_ir::input_abi::InputLimits {
+        max_elements: max_input_elements,
+        max_bytes: max_input_bytes,
+    };
     let mut tensor_policy = TensorPolicy::default();
     tensor_policy.max_rank = limit(limits, "max_rank", tensor_policy.max_rank);
     tensor_policy.max_elements = limit(limits, "max_elements", tensor_policy.max_elements);
@@ -284,6 +363,9 @@ fn run_request(request: &serde_json::Value) -> ExitCode {
         max_call_depth,
         max_loop_iterations,
     );
+    if let Err(message) = configure_gpu(&mut vm) {
+        return fail_request(request_id, "RT-GPU-001", &message);
+    }
     vm.configure_foundation_limits(
         limit(
             limits,
@@ -429,15 +511,24 @@ fn run_request(request: &serde_json::Value) -> ExitCode {
     // State causality auto-enables the reasoning state, so set this first.
     vm.configure_reasoning_state(reasoning_state_mode);
     vm.configure_state_causality(state_causality_mode);
+    #[cfg(all(feature = "gpu", unix))]
+    let cpu_start = reasonscript_computation_ir::thread_cpu_ns();
     let execution_started = Instant::now();
     let execution = match (request.get("entry"), request.get("inputs")) {
         (None, None) => vm.run_calculations(&program),
-        (Some(entry), Some(inputs)) if entry.is_string() => vm.run_entry_with_limits(&program, entry.as_str().unwrap(), inputs, input_limits),
-        _ => Err(reasonscript_computation_ir::RuntimeError::new("RTH-INPUT-001", "entry and inputs must be supplied together")),
+        (Some(entry), Some(inputs)) if entry.is_string() => {
+            vm.run_entry_with_limits(&program, entry.as_str().unwrap(), inputs, input_limits)
+        }
+        _ => Err(reasonscript_computation_ir::RuntimeError::new(
+            "RTH-INPUT-001",
+            "entry and inputs must be supplied together",
+        )),
     };
     match execution {
         Ok(calculations) => {
             let runtime_execution_ns = execution_started.elapsed().as_nanos() as u64;
+            #[cfg(all(feature = "gpu", unix))]
+            let cpu_end = reasonscript_computation_ir::thread_cpu_ns();
             let causal_bridge = match causal_source {
                 CausalObservationSource::External => external_causal(causal_observations),
                 CausalObservationSource::Native => vm.causal_bridge(causal_source),
@@ -486,6 +577,24 @@ fn run_request(request: &serde_json::Value) -> ExitCode {
                 );
             }
             let mut runtime_metrics = vm.runtime_metrics();
+            #[cfg(all(feature = "gpu", unix))]
+            if let Some(gpu) = runtime_metrics
+                .get_mut("gpu")
+                .filter(|v| v["kernel_ns"].is_object())
+            {
+                let cpu = cpu_end
+                    .zip(cpu_start)
+                    .and_then(|(end, start)| end.checked_sub(start));
+                let kernels: f64 = gpu["kernel_ns"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .filter_map(|a| a.as_array())
+                    .flatten()
+                    .filter_map(|v| v.as_f64())
+                    .sum();
+                gpu["profile"] = serde_json::json!({"wall_ns":runtime_execution_ns,"cpu_thread_ns":cpu,"gpu_compute_ns":kernels,"gpu_wait_ns":gpu["wait_ns"]});
+            }
             if request
                 .pointer("/context/benchmark_metrics")
                 .and_then(serde_json::Value::as_bool)
@@ -528,6 +637,7 @@ fn run_request(request: &serde_json::Value) -> ExitCode {
             // Trace arrays can hold many events; move them into their
             // placeholders rather than letting `json!` deep-copy each one.
             let metadata = &mut payload["metadata"];
+
             for (key, events) in [
                 ("trace", combined_trace),
                 ("loop_trace", loop_trace),
@@ -595,10 +705,15 @@ fn read_source(path: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn input_limit(limits: &serde_json::Map<String, serde_json::Value>, name: &str, maximum: usize) -> Result<Option<usize>, String> {
+fn input_limit(
+    limits: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    maximum: usize,
+) -> Result<Option<usize>, String> {
     match limits.get(name) {
         None => Ok(None),
-        Some(value) => value.as_u64()
+        Some(value) => value
+            .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n > 0 && n <= maximum)
             .map(Some)
