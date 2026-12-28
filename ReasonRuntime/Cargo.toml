@@ -8,5 +8,6 @@ members = [
     "crates/tensor-gpu",
     "crates/reasoning-core",
     "crates/computation-ir",
+    "crates/compiler-core",
     "crates/runtime-cli",
 ]

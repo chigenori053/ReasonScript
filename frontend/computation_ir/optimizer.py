@@ -988,10 +988,9 @@ def _local_cse(instructions: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
 
     `available` maps an expression's structural key to the name of a
     local already proven to hold that exact value. Before processing
-    each `assign`, every cached entry whose expression reads the
-    about-to-be-overwritten target is invalidated (that local's value is
-    changing, so any expression computed from its *old* value is no
-    longer reproducible by reading it now). A self-referential assign
+    each `assign`, invalidate entries that read the target or store their
+    result in it. Even a constant becomes unavailable when the local
+    holding it is overwritten. A self-referential assign
     (`x = x + 1`) is looked up against the cache normally but never
     itself cached: "x" now holds "old x + 1", which is not what the
     syntactic expression `x + 1` means going forward (that will mean
@@ -1014,7 +1013,10 @@ def _local_cse(instructions: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
         if not _is_side_effect_free(expr):
             available.clear()
 
-        stale_keys = [key for key, (cached_expr, _) in available.items() if _reads_name(cached_expr, target)]
+        stale_keys = [
+            key for key, (cached_expr, holder) in available.items()
+            if holder == target or _reads_name(cached_expr, target)
+        ]
         for key in stale_keys:
             del available[key]
 
@@ -1047,10 +1049,9 @@ def _is_cse_eligible(expr: dict[str, Any]) -> bool:
         return False  # never dedupe calls: see module docstring
     if op == "const" or op == "local":
         return True
-    if op == "array":
-        return all(_is_cse_eligible(item) for item in expr["elements"])
-    if op == "struct":
-        return all(_is_cse_eligible(value) for value in expr["fields"].values())
+    if op in {"array", "struct"}:
+        # Each literal allocates a distinct mutable value, even with identical fields.
+        return False
     if op == "unary":
         return _is_cse_eligible(expr["operand"])
     if op in ("binary", "comparison", "logical"):

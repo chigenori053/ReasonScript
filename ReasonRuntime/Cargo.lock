@@ -793,6 +793,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reasonscript-compiler-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "reasonscript-computation-ir"
 version = "0.1.0"
 dependencies = [

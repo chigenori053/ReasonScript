@@ -1,0 +1,158 @@
+//! Resolve calculation references without recursing through the dependency graph.
+use crate::{
+    parser::{Declaration, Expr, Loop, Statement},
+    Diagnostic, Kind,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub(crate) fn dependency_order(calculations: &[Declaration]) -> Result<Vec<usize>, Diagnostic> {
+    let names: HashMap<_, _> = calculations
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.value, i))
+        .collect();
+    let mut users = vec![Vec::new(); calculations.len()];
+    let mut counts = Vec::new();
+    let mut ready = VecDeque::new();
+    for (index, calc) in calculations.iter().enumerate() {
+        let mut locals = HashSet::new();
+        let mut refs = HashSet::new();
+        statements(&calc.body, &mut locals, &names, &mut refs)?;
+        if refs.contains(&index) {
+            return Err(calc
+                .name
+                .error("NATIVE-UNSUPPORTED", "self references are not supported"));
+        }
+        if refs.is_empty() {
+            ready.push_back(index);
+        }
+        counts.push(refs.len());
+        for required in refs {
+            users[required].push(index);
+        }
+    }
+    let mut order = Vec::new();
+    while let Some(next) = ready.pop_front() {
+        order.push(next);
+        for &user in &users[next] {
+            counts[user] -= 1;
+            if counts[user] == 0 {
+                ready.push_back(user);
+            }
+        }
+    }
+    if order.len() != calculations.len() {
+        let mut blocked: Vec<_> = calculations
+            .iter()
+            .zip(counts)
+            .filter_map(|(c, n)| (n > 0).then_some(c.name.value))
+            .collect();
+        blocked.sort_unstable();
+        return Err(calculations[0].name.error(
+            "TYP-0001",
+            format!("CAL-030 Dependency Cycle Detected: {}", blocked.join(", ")),
+        ));
+    }
+    Ok(order)
+}
+
+fn statements<'a>(
+    body: &[Statement<'a>],
+    locals: &mut HashSet<&'a str>,
+    names: &HashMap<&str, usize>,
+    refs: &mut HashSet<usize>,
+) -> Result<(), Diagnostic> {
+    for stmt in body {
+        match stmt {
+            Statement::Assign {
+                name,
+                value,
+                declare,
+                ..
+            } => {
+                references(value, locals, names, refs)?;
+                if *declare && !locals.insert(name.value) {
+                    return Err(name.error(
+                        "TYP-0001",
+                        format!("CAL-021 duplicate binding: {}", name.value),
+                    ));
+                }
+            }
+            Statement::Update(_, target, value) => {
+                references(target, locals, names, refs)?;
+                references(value, locals, names, refs)?;
+            }
+            Statement::Exit(_, value) => references(value, locals, names, refs)?,
+            Statement::If(_, branches, otherwise) => {
+                for (condition, arm) in branches {
+                    references(condition, locals, names, refs)?;
+                    statements(arm, &mut locals.clone(), names, refs)?;
+                }
+                if let Some(arm) = otherwise {
+                    statements(arm, &mut locals.clone(), names, refs)?;
+                }
+            }
+            Statement::Match(_, subject, arms) => {
+                references(subject, locals, names, refs)?;
+                for arm in arms {
+                    let mut inner = locals.clone();
+                    arm.pattern.bindings(&mut inner);
+                    if let Some(test) = &arm.guard {
+                        references(test, &inner, names, refs)?;
+                    }
+                    statements(&arm.body, &mut inner, names, refs)?;
+                }
+            }
+            Statement::Repeat(_, kind, body) => {
+                let mut inner = locals.clone();
+                match kind {
+                    Loop::While(test) => references(test, locals, names, refs)?,
+                    Loop::For(iterator, expr) => {
+                        references(expr, locals, names, refs)?;
+                        inner.insert(iterator.value);
+                    }
+                    Loop::Forever => (),
+                }
+                statements(body, &mut inner, names, refs)?;
+            }
+            Statement::Transfer(_) => (),
+        }
+    }
+    Ok(())
+}
+
+fn references(
+    expr: &Expr,
+    locals: &HashSet<&str>,
+    names: &HashMap<&str, usize>,
+    refs: &mut HashSet<usize>,
+) -> Result<(), Diagnostic> {
+    match expr {
+        Expr::Atom(t) if t.token_type == Kind::Identifier && !locals.contains(t.value) => {
+            if let Some(index) = names.get(t.value) {
+                refs.insert(*index);
+            }
+            // Unknown names are diagnosed during typed lowering, which also
+            // knows enum namespaces and the lexical scope of each guard.
+        }
+        Expr::Atom(_) | Expr::Float(_) | Expr::String(_) => (),
+        Expr::Call(_, _, args, _) | Expr::Collection(_, args) | Expr::ArrayCall(_, args, _) => {
+            for arg in args {
+                references(arg, locals, names, refs)?;
+            }
+        }
+        Expr::Struct(_, fields) => {
+            for (_, e) in fields {
+                references(e, locals, names, refs)?;
+            }
+        }
+        Expr::Member(operand, _) | Expr::Unary(_, operand) => {
+            references(operand, locals, names, refs)?
+        }
+        Expr::Binary(_, left, right) => {
+            references(left, locals, names, refs)?;
+            references(right, locals, names, refs)?;
+        }
+    }
+    Ok(())
+}

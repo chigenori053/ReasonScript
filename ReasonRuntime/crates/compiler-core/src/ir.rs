@@ -1,0 +1,409 @@
+//! Scalar subset of the existing computation IR. The frontend never links the VM.
+mod collections;
+mod control;
+mod helpers;
+use crate::{
+    inline::Templates,
+    parser::{Declaration, Expr, Module, Type},
+    Diagnostic, Kind, Token,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+struct Typed {
+    ty: Type,
+    ir: Value,
+}
+
+impl Typed {
+    fn int(value: i64) -> Self {
+        Self {
+            ty: Type::Int,
+            ir: json!({"op":"const","kind":"int","value":value}),
+        }
+    }
+    fn float(value: f64) -> Self {
+        Self {
+            ty: Type::Float,
+            ir: json!({"op":"const","kind":"float","value":value}),
+        }
+    }
+    fn boolean(value: bool) -> Self {
+        Self {
+            ty: Type::Bool,
+            ir: json!({"op":"const","kind":"bool","value":value}),
+        }
+    }
+
+    fn unary(self, op: Token, optimize: bool) -> Result<Self, Diagnostic> {
+        if matches!(self.ty, Type::Optional(_)) {
+            return Err(op.error("TYP-0001", "OV-4 CannotUseOptionalAsValue"));
+        }
+        let operator = match (op.value, &self.ty) {
+            ("!", Type::Bool) => "Not",
+            ("-", Type::Int | Type::Float) => "Negate",
+            ("!", _) => return Err(op.error("TYP-0001", "TYPE-V006 logical operand must be Bool")),
+            _ => {
+                return Err(op.error(
+                    "TYP-0001",
+                    "TYPE-V004 arithmetic operand must be Int or Float",
+                ))
+            }
+        };
+        if optimize {
+            let value = &self.ir["value"];
+            if let Some(v) = value.as_bool() {
+                return Ok(Self::boolean(!v));
+            }
+            if value.is_f64() {
+                return Ok(Self::float(-value.as_f64().unwrap()));
+            }
+            if let Some(v) = value.as_i64().and_then(i64::checked_neg) {
+                return Ok(Self::int(v));
+            }
+        }
+        Ok(Self {
+            ty: self.ty,
+            ir: json!({"op":"unary","operator":operator,"operand":self.ir}),
+        })
+    }
+
+    fn binary(self, op: Token, rhs: Self, optimize: bool) -> Result<Self, Diagnostic> {
+        if (matches!(self.ty, Type::Optional(_)) || matches!(rhs.ty, Type::Optional(_)))
+            && (!matches!(op.value, "==" | "!=") || !self.ty.accepts(&rhs.ty))
+        {
+            return Err(op.error("TYP-0001", "OV-4 CannotUseOptionalAsValue"));
+        }
+        let (family, operator) = match op.value {
+            "+" => ("binary", "Add"),
+            "-" => ("binary", "Subtract"),
+            "*" => ("binary", "Multiply"),
+            "/" => ("binary", "Divide"),
+            "%" => ("binary", "Modulo"),
+            "==" => ("comparison", "Equal"),
+            "!=" => ("comparison", "NotEqual"),
+            ">" => ("comparison", "GreaterThan"),
+            ">=" => ("comparison", "GreaterThanOrEqual"),
+            "<" => ("comparison", "LessThan"),
+            "<=" => ("comparison", "LessThanOrEqual"),
+            "&&" => ("logical", "And"),
+            "||" => ("logical", "Or"),
+            _ => return Err(op.error("NATIVE-UNSUPPORTED", "unsupported operator")),
+        };
+        let numeric =
+            matches!(self.ty, Type::Int | Type::Float) && matches!(rhs.ty, Type::Int | Type::Float);
+        let invalid = match family {
+            "binary" if !numeric => Some("TYPE-V004 arithmetic operands must be Int or Float"),
+            "logical" if self.ty != Type::Bool || rhs.ty != Type::Bool => {
+                Some("TYPE-V006 logical operands must be Bool")
+            }
+            "comparison" if !numeric && !self.ty.accepts(&rhs.ty) => {
+                Some("TYPE-V005 comparison operands must have the same type")
+            }
+            "comparison"
+                if matches!(self.ty, Type::Bool | Type::Named(_))
+                    && !matches!(op.value, "==" | "!=") =>
+            {
+                Some("CV-2 comparison operands must be comparable")
+            }
+            _ => None,
+        };
+        if let Some(msg) = invalid {
+            return Err(op.error("TYP-0001", msg));
+        }
+        if optimize {
+            if let Some(folded) = fold(op.value, &self.ir["value"], &rhs.ir["value"]) {
+                return Ok(folded);
+            }
+        }
+        Ok(Self {
+            ty: if family == "binary" {
+                if op.value == "/" || self.ty == Type::Float || rhs.ty == Type::Float {
+                    Type::Float
+                } else {
+                    Type::Int
+                }
+            } else {
+                Type::Bool
+            },
+            ir: json!({"op":family,"operator":operator,"left":self.ir,"right":rhs.ir}),
+        })
+    }
+}
+
+// Preserve numeric failures as runtime operations, including overflow and modulo by zero.
+fn fold(op: &str, left: &Value, right: &Value) -> Option<Typed> {
+    if let Some(a) = left.as_bool() {
+        return Some(Typed::boolean(match op {
+            "&&" => a && right.as_bool()?,
+            "||" => a || right.as_bool()?,
+            "==" => a == right.as_bool()?,
+            "!=" => a != right.as_bool()?,
+            _ => return None,
+        }));
+    }
+    if let Some(a) = left.as_str() {
+        let b = right.as_str()?;
+        return Some(Typed::boolean(match op {
+            "==" => a == b,
+            "!=" => a != b,
+            ">" => a > b,
+            "<" => a < b,
+            ">=" => a >= b,
+            "<=" => a <= b,
+            _ => return None,
+        }));
+    }
+    if op == "/" || left.is_f64() || right.is_f64() {
+        let (a, b) = (left.as_f64()?, right.as_f64()?);
+        let n = match op {
+            "+" => a + b,
+            "-" => a - b,
+            "*" => a * b,
+            "/" => a / b,
+            "%" => {
+                let r = a % b;
+                if r != 0.0 && r.is_sign_negative() != b.is_sign_negative() {
+                    r + b
+                } else {
+                    r
+                }
+            }
+            "==" => return Some(Typed::boolean(a == b)),
+            "!=" => return Some(Typed::boolean(a != b)),
+            ">" => return Some(Typed::boolean(a > b)),
+            "<" => return Some(Typed::boolean(a < b)),
+            ">=" => return Some(Typed::boolean(a >= b)),
+            "<=" => return Some(Typed::boolean(a <= b)),
+            _ => return None,
+        };
+        return n.is_finite().then(|| Typed::float(n));
+    }
+    let (a, b) = (left.as_i64()?, right.as_i64()?);
+    Some(match op {
+        "+" => Typed::int(a.checked_add(b)?),
+        "-" => Typed::int(a.checked_sub(b)?),
+        "*" => Typed::int(a.checked_mul(b)?),
+        "%" => {
+            // The reference optimizer uses the divisor's sign.
+            let r = if b == -1 { 0 } else { a.checked_rem(b)? };
+            Typed::int(if r != 0 && (r < 0) != (b < 0) {
+                r + b
+            } else {
+                r
+            })
+        }
+        "==" => Typed::boolean(a == b),
+        "!=" => Typed::boolean(a != b),
+        ">" => Typed::boolean(a > b),
+        ">=" => Typed::boolean(a >= b),
+        "<" => Typed::boolean(a < b),
+        "<=" => Typed::boolean(a <= b),
+        _ => return None,
+    })
+}
+
+struct Context<'m, 'a> {
+    module: &'a str,
+    enums: &'m HashMap<&'a str, Vec<&'a str>>,
+    records: HashMap<&'a str, &'m crate::parser::Record<'a>>,
+    helpers: helpers::Helpers,
+    signatures: HashMap<&'a str, &'m Declaration<'a>>,
+    templates: Option<Templates<'a>>,
+}
+
+impl<'a> Context<'_, 'a> {
+    fn expression(
+        &self,
+        expr: &Expr,
+        names: &HashMap<&str, Type>,
+        bindings: &HashMap<&str, Type>,
+    ) -> Result<Typed, Diagnostic> {
+        let optimize = self.templates.is_some();
+        let child = |e| self.expression(e, names, bindings);
+        match expr {
+            Expr::Collection(t, items) => {
+                let values = items.iter().map(child).collect::<Result<Vec<_>, _>>()?;
+                collections::literal(*t, values, optimize, &self.helpers)
+            }
+            Expr::Struct(t, fields) => self.record(*t, fields, names, bindings),
+            Expr::Member(base, field) => {
+                if let Expr::Atom(name) = base.as_ref() {
+                    if let Some(variants) = self.enums.get(name.value) {
+                        if !variants.contains(&field.value) {
+                            return Err(
+                                field.error("TYP-0001", "ESR-001 ESR-004 unknown enum variant")
+                            );
+                        }
+                        return Ok(Typed {
+                            ty: Type::Named(name.value.into()),
+                            ir: json!({"op":"enum_value","enum_name":name.value,"variant_name":field.value}),
+                        });
+                    }
+                }
+                self.member(child(base)?, *field)
+            }
+            Expr::Binary(op, base, index) if op.value == "[" => {
+                self.index(*op, child(base)?, child(index)?)
+            }
+            Expr::ArrayCall(t, args, span) => collections::array_call(
+                *t,
+                args.iter().map(child).collect::<Result<_, _>>()?,
+                *span,
+            ),
+            Expr::String(s) => Ok(Typed {
+                ty: Type::String,
+                ir: json!({"op":"const","kind":"string","value":s}),
+            }),
+            Expr::Float(v) => Ok(Typed::float(*v)),
+            Expr::Call(prefix, token, args, (line, column)) => {
+                let name = token.value;
+                let f = self
+                    .signatures
+                    .get(name)
+                    .filter(|_| prefix.is_none_or(|p| p.value == self.module))
+                    .ok_or_else(|| {
+                        token.error("NATIVE-UNSUPPORTED", format!("unresolved function: {name}"))
+                    })?;
+                if args.len() != f.parameters.len() {
+                    return Err(token.error(
+                        "TYP-0002",
+                        format!("FN-005 function argument count mismatch: {name}"),
+                    ));
+                }
+                let mut arguments = Vec::new();
+                for (arg, (_, expected)) in args.iter().zip(&f.parameters) {
+                    let actual = child(arg)?;
+                    expected.require(
+                        &actual.ty,
+                        *token,
+                        "TYP-0002",
+                        "FN-005 function argument mismatch",
+                    )?;
+                    arguments.push(actual.ir);
+                }
+                let mut ir = json!({"op":"call_function","name":format!("{}::{name}",self.module),"arguments":arguments});
+                if prefix.is_none() {
+                    ir["source_span"] = json!({"line":line,"column":column});
+                }
+                Ok(Typed {
+                    ty: f.returns.clone().expect("typed signature"),
+                    ir,
+                })
+            }
+            Expr::Atom(t) => {
+                match t.value {
+                    "none" => Ok(Typed {
+                        ty: Type::Optional(Type::Unknown.into()),
+                        ir: json!({"op":"optional_none"}),
+                    }),
+                    "null" => Ok(Typed {
+                        ty: Type::Null,
+                        ir: json!({"op":"const","kind":"null","value":null}),
+                    }),
+                    "true" | "false" => Ok(Typed::boolean(t.value == "true")),
+                    n if t.token_type == Kind::Number => n.parse().map(Typed::int).map_err(|_| {
+                        t.error(
+                            "TYP-0001",
+                            "EX-V001 IntegerLiteralNode.value must fit int64",
+                        )
+                    }),
+                    name => {
+                        let ty = bindings
+                        .get(name)
+                        .or_else(|| names.get(name))
+                        .cloned()
+                        .ok_or_else(|| {
+                            if self.enums.values().any(|vs|vs.contains(&name)){t.error("TYP-0001","NonExhaustiveMatch ESR-003 enum variants must be qualified")}else{t.error("TYP-0001", format!("CAL-020 undefined variable: {name}"))}
+                        })?;
+                        Ok(Typed {
+                            ty,
+                            ir: json!({"op":"local","name":name}),
+                        })
+                    }
+                }
+            }
+            Expr::Unary(op, inner) if op.value == "some" => {
+                let v = child(inner)?;
+                Ok(Typed {
+                    ty: Type::Optional(v.ty.into()),
+                    ir: json!({"op":"optional_some","value":v.ir}),
+                })
+            }
+            Expr::Unary(op, inner) => child(inner)?.unary(*op, optimize),
+            Expr::Binary(op, left, right) => {
+                let (a, b) = (child(left)?, child(right)?);
+                if a.ty.unique().is_some() && a.ty.accepts(&b.ty) && matches!(op.value, "==" | "!=")
+                {
+                    let same = self
+                        .helpers
+                        .call(helpers::Helper::SameItems, vec![a.ir, b.ir]);
+                    let ir = if op.value == "==" {
+                        same
+                    } else {
+                        json!({"op":"unary","operator":"Not","operand":same})
+                    };
+                    return Ok(Typed { ty: Type::Bool, ir });
+                }
+                a.binary(*op, b, optimize)
+            }
+        }
+    }
+}
+
+pub(crate) fn lower(module: Module, optimize: bool) -> Result<Value, Diagnostic> {
+    let mut ctx = Context {
+        module: module.name,
+        helpers: Default::default(),
+        enums: &module.enums,
+        records: module.records.iter().map(|r| (r.name.value, r)).collect(),
+        signatures: module.functions.iter().map(|f| (f.name.value, f)).collect(),
+        templates: None,
+    };
+    let mut layouts = ctx.layouts(&module)?;
+    let mut entries = json!({});
+    let mut functions = Vec::new();
+    let mut names = HashMap::new();
+    let calculations = &module.calculations;
+    let order: Vec<_> = calculations.iter().map(|calc| calc.name.value).collect();
+    let indices = crate::resolve::dependency_order(calculations)?;
+    // Check all declarations before substitution, even arguments unused by a callee.
+    let passes: &[bool] = if optimize { &[false, true] } else { &[false] };
+    for &optimized in passes {
+        if optimized {
+            ctx.templates = Some(Templates::build(&module.functions)?);
+            functions.clear();
+            names.clear();
+        }
+        for f in &module.functions {
+            let (body, _) = ctx.body(f, true, &names)?;
+            if f.public && !optimized {
+                let parameters: HashMap<_, _> = f
+                    .parameters
+                    .iter()
+                    .map(|(p, t)| (p.value, t.layout(&ctx)))
+                    .collect();
+                entries[body["id"].as_str().unwrap()] = json!({"parameters":parameters});
+            }
+            functions.push(body);
+        }
+        let offset = functions.len();
+        functions.resize(offset + calculations.len(), Value::Null);
+        for &i in &indices {
+            let calc = &calculations[i];
+            let (body, ty) = ctx.body(calc, false, &names)?;
+            functions[offset + i] = body;
+            names.insert(calc.name.value, ty);
+        }
+    }
+    ctx.helpers.emit(&mut functions);
+    layouts["complex.Complex"] =
+        json!({"type_name":"Complex","fields":{"re":"Float","im":"Float"}});
+    layouts["complex.ComplexState"] = json!({"type_name":"ComplexState","fields":{"amplitudes":{"array":{"struct":"complex.Complex"}},"revision":"Int"}});
+    Ok(json!({
+        "schema":"reason-computation-ir/0.2","runtime_abi":"reasonscript-runtime/1.0",
+        "input_abi":{"version":"reasonscript-input/1.0","entries":entries,"structs":layouts},
+        "package":null,"calculations":order,"functions":functions,
+        "reason_object_bindings":[],"reasoning_bindings":{},"tensor_contract_version":"0.2"
+    }))
+}

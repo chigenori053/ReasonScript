@@ -9,6 +9,12 @@
   learning rates, invariant rates in compiled AdamW loops and conditional
   checkpoint saves based on validation scores.
 
+- Keep separately constructed arrays and structs independent when optimizing
+  expressions. Explicit assignments still share the original value.
+
+- Fix incorrect reuse of an overwritten local during common subexpression
+  elimination, including initial values for accumulators and loop counters.
+
 - Stream FP32 training shards with bounded GPU prefetch and compile loops
   whose upper bound is an invariant local. Keep AdamW weights and moments
   resident while moving across shards.
