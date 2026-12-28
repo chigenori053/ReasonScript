@@ -3,6 +3,7 @@
 mod inline;
 mod ir;
 mod lexer;
+mod namespace;
 mod parser;
 mod resolve;
 pub use lexer::{tokenize, Kind, Token};
@@ -10,6 +11,9 @@ use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 pub struct Diagnostic {
+    /// Zero-based source position for compile_sources diagnostics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_index: Option<usize>,
     pub code: &'static str,
     pub severity: &'static str,
     pub message: String,
@@ -20,6 +24,7 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn new(code: &'static str, message: impl Into<String>, line: usize, column: usize) -> Self {
         Self {
+            source_index: None,
             code,
             severity: "ERROR",
             message: message.into(),
@@ -32,13 +37,64 @@ impl Diagnostic {
 /// Returns a raw IR document, never a trusted build record.
 pub fn compile(source: &str, optimize: bool) -> Result<serde_json::Value, Diagnostic> {
     let tokens = tokenize(source)?;
-    let module = parser::parse(&tokens)?;
-    ir::lower(module, optimize)
+    namespace::lower(vec![parser::parse(&tokens)?], optimize, false)
+}
+
+/// Link an ordered list of independent source units as a single package.
+/// Like the package pipeline, merged ASTs carry no single-source call spans.
+pub fn compile_sources(sources: &[&str], optimize: bool) -> Result<serde_json::Value, Diagnostic> {
+    if sources.is_empty() {
+        return Err(Diagnostic::new(
+            "PAR-0001",
+            "package has no source files",
+            1,
+            1,
+        ));
+    }
+    let units = sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut tokens = tokenize(s).map_err(|e| Diagnostic {
+                source_index: Some(i),
+                ..e
+            })?;
+            for token in &mut tokens {
+                token.source_index = Some(i);
+            }
+            parser::parse(&tokens)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    namespace::lower(units, optimize, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_diagnostics_identify_the_original_unit() {
+        assert_eq!(compile_sources(&[], false).unwrap_err().code, "PAR-0001");
+        let a = "module A {\n}\n";
+        for invalid in [
+            "\"unfinished",
+            "module B {\n",
+            "module B {\n import Missing\n}\n",
+            a,
+        ] {
+            let error = compile_sources(&[a, invalid], true).unwrap_err();
+            assert_eq!(error.source_index, Some(1), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn importing_a_module_does_not_reexport_its_imports() {
+        let library = "module Lib {\n pub fn F() -> int { return 1 }\n}\n";
+        let middle = "module Mid {\n import Lib\n pub fn G() -> int { return Lib::F() }\n}\n";
+        let app = "module App {\n import Mid\n calculation X {\n result = Mid::F()\n }\n}\n";
+        let e = compile_sources(&[app, middle, library], true).unwrap_err();
+        assert_eq!((e.code, e.source_index), ("NAM-0003", Some(0)));
+    }
 
     #[test]
     fn positions_distinguish_utf8_scalars_and_utf16() {

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use reasonscript_compiler_core::{compile, tokenize, Diagnostic};
+use reasonscript_compiler_core::{compile, compile_sources, tokenize, Diagnostic};
 use serde_json::Value;
 use std::{
     env,
@@ -11,13 +11,28 @@ fn run() -> Result<Value, Diagnostic> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
     let command = command.as_deref().and_then(|arg| arg.to_str());
-    if args.next().is_some() || !matches!(command, Some("tokens" | "lower" | "compile")) {
+    if (command == Some("tokens") && args.len() > 0)
+        || !matches!(command, Some("tokens" | "lower" | "compile"))
+    {
         return Err(Diagnostic::new(
             "CLI-0001",
-            "usage: reason-compiler tokens|lower|compile < source.rsn",
+            "usage: reason-compiler tokens|lower|compile < source.rsn OR reason-compiler lower|compile FILE...",
             1,
             1,
         ));
+    }
+    if args.len() > 0 {
+        let sources = args
+            .map(|path| {
+                std::fs::read_to_string(&path).map_err(|e| {
+                    Diagnostic::new("IO-0001", format!("{}: {e}", path.to_string_lossy()), 1, 1)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return compile_sources(
+            &sources.iter().map(String::as_str).collect::<Vec<_>>(),
+            command == Some("compile"),
+        );
     }
     let mut source = String::new();
     io::stdin()

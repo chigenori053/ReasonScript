@@ -1,43 +1,64 @@
 //! Resolve calculation references without recursing through the dependency graph.
 use crate::{
-    parser::{Declaration, Expr, Loop, Statement},
+    namespace::Program,
+    parser::{Expr, Loop, Statement},
     Diagnostic, Kind,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub(crate) fn dependency_order(calculations: &[Declaration]) -> Result<Vec<usize>, Diagnostic> {
+struct Names<'a> {
+    visible: &'a HashMap<String, &'a str>,
+    global: &'a HashMap<&'a str, usize>,
+}
+pub(crate) struct Order {
+    pub indices: Vec<usize>,
+    pub forward_import: bool,
+}
+pub(crate) fn dependency_order(program: &Program) -> Result<Order, Diagnostic> {
+    let calculations = &program.calculations;
     let names: HashMap<_, _> = calculations
         .iter()
         .enumerate()
         .map(|(i, c)| (c.name.value, i))
         .collect();
+    let mut forward_import = false;
     let mut users = vec![Vec::new(); calculations.len()];
     let mut counts = Vec::new();
-    let mut ready = VecDeque::new();
+    let mut ready = BTreeSet::new();
     for (index, calc) in calculations.iter().enumerate() {
         let mut locals = HashSet::new();
         let mut refs = HashSet::new();
-        statements(&calc.body, &mut locals, &names, &mut refs)?;
+        statements(
+            &calc.body,
+            &mut locals,
+            &Names {
+                visible: &program.visible[program.calculation_groups[index]],
+                global: &names,
+            },
+            &mut refs,
+        )?;
         if refs.contains(&index) {
             return Err(calc
                 .name
                 .error("NATIVE-UNSUPPORTED", "self references are not supported"));
         }
         if refs.is_empty() {
-            ready.push_back(index);
+            ready.insert(index);
         }
         counts.push(refs.len());
         for required in refs {
+            forward_import |= required > index
+                && program.calculation_groups[required] != program.calculation_groups[index];
             users[required].push(index);
         }
     }
     let mut order = Vec::new();
-    while let Some(next) = ready.pop_front() {
+    while let Some(next) = ready.pop_first() {
         order.push(next);
         for &user in &users[next] {
             counts[user] -= 1;
             if counts[user] == 0 {
-                ready.push_back(user);
+                ready.insert(user);
             }
         }
     }
@@ -53,13 +74,16 @@ pub(crate) fn dependency_order(calculations: &[Declaration]) -> Result<Vec<usize
             format!("CAL-030 Dependency Cycle Detected: {}", blocked.join(", ")),
         ));
     }
-    Ok(order)
+    Ok(Order {
+        indices: order,
+        forward_import,
+    })
 }
 
 fn statements<'a>(
     body: &[Statement<'a>],
     locals: &mut HashSet<&'a str>,
-    names: &HashMap<&str, usize>,
+    names: &Names,
     refs: &mut HashSet<usize>,
 ) -> Result<(), Diagnostic> {
     for stmt in body {
@@ -124,16 +148,25 @@ fn statements<'a>(
 fn references(
     expr: &Expr,
     locals: &HashSet<&str>,
-    names: &HashMap<&str, usize>,
+    names: &Names,
     refs: &mut HashSet<usize>,
 ) -> Result<(), Diagnostic> {
     match expr {
         Expr::Atom(t) if t.token_type == Kind::Identifier && !locals.contains(t.value) => {
-            if let Some(index) = names.get(t.value) {
+            if let Some(index) = names
+                .visible
+                .get(t.value)
+                .and_then(|id| names.global.get(id))
+            {
                 refs.insert(*index);
             }
             // Unknown names are diagnosed during typed lowering, which also
             // knows enum namespaces and the lexical scope of each guard.
+        }
+        Expr::Qualified(_, t) => {
+            if let Some(index) = names.global.get(t.value) {
+                refs.insert(*index);
+            }
         }
         Expr::Atom(_) | Expr::Float(_) | Expr::String(_) => (),
         Expr::Call(_, _, args, _) | Expr::Collection(_, args) | Expr::ArrayCall(_, args, _) => {

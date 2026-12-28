@@ -48,12 +48,12 @@ impl<'a> Context<'_, 'a> {
     ) -> Result<(Value, Type), Diagnostic> {
         let name = decl.name.value;
         let id = if function {
-            format!("fn.{}::{name}", self.module)
+            format!("fn.{name}")
         } else {
             name.to_owned()
         };
         let trace = if function {
-            format!("fn.{name}")
+            format!("fn.{}", name.rsplit("::").next().unwrap())
         } else {
             id.clone()
         };

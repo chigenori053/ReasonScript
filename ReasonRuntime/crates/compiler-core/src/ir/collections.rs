@@ -1,7 +1,8 @@
 //! Composite values use the existing array, struct and index instructions.
 //! Tuples keep positional order. Maps carry key/value pairs, never stringified keys.
 use super::{helpers::Helper, Context, Typed};
-use crate::parser::{Expr, Module, Type};
+use crate::namespace::Program;
+use crate::parser::{Expr, Type};
 use crate::{Diagnostic, Token};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -90,11 +91,12 @@ impl Type {
     }
     pub(super) fn layout(&self, ctx: &Context) -> Value {
         match self {
+            Self::Tensor => json!({"unsupported":"NamedTypeNode(name='Tensor')"}),
             Self::Optional(inner) => json!({"optional":inner.layout(ctx)}),
             Self::Named(name) if ctx.enums.contains_key(name.as_ref()) => {
                 json!({"unsupported":format!("NamedTypeNode(name='{name}')")})
             }
-            Self::Named(name) => json!({"struct":format!("{}.{name}",ctx.module)}),
+            Self::Named(name) => json!({"struct":format!("{}.{name}",ctx.owners[name.as_ref()])}),
             Self::Array(item) | Self::Set(item) => json!({"array":item.layout(ctx)}),
             Self::Tuple(items) => {
                 json!({"tuple":items.iter().map(|t|t.layout(ctx)).collect::<Vec<_>>()})
@@ -139,7 +141,7 @@ impl Context<'_, '_> {
         }
         Ok(())
     }
-    pub(super) fn layouts(&self, module: &Module) -> Result<Value, Diagnostic> {
+    pub(super) fn layouts(&self, module: &Program) -> Result<Value, Diagnostic> {
         // Only direct named fields require a complete, finite inline layout.
         let mut pending = HashMap::new();
         let mut users = HashMap::<&str, Vec<&str>>::new();
@@ -186,7 +188,7 @@ impl Context<'_, '_> {
                 self.check_type(ty, *name)?;
                 fields[name.value] = ty.layout(self);
             }
-            layouts[format!("{}.{}", module.name, r.name.value)] =
+            layouts[format!("{}.{}", module.owners[r.name.value], r.name.value)] =
                 json!({"type_name":r.name.value,"fields":fields});
         }
         for f in module.functions.iter().chain(&module.calculations) {
@@ -402,6 +404,7 @@ pub(super) fn array_call(
     t: Token,
     args: Vec<Typed>,
     (line, column): (usize, usize),
+    emit_span: bool,
 ) -> Result<Typed, Diagnostic> {
     let name = t.value;
     if !matches!(name, "append" | "prepend" | "concat") {
@@ -438,7 +441,9 @@ pub(super) fn array_call(
     if !element.accepts(actual) {
         return Err(t.error("TYP-0001",format!("COLL-003 array.{name} {what} type mismatch: expected {element:?}, received {actual:?}")));
     }
-    ir["source_span"] = json!({"line":line,"column":column});
+    if emit_span {
+        ir["source_span"] = json!({"line":line,"column":column});
+    }
     let ty = if **element == Type::Unknown {
         Type::Array(actual.clone().into())
     } else {

@@ -1,10 +1,11 @@
 //! Scalar subset of the existing computation IR. The frontend never links the VM.
+use crate::namespace::Program;
 mod collections;
 mod control;
 mod helpers;
 use crate::{
     inline::Templates,
-    parser::{Declaration, Expr, Module, Type},
+    parser::{Declaration, Expr, Type},
     Diagnostic, Kind, Token,
 };
 use serde_json::{json, Value};
@@ -204,7 +205,9 @@ fn fold(op: &str, left: &Value, right: &Value) -> Option<Typed> {
 }
 
 struct Context<'m, 'a> {
-    module: &'a str,
+    owners: &'m HashMap<&'a str, &'a str>,
+    file_mode: bool,
+    visible: Option<&'m HashMap<String, &'a str>>,
     enums: &'m HashMap<&'a str, Vec<&'a str>>,
     records: HashMap<&'a str, &'m crate::parser::Record<'a>>,
     helpers: helpers::Helpers,
@@ -250,25 +253,43 @@ impl<'a> Context<'_, 'a> {
                 *t,
                 args.iter().map(child).collect::<Result<_, _>>()?,
                 *span,
+                !self.file_mode,
             ),
             Expr::String(s) => Ok(Typed {
                 ty: Type::String,
                 ir: json!({"op":"const","kind":"string","value":s}),
             }),
             Expr::Float(v) => Ok(Typed::float(*v)),
+            Expr::Qualified(_, t) => {
+                if bindings.contains_key(t.value) {
+                    return Err(t.error(
+                        "NATIVE-UNSUPPORTED",
+                        "qualified calculation is shadowed by a local",
+                    ));
+                }
+                let ty = names.get(t.value).ok_or_else(|| {
+                    t.error(
+                        "TYP-0001",
+                        format!("CAL-020 undefined variable: {}", t.value),
+                    )
+                })?;
+                Ok(Typed {
+                    ty: ty.clone(),
+                    ir: json!({"op":"local","name":t.value}),
+                })
+            }
             Expr::Call(prefix, token, args, (line, column)) => {
                 let name = token.value;
-                let f = self
-                    .signatures
-                    .get(name)
-                    .filter(|_| prefix.is_none_or(|p| p.value == self.module))
-                    .ok_or_else(|| {
-                        token.error("NATIVE-UNSUPPORTED", format!("unresolved function: {name}"))
-                    })?;
+                let f = self.signatures.get(name).ok_or_else(|| {
+                    token.error("NATIVE-UNSUPPORTED", format!("unresolved function: {name}"))
+                })?;
                 if args.len() != f.parameters.len() {
                     return Err(token.error(
                         "TYP-0002",
-                        format!("FN-005 function argument count mismatch: {name}"),
+                        format!(
+                            "FN-005 function argument count mismatch: {}",
+                            name.rsplit("::").next().unwrap()
+                        ),
                     ));
                 }
                 let mut arguments = Vec::new();
@@ -282,8 +303,8 @@ impl<'a> Context<'_, 'a> {
                     )?;
                     arguments.push(actual.ir);
                 }
-                let mut ir = json!({"op":"call_function","name":format!("{}::{name}",self.module),"arguments":arguments});
-                if prefix.is_none() {
+                let mut ir = json!({"op":"call_function","name":name,"arguments":arguments});
+                if prefix.is_empty() && !self.file_mode {
                     ir["source_span"] = json!({"line":line,"column":column});
                 }
                 Ok(Typed {
@@ -309,13 +330,29 @@ impl<'a> Context<'_, 'a> {
                         )
                     }),
                     name => {
-                        let ty = bindings
-                        .get(name)
-                        .or_else(|| names.get(name))
-                        .cloned()
-                        .ok_or_else(|| {
-                            if self.enums.values().any(|vs|vs.contains(&name)){t.error("TYP-0001","NonExhaustiveMatch ESR-003 enum variants must be qualified")}else{t.error("TYP-0001", format!("CAL-020 undefined variable: {name}"))}
-                        })?;
+                        let (name, ty) = if let Some(ty) = bindings.get(name) {
+                            (name, ty.clone())
+                        } else {
+                            let actual = self.visible.and_then(|v| v.get(name)).copied();
+                            let Some((actual, ty)) =
+                                actual.and_then(|key| names.get(key).map(|ty| (key, ty)))
+                            else {
+                                if self.enums.values().any(|vs| vs.contains(&name)) {
+                                    return Err(t.error("TYP-0001","NonExhaustiveMatch ESR-003 enum variants must be qualified"));
+                                }
+                                return Err(t.error(
+                                    "TYP-0001",
+                                    format!("CAL-020 undefined variable: {name}"),
+                                ));
+                            };
+                            if bindings.contains_key(actual) {
+                                return Err(t.error(
+                                    "NATIVE-UNSUPPORTED",
+                                    "imported calculation is shadowed by a local",
+                                ));
+                            }
+                            (actual, ty.clone())
+                        };
                         Ok(Typed {
                             ty,
                             ir: json!({"op":"local","name":name}),
@@ -351,9 +388,11 @@ impl<'a> Context<'_, 'a> {
     }
 }
 
-pub(crate) fn lower(module: Module, optimize: bool) -> Result<Value, Diagnostic> {
+pub(crate) fn lower(module: Program, optimize: bool) -> Result<Value, Diagnostic> {
     let mut ctx = Context {
-        module: module.name,
+        owners: &module.owners,
+        file_mode: module.file_mode,
+        visible: None,
         helpers: Default::default(),
         enums: &module.enums,
         records: module.records.iter().map(|r| (r.name.value, r)).collect(),
@@ -365,8 +404,18 @@ pub(crate) fn lower(module: Module, optimize: bool) -> Result<Value, Diagnostic>
     let mut functions = Vec::new();
     let mut names = HashMap::new();
     let calculations = &module.calculations;
-    let order: Vec<_> = calculations.iter().map(|calc| calc.name.value).collect();
-    let indices = crate::resolve::dependency_order(calculations)?;
+    let dependencies = crate::resolve::dependency_order(&module)?;
+    let indices = dependencies.indices;
+    // The VM evaluates calculations sequentially. Preserve source order unless
+    // a cross-module read requires a later producer to run first.
+    let order: Vec<_> = if dependencies.forward_import {
+        indices
+            .iter()
+            .map(|&i| calculations[i].name.value)
+            .collect()
+    } else {
+        calculations.iter().map(|c| c.name.value).collect()
+    };
     // Check all declarations before substitution, even arguments unused by a callee.
     let passes: &[bool] = if optimize { &[false, true] } else { &[false] };
     for &optimized in passes {
@@ -391,10 +440,18 @@ pub(crate) fn lower(module: Module, optimize: bool) -> Result<Value, Diagnostic>
         functions.resize(offset + calculations.len(), Value::Null);
         for &i in &indices {
             let calc = &calculations[i];
+            ctx.visible = Some(&module.visible[module.calculation_groups[i]]);
             let (body, ty) = ctx.body(calc, false, &names)?;
             functions[offset + i] = body;
             names.insert(calc.name.value, ty);
         }
+    }
+    let mut calcs = functions.split_off(module.functions.len()).into_iter();
+    let mut funcs = functions.into_iter();
+    let mut functions = Vec::with_capacity(funcs.len() + calcs.len());
+    for (nf, nc) in module.groups {
+        functions.extend(funcs.by_ref().take(nf));
+        functions.extend(calcs.by_ref().take(nc));
     }
     ctx.helpers.emit(&mut functions);
     layouts["complex.Complex"] =
@@ -403,7 +460,7 @@ pub(crate) fn lower(module: Module, optimize: bool) -> Result<Value, Diagnostic>
     Ok(json!({
         "schema":"reason-computation-ir/0.2","runtime_abi":"reasonscript-runtime/1.0",
         "input_abi":{"version":"reasonscript-input/1.0","entries":entries,"structs":layouts},
-        "package":null,"calculations":order,"functions":functions,
+        "package":module.package,"calculations":order,"functions":functions,
         "reason_object_bindings":[],"reasoning_bindings":{},"tensor_contract_version":"0.2"
     }))
 }

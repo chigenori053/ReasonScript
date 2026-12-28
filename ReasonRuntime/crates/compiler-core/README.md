@@ -9,12 +9,12 @@ ReasonRuntime/target/debug/reason-compiler lower < examples/v0_5/002_single_calc
 ReasonRuntime/target/debug/reason-compiler compile < examples/v0_5/002_single_calculation.rsn
 ```
 
-The executable reads UTF-8 from stdin. Each invocation writes one JSON value to
+The executable reads UTF-8 from stdin or explicit source files. Each invocation writes one JSON value to
 stdout. Errors return a nonzero status with a diagnostic. Token offsets are
 half-open byte ranges. Lines and columns count from one, and UTF-16 columns
 count from zero.
 
-Both IR commands accept a single nonempty module or model. For example, save
+Both IR commands accept modules and models. For example, save
 this module as `demo.rsn` and pipe it into either command.
 
 ```rsn
@@ -34,7 +34,7 @@ module Demo {
 
 Give every parameter and function return a type. Available types include
 `int`, `float`, `bool`, `string` and the composite types below. Only `pub fn` and `export fn` populate the input ABI. Calls
-can use positional arguments, forward references and same-module qualified
+can use positional arguments, forward references and qualified
 names. The native compiler checks argument counts and types even on qualified
 calls, where the reference frontend can defer or omit those checks.
 Unresolved calls are rejected.
@@ -122,8 +122,65 @@ Nested containers use structural array equality for their contents.
 Expressions support ASCII names, decimal numbers, booleans, unescaped strings,
 parentheses, unary negation, logical operators, comparisons, `+`, `-`, `*`, `/`
 and `%`. Put calculations before other calculations that read them at runtime.
-Imports, graph syntax and general multiline expressions
+Graph syntax and general multiline expressions
 remain outside this subset. Type annotations are limited to 24 levels.
+
+## Linking modules and files
+
+Pass source files as positional arguments to lower or compile a package.
+The Rust API accepts the same ordered units through `compile_sources`.
+No Python process, manifest lookup or automatic directory scan is involved.
+Supply every required source explicitly. The stdin form accepts multiple
+modules in one source. The tokens command still reads one source from stdin.
+
+For example, save these two files and run the following command.
+
+```sh
+ReasonRuntime/target/debug/reason-compiler compile app.rsn math.rsn
+```
+
+`app.rsn`
+
+```rsn
+model App {
+  import demo.Math as m
+  calculation Answer {
+    result = m::Twice(21)
+  }
+}
+```
+
+`math.rsn`
+
+```rsn
+package demo
+module Math {
+  pub fn Twice(x: int) -> int { return x * 2 }
+}
+```
+
+The result is 42. A package declaration in any unit applies to every module.
+Multiple declarations must agree. The public entry is `demo.Math::Twice`.
+A direct call can also use `demo::Math::Twice(21)`. An unaliased module
+import exposes public names. Select a single symbol with
+`import demo.Math.Twice as Double`. Imports never expose private declarations.
+For an unpackaged source, the reference frontend permits unknown dotted
+external imports. Calls still require an available definition.
+
+The package pipeline omits single-source call spans from merged IR.
+File diagnostics from tokens carry a zero-based `source_index` in addition
+to the line and column. Functions can share a short name across modules.
+Calculation IDs and type names must be unique within the program.
+The opaque Tensor signature is accepted for pass-through functions.
+Its JSON input remains unsupported, as in the existing ABI.
+
+The native compiler resolves bare imported function calls to their defining
+IDs and imported calculation aliases to the original calculation names.
+This avoids unresolved runtime names in reference IR. Qualified calculation
+reads are supported even when the reference lowerer rejects them. If a
+calculation depends on another module's later calculation, the native compiler
+orders execution by dependency with input order as the tie breaker.
+Otherwise it preserves the reference order.
 
 ## Optional values, enums and match
 

@@ -92,7 +92,7 @@ def test_ir_and_runtime(compiler, native_runtime_host, source):
 
 
 def test_unsupported_and_depth_limit(compiler):
-    for source in [program("f(42)"), program("1") + "module Other {\n}\n",
+    for source in [program("f(42)"), program("1") + "module Other {\n",
                    program("(" * 10000 + "1" + ")" * 10000), program("+".join(["1"] * 10000))]:
         assert invoke(compiler, "compile", source, success=False)["severity"] == "ERROR"
 
@@ -830,3 +830,223 @@ def test_optional_return(compiler, native_runtime_host, argument, answer):
     assert not validate_program(doc)
     result = run_ir(doc, binary=native_runtime_host, filesystem_read=False, filesystem_write=False)
     assert result.ok and result.calculation_results["Answer"] == answer
+
+
+LIBRARY = """pub module Math {
+  pub fn Twice(x: int) -> int { return x * 2 }
+  fn Hidden() -> int { return 7 }
+}
+"""
+
+
+def consumer(target, expr):
+    return f"""model App {{
+  {target}
+  calculation Answer {{
+    result = {expr}
+  }}
+}}
+"""
+
+
+@pytest.mark.parametrize("source", [
+    LIBRARY + consumer("import Math", "Math::Twice(21)"),
+    consumer("import Math as M", "M::Twice(21)") + LIBRARY,
+    LIBRARY + consumer("import Math.Twice as T", "T::Twice(21)"),
+    LIBRARY + consumer("", "Math::Twice(21)"),
+    "package demo\n" + LIBRARY + consumer("import demo.Math", "Math::Twice(21)"),
+    "package demo\n" + LIBRARY + consumer("", "demo::Math::Twice(21)"),
+    LIBRARY + consumer("", "42") + "module Empty {\n}\n",
+])
+def test_module_ir(compiler, native_runtime_host, source):
+    raw = lower_program(parse(source))
+    for mode, expected in [("lower", raw), ("compile", optimize_program(raw))]:
+        doc = invoke(compiler, mode, source)
+        assert doc == expected
+        assert not validate_program(doc)
+        result = run_ir(doc, binary=native_runtime_host, filesystem_read=False, filesystem_write=False)
+        assert result.ok and result.calculation_results == {"Answer": 42}
+
+
+@pytest.mark.parametrize("source", [
+    LIBRARY + LIBRARY,
+    LIBRARY + consumer("import Math", "Math::Hidden()"),
+    LIBRARY + consumer("import Math.Hidden", "1"),
+    LIBRARY + consumer("import Math", "Math::Missing()"),
+    LIBRARY + consumer("import Math as Answer", "1"),
+    LIBRARY + consumer("import Math\n  import Math", "1"),
+    LIBRARY + consumer("import Math.Nope", "1"),
+    LIBRARY + LIBRARY.replace("Math", "Other") + consumer("import Math\n  import Other", "1"),
+    LIBRARY.replace("pub fn", "fn") + consumer("import Math", "1"),
+    consumer("import Missing", "1"),
+    consumer("import runtime", "1"),
+    "package p\n" + consumer("import p.Missing", "1"),
+    consumer("import App", "1"),
+    "module A {\n import B\n}\nmodule B {\n import A\n}\n",
+])
+def test_namespace_diagnostics(compiler, source):
+    expected = CompilerFrontend.analyze(FrontendRequest(source)).diagnostics[0]
+    for mode in ("lower", "compile"):
+        actual = invoke(compiler, mode, source, success=False)
+        assert (actual["code"], actual["message"]) == (expected.code, expected.message)
+
+
+def invoke_files(compiler, mode, paths, success=True):
+    p = subprocess.run([compiler, mode, *paths], text=True, capture_output=True,
+                       stdin=subprocess.DEVNULL, env={"PATH": ""})
+    assert p.returncode == (0 if success else 1), (p.stdout, p.stderr)
+    return json.loads(p.stdout)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_package_files(compiler, native_runtime_host, tmp_path, reverse):
+    from toolchain.pipeline import compile_package_sources
+    sources = [
+        (consumer("import demo.Middle as m", "m::Twice(20)"), tmp_path / "app.rsn"),
+        ("""module Middle {
+  import demo.Math
+  pub fn Twice(x: int) -> int { return Math::Twice(Inc(x)) }
+  fn Inc(x: int) -> int { return x + 1 }
+}
+""", tmp_path / "middle.rsn"),
+        ("package demo\n" + LIBRARY, tmp_path / "math.rsn"),
+    ]
+    if reverse:
+        sources.reverse()
+    for source, path in sources:
+        path.write_text(source)
+    raw = lower_program(compile_package_sources(sources).surface_ast)
+    for mode, expected in [("lower", raw), ("compile", optimize_program(raw))]:
+        doc = invoke_files(compiler, mode, [path for _, path in sources])
+        assert doc == expected
+        assert not validate_program(doc)
+        result = run_ir(doc, binary=native_runtime_host, filesystem_read=False, filesystem_write=False)
+        assert result.ok and result.calculation_results == {"Answer": 42}
+
+
+def test_conflicting_packages(compiler, tmp_path):
+    paths = [tmp_path / "a.rsn", tmp_path / "b.rsn"]
+    for name, path in zip(("alpha", "beta"), paths):
+        path.write_text(f"package {name}\n" + LIBRARY)
+    error = invoke_files(compiler, "compile", paths, success=False)
+    assert error["message"] == "PV-2 package declaration conflicts across source files"
+
+
+@pytest.mark.parametrize("target,expr", [
+    ("import Math", "Twice(21)"),
+    ("import Math.Twice as Double", "Double(21)"),
+    ("import Math.Twice", "Twice(21)"),
+])
+def test_imported_call_uses_canonical_runtime_id(compiler, native_runtime_host, target, expr):
+    source = LIBRARY + consumer(target, expr)
+    assert CompilerFrontend.analyze(FrontendRequest(source)).ok
+    # Reference IR leaves a bare import unqualified. The VM needs the defining ID.
+    for mode in ("lower", "compile"):
+        doc = invoke(compiler, mode, source)
+        assert not validate_program(doc)
+        result = run_ir(doc, binary=native_runtime_host, filesystem_read=False, filesystem_write=False)
+        assert result.ok and result.calculation_results == {"Answer": 42}
+
+
+BASE = """module Data {
+  pub calculation Base {
+    result = 21
+  }
+}
+"""
+
+
+@pytest.mark.parametrize("target,expr", [
+    ("import Data", "Base * 2"),
+    ("import Data.Base as n", "n * 2"),
+    ("import Data as d", "d::Base * 2"),
+    ("", "Data::Base * 2"),
+])
+def test_forward_calculation_dependency(compiler, native_runtime_host, tmp_path, target, expr):
+    paths = [tmp_path / "app.rsn", tmp_path / "data.rsn"]
+    paths[0].write_text(consumer(target, expr))
+    paths[1].write_text(BASE)
+    for mode in ("lower", "compile"):
+        doc = invoke_files(compiler, mode, paths)
+        assert doc["calculations"] == ["Base", "Answer"]
+        assert not validate_program(doc)
+        result = run_ir(doc, binary=native_runtime_host, filesystem_read=False, filesystem_write=False)
+        assert result.ok and result.calculation_results == {"Base": 21, "Answer": 42}
+
+
+@pytest.mark.parametrize("source", [
+    BASE + consumer("", "Base"),
+    BASE + consumer("import Data as d", "Base"),
+    "module Shapes {\n export struct Point { x: int }\n}\n" + consumer("", "Point { x: 1 }.x"),
+    "module Colors {\n export enum Color {\n Red\n }\n}\n" + consumer("", "Color.Red"),
+])
+def test_module_visibility(compiler, source):
+    expected = CompilerFrontend.analyze(FrontendRequest(source)).diagnostics[0]
+    actual = invoke(compiler, "compile", source, success=False)
+    assert (actual["code"], actual["message"]) == (expected.code, expected.message)
+
+
+def test_package_source_diagnostics(compiler, tmp_path):
+    paths = [tmp_path / "lib.rsn", tmp_path / "app.rsn"]
+    paths[0].write_text(LIBRARY)
+    assert invoke_files(compiler, "lower", paths, False)["code"] == "IO-0001"
+    paths[1].write_text(consumer("import Math", "Math::Hidden()"))
+    error = invoke_files(compiler, "compile", paths, False)
+    assert (error["code"], error["source_index"], error["line"]) == ("NAM-0004", 1, 4)
+
+
+def test_real_package_struct_layouts(compiler):
+    from toolchain.pipeline import compile_package_sources
+    root = ROOT / "examples/rcp/src"
+    paths = [root / "unknown.rsn", root / "reference.rsn"]
+    program = compile_package_sources([(p.read_text(), p) for p in paths]).surface_ast
+    raw = lower_program(program)
+    for mode, expected in [("lower", raw), ("compile", optimize_program(raw))]:
+        doc = invoke_files(compiler, mode, paths)
+        assert doc == expected
+        assert not validate_program(doc)
+
+
+def test_long_module_graph(compiler):
+    source = "".join(f"module M{i} {{\n import M{i+1}\n}}\n" for i in range(1500))
+    assert invoke(compiler, "compile", source + "module M1500 {\n}\n")["functions"] == []
+    error = invoke(compiler, "compile", source + "module M1500 {\n import M1499\n}\n", success=False)
+    assert error["message"] == "PV-8 CircularImport: M1499 -> M1500 -> M1499"
+
+
+def test_package_public_entry(compiler, native_runtime_host, tmp_path):
+    from toolchain.pipeline import compile_package_sources
+    paths = [tmp_path / "train.rsn", tmp_path / "model.rsn"]
+    paths[0].write_text(consumer("import crossrun.model", "model::Score(21)"))
+    paths[1].write_text("""package crossrun
+pub module model {
+  pub fn Score(value: int) -> int { return value * 2 }
+  pub fn Identity(value: Tensor) -> Tensor { return value }
+}
+""")
+    reference = compile_package_sources([(p.read_text(), p) for p in paths])
+    doc = invoke_files(compiler, "compile", paths)
+    assert doc == optimize_program(lower_program(reference.surface_ast))
+    result = run_ir(doc, binary=native_runtime_host, entry="crossrun.model::Score", inputs={"value": 4},
+                    filesystem_read=False, filesystem_write=False)
+    assert result.ok and result.calculation_results == {"fn.crossrun.model::Score": 8}
+
+
+def test_hidden_enum_pattern(compiler):
+    source = """module Types {
+  export enum Color {
+    Red
+  }
+}
+module Consumer {
+  fn Score(c: Color) -> int {
+    match c {
+      Color.Red => return 1
+      default => return 0
+    }
+  }
+}
+"""
+    expected = CompilerFrontend.analyze(FrontendRequest(source)).diagnostics[0]
+    error = invoke(compiler, "compile", source, success=False)
+    assert (error["code"], error["message"]) == (expected.code, expected.message)

@@ -14,6 +14,8 @@ pub enum Kind {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Token<'a> {
+    #[serde(skip)]
+    pub(crate) source_index: Option<usize>,
     pub token_type: Kind,
     pub value: &'a str,
     /// Half-open offsets in the UTF-8 source.
@@ -27,7 +29,10 @@ pub struct Token<'a> {
 
 impl Token<'_> {
     pub(crate) fn error(&self, code: &'static str, message: impl Into<String>) -> Diagnostic {
-        Diagnostic::new(code, message, self.line, self.column)
+        Diagnostic {
+            source_index: self.source_index,
+            ..Diagnostic::new(code, message, self.line, self.column)
+        }
     }
 }
 
@@ -111,6 +116,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
         let value = &source[start..end];
         if let Some(token_type) = kind {
             tokens.push(Token {
+                source_index: None,
                 token_type,
                 value,
                 start,
@@ -130,6 +136,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
         }
     }
     tokens.push(Token {
+        source_index: None,
         token_type: Kind::EOF,
         value: "",
         start: source.len(),

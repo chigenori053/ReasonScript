@@ -120,6 +120,7 @@ impl<'a> Templates<'a> {
         *budget -= 1;
         let mut child = |e| self.expand(e, locals, at, budget, depth + 1);
         Ok(match expr {
+            Expr::Qualified(path, t) => Expr::Qualified(path.clone(), *t),
             Expr::Atom(t) => {
                 if let Some(actual) = locals.get(t.value) {
                     self.expand(actual, &HashMap::new(), at, budget, depth + 1)?
@@ -157,7 +158,7 @@ impl<'a> Templates<'a> {
                         return self.expand(body, &bindings, at, budget, depth + 1);
                     }
                 }
-                Expr::Call(*module, *name, args, *span)
+                Expr::Call(module.clone(), *name, args, *span)
             }
         })
     }
@@ -165,6 +166,7 @@ impl<'a> Templates<'a> {
 
 fn safe_argument(expr: &Expr) -> bool {
     match expr {
+        Expr::Qualified(..) => true,
         Expr::Atom(t) => t.value != "none",
         Expr::Float(_) | Expr::String(_) => true,
         Expr::Unary(op, x) => op.value != "some" && safe_argument(x),

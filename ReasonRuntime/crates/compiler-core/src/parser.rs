@@ -1,4 +1,4 @@
-//! The first grammar slice accepts one module of scalar functions and calculations.
+//! Parse a source unit before resolving names across its package.
 //! Unsupported declarations must not silently disappear from emitted IR.
 mod pattern;
 use crate::{Diagnostic, Kind, Token};
@@ -14,6 +14,7 @@ pub(crate) enum Type {
     String,
     Unknown,
     Null,
+    Tensor,
     Optional(Rc<Type>),
     Array(Rc<Type>),
     Tuple(Rc<[Type]>),
@@ -27,8 +28,26 @@ pub(crate) struct Record<'a> {
     pub fields: Vec<(Token<'a>, Type)>,
 }
 
+pub(crate) struct Import<'a> {
+    pub at: Token<'a>,
+    pub path: String,
+    pub alias: Option<&'a str>,
+}
+pub(crate) struct Unit<'a> {
+    pub package: Option<Token<'a>>,
+    pub modules: Vec<Module<'a>>,
+}
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(crate) enum SymbolKind {
+    Function,
+    Calculation,
+    Record,
+    Enum,
+}
 pub(crate) struct Module<'a> {
-    pub name: &'a str,
+    pub name: Token<'a>,
+    pub imports: Vec<Import<'a>>,
+    pub symbols: Vec<(Token<'a>, bool, SymbolKind)>,
     pub enums: std::collections::HashMap<&'a str, Vec<&'a str>>,
     pub records: Vec<Record<'a>>,
     pub functions: Vec<Declaration<'a>>,
@@ -69,6 +88,7 @@ pub(crate) enum Statement<'a> {
 }
 
 pub(crate) enum Expr<'a> {
+    Qualified(Vec<Token<'a>>, Token<'a>),
     Atom(Token<'a>),
     Collection(Token<'a>, Vec<Expr<'a>>),
     Struct(Token<'a>, Vec<(Token<'a>, Expr<'a>)>),
@@ -76,7 +96,7 @@ pub(crate) enum Expr<'a> {
     ArrayCall(Token<'a>, Vec<Expr<'a>>, (usize, usize)),
     Float(f64),
     String(&'a str),
-    Call(Option<Token<'a>>, Token<'a>, Vec<Expr<'a>>, (usize, usize)),
+    Call(Vec<Token<'a>>, Token<'a>, Vec<Expr<'a>>, (usize, usize)),
     Unary(Token<'a>, Box<Expr<'a>>),
     Binary(Token<'a>, Box<Expr<'a>>, Box<Expr<'a>>),
 }
@@ -87,19 +107,41 @@ struct Parser<'t, 's> {
     span: (usize, usize),
 }
 
-pub(crate) fn parse<'s>(tokens: &[Token<'s>]) -> Result<Module<'s>, Diagnostic> {
+pub(crate) fn parse<'s>(tokens: &[Token<'s>]) -> Result<Unit<'s>, Diagnostic> {
     let mut parser = Parser {
         tokens,
         at: 0,
         span: (0, 0),
     };
     parser.skip_lines();
+    let package = if parser.eat("package") {
+        let name = parser.name()?;
+        if parser.current().value != "\n" {
+            return Err(name.error("PAR-0004", "PV-1 invalid package declaration"));
+        }
+        parser.end_line()?;
+        Some(name)
+    } else {
+        None
+    };
+    let mut modules = Vec::new();
+    while parser.current().token_type != Kind::EOF {
+        modules.push(parse_module(&mut parser)?);
+    }
+    if modules.is_empty() {
+        return Err(parser.unsupported("expected a module or model"));
+    }
+    Ok(Unit { package, modules })
+}
+fn parse_module<'s>(parser: &mut Parser<'_, 's>) -> Result<Module<'s>, Diagnostic> {
     parser.eat("pub");
     if !parser.eat("module") && !parser.eat("model") {
         return Err(parser.unsupported("expected a module or model"));
     }
-    let module = parser.name()?;
-    let mut declared = std::collections::HashMap::new();
+    let module = parser.namespace_name()?;
+    let mut imports = Vec::new();
+    let mut symbols = Vec::new();
+
     parser.expect("{")?;
     parser.end_line()?;
     let mut enums = std::collections::HashMap::new();
@@ -107,6 +149,22 @@ pub(crate) fn parse<'s>(tokens: &[Token<'s>]) -> Result<Module<'s>, Diagnostic> 
     let mut functions = Vec::new();
     let mut calculations = Vec::new();
     while parser.current().value != "}" {
+        if parser.eat("import") {
+            let at = parser.namespace_name()?;
+            let mut path = at.value.to_owned();
+            while parser.eat(".") {
+                path.push('.');
+                path.push_str(parser.namespace_name()?.value);
+            }
+            let alias = if parser.eat("as") {
+                Some(parser.namespace_name()?.value)
+            } else {
+                None
+            };
+            parser.end_line()?;
+            imports.push(Import { at, path, alias });
+            continue;
+        }
         let public = parser.eat("pub") || parser.eat("export");
         let function = parser.eat("fn");
         let record = !function && parser.eat("struct");
@@ -115,24 +173,16 @@ pub(crate) fn parse<'s>(tokens: &[Token<'s>]) -> Result<Module<'s>, Diagnostic> 
             parser.expect("calculation")?;
         }
         let name = parser.name()?;
-        if let Some(previous_function) = declared.insert(name.value, function) {
-            if previous_function && function {
-                return Err(name.error(
-                    "NAM-0001",
-                    format!(
-                        "FN-001 duplicate function symbol in {}: {}",
-                        module.value, name.value
-                    ),
-                ));
-            }
-            return Err(name.error(
-                "NAM-0001",
-                format!(
-                    "NS-001 NS-V002 duplicate symbol in {}: {}",
-                    module.value, name.value
-                ),
-            ));
-        }
+        let kind = if function {
+            SymbolKind::Function
+        } else if record {
+            SymbolKind::Record
+        } else if enumeration {
+            SymbolKind::Enum
+        } else {
+            SymbolKind::Calculation
+        };
+        symbols.push((name, public, kind));
         if enumeration {
             parser.expect("{")?;
             parser.end_line()?;
@@ -211,12 +261,10 @@ pub(crate) fn parse<'s>(tokens: &[Token<'s>]) -> Result<Module<'s>, Diagnostic> 
     }
     parser.expect("}")?;
     parser.skip_lines();
-    if parser.current().token_type != Kind::EOF || (calculations.is_empty() && functions.is_empty())
-    {
-        return Err(parser.unsupported("expected exactly one nonempty module"));
-    }
     Ok(Module {
-        name: module.value,
+        name: module,
+        imports,
+        symbols,
         records,
         enums,
         functions,
@@ -260,6 +308,14 @@ impl<'s> Parser<'_, 's> {
         Ok(())
     }
 
+    fn namespace_name(&mut self) -> Result<Token<'s>, Diagnostic> {
+        let t = self.current();
+        if self.eat("model") {
+            Ok(t)
+        } else {
+            self.name()
+        }
+    }
     fn name(&mut self) -> Result<Token<'s>, Diagnostic> {
         let token = self.current();
         if !is_name(token) {
@@ -424,6 +480,7 @@ impl<'s> Parser<'_, 's> {
             return Ok(ty);
         }
         let ty = match token.value {
+            "Tensor" => Type::Tensor,
             "null" | "Null" => Type::Null,
             "int" | "Int" => Type::Int,
             "bool" | "Bool" => Type::Bool,
@@ -485,7 +542,7 @@ impl<'s> Parser<'_, 's> {
     }
 
     fn reference(&mut self, remaining: &mut usize) -> Result<Expr<'s>, Diagnostic> {
-        let first = self.name()?;
+        let first = self.namespace_name()?;
         // A brace following a condition or iterable starts its block.
         if self.current().value == "{" {
             let mut look = self.tokens[self.at + 1..]
@@ -503,13 +560,22 @@ impl<'s> Parser<'_, 's> {
         let builtin = first.value == "array"
             && self.tokens.get(self.at + 2).is_some_and(|t| t.value == "(")
             && self.eat(".");
-        let (module, name) = if builtin || self.eat("::") {
-            (Some(first), self.name()?)
-        } else if self.current().value != "(" {
-            return Ok(Expr::Atom(first));
+        let mut module = Vec::new();
+        let mut name = first;
+        if builtin {
+            name = self.name()?;
         } else {
-            (None, first)
-        };
+            while self.eat("::") {
+                module.push(name);
+                name = self.namespace_name()?;
+            }
+            if self.current().value != "(" {
+                if module.is_empty() {
+                    return Ok(Expr::Atom(first));
+                }
+                return Ok(Expr::Qualified(module, name));
+            }
+        }
         self.expect("(")?;
         let mut args = Vec::new();
         if !self.eat(")") {
@@ -603,7 +669,7 @@ impl<'s> Parser<'_, 's> {
                 self.end_line()?;
             }
             Expr::Collection(token, elements)
-        } else if is_name(token) {
+        } else if is_name(token) || token.value == "model" {
             self.reference(remaining)?
         } else if token.value.starts_with(['"', '\'']) && !token.value.contains('\\') {
             self.at += 1;
