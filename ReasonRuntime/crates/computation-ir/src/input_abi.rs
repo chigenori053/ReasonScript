@@ -56,50 +56,63 @@ impl std::io::Write for ByteBudget {
 
 // Walk borrowed JSON and its layout before allocating typed values, including
 // the virtual Optional nodes charged by the existing decoder.
-fn admit(
-    value: &Json,
-    ty: &Json,
-    structs: &Json,
-    depth: usize,
-    remaining: &mut usize,
-    control: &crate::vm::ExecutionControl,
-) -> Result<(), RuntimeError> {
-    if depth > 64 || *remaining == 0 {
-        return Err(error("input nesting or element budget exceeded"));
-    }
-    *remaining -= 1;
-    if *remaining % 256 == 0 {
-        control.check()?;
-    }
-    if let Some(inner) = ty.get("optional") {
-        if !value.is_null() {
-            admit(value, inner, structs, depth + 1, remaining, control)?;
+struct Admission<'a> {
+    remaining: usize,
+    indexed: usize,
+    control: &'a crate::vm::ExecutionControl,
+    charge: &'a dyn Fn() -> Result<(), RuntimeError>,
+}
+
+impl Admission<'_> {
+    fn admit(
+        &mut self,
+        value: &Json,
+        ty: &Json,
+        structs: &Json,
+        depth: usize,
+    ) -> Result<(), RuntimeError> {
+        if depth > 64 || self.remaining == 0 {
+            return Err(error("input nesting or element budget exceeded"));
         }
-    } else if let Some(items) = value.as_array() {
-        if let Some(element) = ty.get("array") {
-            if items.len() > *remaining {
-                return Err(error("input element budget exceeded"));
-            }
-            for item in items {
-                admit(item, element, structs, depth + 1, remaining, control)?;
-            }
-        } else if let Some(types) = ty.get("tuple").and_then(Json::as_array) {
-            for (item, element) in items.iter().zip(types) {
-                admit(item, element, structs, depth + 1, remaining, control)?;
-            }
+        self.remaining -= 1;
+        if self.remaining % 256 == 0 {
+            self.control.check()?;
         }
-    } else if let (Some(object), Some(name)) =
-        (value.as_object(), ty.get("struct").and_then(Json::as_str))
-    {
-        if let Some(fields) = structs.get(name).and_then(|s| s["fields"].as_object()) {
-            for (key, element) in fields {
-                if let Some(item) = object.get(key) {
-                    admit(item, element, structs, depth + 1, remaining, control)?;
+        if let Some(inner) = ty.get("optional") {
+            if !value.is_null() {
+                self.admit(value, inner, structs, depth + 1)?;
+            }
+        } else if let Some(items) = value.as_array() {
+            if let Some(element) = ty.get("array") {
+                if items.len() > self.remaining {
+                    return Err(error("input element budget exceeded"));
+                }
+                let indexed = ty.get("collection").is_some();
+                for item in items {
+                    if indexed {
+                        (self.charge)()?;
+                        self.indexed += 1;
+                    }
+                    self.admit(item, element, structs, depth + 1)?;
+                }
+            } else if let Some(types) = ty.get("tuple").and_then(Json::as_array) {
+                for (item, element) in items.iter().zip(types) {
+                    self.admit(item, element, structs, depth + 1)?;
+                }
+            }
+        } else if let (Some(object), Some(name)) =
+            (value.as_object(), ty.get("struct").and_then(Json::as_str))
+        {
+            if let Some(fields) = structs.get(name).and_then(|s| s["fields"].as_object()) {
+                for (key, element) in fields {
+                    if let Some(item) = object.get(key) {
+                        self.admit(item, element, structs, depth + 1)?;
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn error(message: impl Into<String>) -> RuntimeError {
@@ -127,6 +140,7 @@ pub fn arguments_with_limits(
         limits,
         None,
         &crate::vm::ExecutionControl::default(),
+        &|| Ok(()),
     )
 }
 
@@ -137,6 +151,7 @@ pub(crate) fn arguments_with_budget(
     limits: InputLimits,
     memory_limit: Option<u64>,
     control: &crate::vm::ExecutionControl,
+    charge: &dyn Fn() -> Result<(), RuntimeError>,
 ) -> Result<(String, HashMap<String, Value>), RuntimeError> {
     limits.validate()?;
     let abi = program
@@ -176,22 +191,26 @@ pub(crate) fn arguments_with_budget(
         serde_json::to_writer(ByteBudget(max_bytes), input)
             .map_err(|_| error("input byte budget exceeded"))?;
     }
-    let mut admission = limits.max_elements;
+    let mut admission = Admission {
+        remaining: limits.max_elements,
+        indexed: 0,
+        control,
+        charge,
+    };
     for (name, ty) in params {
-        admit(
-            &values[name],
-            ty,
-            &abi["structs"],
-            0,
-            &mut admission,
-            control,
-        )?;
+        admission.admit(&values[name], ty, &abi["structs"], 0)?;
     }
     // Every admitted node needs at least one slot. Reject large inputs
     // before constructing any typed values; the VM checks full payloads.
     if let Some(limit) = memory_limit {
-        let nodes = (limits.max_elements - admission) as u64;
-        if nodes.saturating_mul(crate::vm::managed_memory::SLOT) > limit {
+        let nodes = (limits.max_elements - admission.remaining) as u64;
+        if nodes
+            .saturating_mul(crate::vm::managed_memory::SLOT)
+            .saturating_add(crate::collection::Collection::index_bytes(
+                admission.indexed,
+            ))
+            > limit
+        {
             return Err(crate::vm::managed_memory::exceeded(limit));
         }
     }
@@ -259,6 +278,15 @@ fn decode(
             .iter()
             .map(|v| decode(v, element, structs, depth + 1, budget, control))
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(kind) = ty.get("collection") {
+            let map = match kind.as_str() {
+                Some("map") => true,
+                Some("set") => false,
+                _ => return Err(error("invalid collection layout")),
+            };
+            let c = crate::collection::Collection::build(map, &items, || control.check())?;
+            return Ok(Value::Collection(Rc::new(c)));
+        }
         return Ok(Value::Array(Rc::new(RefCell::new(items))));
     }
     if let Some(types) = ty.get("tuple").and_then(Json::as_array) {

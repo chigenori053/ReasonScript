@@ -56,6 +56,8 @@ pub enum Value {
     Float(f64),
     String(Rc<str>),
     Array(Rc<RefCell<Vec<Value>>>),
+    Collection(Rc<crate::collection::Collection>),
+    MapEntry(Rc<RefCell<Vec<Value>>>),
     ArrayBuilder(Rc<RefCell<ArrayBuilder>>),
     Struct(Rc<StructValue>),
     /// A resolved `EnumName.VariantName` reference (Phase 1 enum
@@ -92,6 +94,10 @@ impl Value {
     /// binding's contents.
     pub fn deep_clone(&self) -> Value {
         match self {
+            Value::Collection(c) => Value::Collection(Rc::new(c.deep_clone())),
+            Value::MapEntry(items) => Value::MapEntry(Rc::new(RefCell::new(
+                items.borrow().iter().map(Value::deep_clone).collect(),
+            ))),
             Value::Array(items) => Value::Array(Rc::new(RefCell::new(
                 items.borrow().iter().map(Value::deep_clone).collect(),
             ))),
@@ -121,7 +127,14 @@ impl Value {
             Value::Int(_) => "Int",
             Value::Float(_) => "Float",
             Value::String(_) => "String",
-            Value::Array(_) => "Array",
+            Value::Collection(c) => {
+                if c.map {
+                    "Map"
+                } else {
+                    "Set"
+                }
+            }
+            Value::Array(_) | Value::MapEntry(_) => "Array",
             Value::ArrayBuilder(_) => "ArrayBuilder",
             Value::Struct(_) => "Struct",
             Value::Enum { .. } => "Enum",
@@ -143,7 +156,10 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
-            (Value::Array(a), Value::Array(b)) => *a.borrow() == *b.borrow(),
+            (Value::Collection(a), Value::Collection(b)) => a.same(b, || Ok(())).unwrap_or(false),
+            (Value::Array(a) | Value::MapEntry(a), Value::Array(b) | Value::MapEntry(b)) => {
+                *a.borrow() == *b.borrow()
+            }
             (Value::ArrayBuilder(a), Value::ArrayBuilder(b)) => Rc::ptr_eq(a, b),
             (Value::Struct(a), Value::Struct(b)) => {
                 a.type_name == b.type_name && *a.fields.borrow() == *b.fields.borrow()
@@ -190,7 +206,7 @@ impl fmt::Display for Value {
             Value::Int(value) => write!(f, "{value}"),
             Value::Float(value) => write!(f, "{value}"),
             Value::String(value) => write!(f, "{value}"),
-            Value::Array(_) => write!(f, "<array>"),
+            Value::Collection(_) | Value::MapEntry(_) | Value::Array(_) => write!(f, "<array>"),
             Value::ArrayBuilder(_) => write!(f, "<array_builder>"),
             Value::Struct(value) => write!(f, "<struct {}>", value.type_name),
             Value::Enum {
@@ -229,7 +245,8 @@ pub fn to_json(value: &Value) -> serde_json::Value {
         Value::Int(value) => serde_json::Value::from(*value),
         Value::Float(value) => serde_json::json!(value),
         Value::String(value) => serde_json::Value::String(value.to_string()),
-        Value::Array(items) => {
+        Value::Collection(c) => serde_json::Value::Array(c.rows.iter().map(to_json).collect()),
+        Value::MapEntry(items) | Value::Array(items) => {
             serde_json::Value::Array(items.borrow().iter().map(to_json).collect())
         }
         // A builder is an opaque transient handle, not an Array snapshot.

@@ -1005,7 +1005,10 @@ impl<'a> Vm<'a> {
                     })
                 },
             ),
-            Value::Array(items) => serde_json::Value::Array(
+            Value::Collection(c) => {
+                serde_json::Value::Array(c.rows.iter().map(|v| self.transport_value(v)).collect())
+            }
+            Value::MapEntry(items) | Value::Array(items) => serde_json::Value::Array(
                 items
                     .borrow()
                     .iter()
@@ -1145,6 +1148,7 @@ impl<'a> Vm<'a> {
             limits,
             self.budget.memory_limit,
             &self.budget.control,
+            &|| self.budget.charge(),
         )?;
         self.budget.control.check()?;
         let function = self
@@ -1251,6 +1255,8 @@ impl<'a> Vm<'a> {
             || matches!(
                 value,
                 Value::Tensor(_)
+                    | Value::MapEntry(_)
+                    | Value::Collection(_)
                     | Value::Array(_)
                     | Value::ArrayBuilder(_)
                     | Value::Struct(_)
@@ -1764,7 +1770,7 @@ impl<'a> Vm<'a> {
                 self.push_temporary_root(&index_value);
                 let new_value = self.eval_expr(expr, env, call_depth).await?;
                 match &collection_value {
-                    Value::Array(items) => {
+                    Value::MapEntry(items) | Value::Array(items) => {
                         let index_int = match index_value {
                             Value::Int(value) => value,
                             _ => {
@@ -1778,6 +1784,12 @@ impl<'a> Vm<'a> {
                             return Err(RuntimeError::new(
                                 "RT-INDEX-002",
                                 format!("index out of range: {index_int}"),
+                            ));
+                        }
+                        if matches!(collection_value, Value::MapEntry(_)) && index_int != 1 {
+                            return Err(RuntimeError::new(
+                                "RT-COLLECTION-002",
+                                "map keys are immutable",
                             ));
                         }
                         self.trace_mutation(
@@ -1845,6 +1857,38 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+    }
+
+    // Marked compiler calls use native storage. Unmarked IR keeps its original
+    // helper body, including its frame layout and checkpoint continuations.
+    fn collection_call(&self, name: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+        use crate::collection::Collection;
+        let step = || self.budget.charge();
+        step()?;
+        match (name.strip_prefix("__native.collections::"), args) {
+            (Some(kind @ ("keys" | "items")), [value]) => {
+                let map = kind == "keys";
+                match value {
+                    Value::Collection(c) if c.map == map => return Ok(value.clone()),
+                    Value::Array(a) => {
+                        let rows = a.borrow();
+                        self.reserve_collection(map, rows.len())?;
+                        return Collection::build(map, &rows, step)
+                            .map(|c| Value::Collection(Rc::new(c)));
+                    }
+                    _ => {}
+                }
+            }
+            (Some("pair"), [Value::Collection(c), key]) => return c.pair(key),
+            (Some("same"), [Value::Collection(a), Value::Collection(b)]) => {
+                return a.same(b, step).map(Value::Bool)
+            }
+            _ => {}
+        }
+        Err(RuntimeError::new(
+            "RT-COLLECTION-002",
+            "invalid native collection operation",
+        ))
     }
 
     fn validate_call(
@@ -1961,7 +2005,13 @@ fn tensor_trace_value(
         Value::Tensor(id) => store
             .tensor_info(id)
             .unwrap_or_else(|| serde_json::json!({"tensor_id": id.as_ref()})),
-        Value::Array(items) => serde_json::Value::Array(
+        Value::Collection(c) => serde_json::Value::Array(
+            c.rows
+                .iter()
+                .map(|v| tensor_trace_value(v, store))
+                .collect(),
+        ),
+        Value::MapEntry(items) | Value::Array(items) => serde_json::Value::Array(
             items
                 .borrow()
                 .iter()
@@ -1982,7 +2032,14 @@ fn collect_tensor_ids(
         Value::Tensor(id) => {
             roots.insert(id.to_string());
         }
-        Value::Array(items) => {
+        Value::Collection(c) => {
+            if visited_arrays.insert(Rc::as_ptr(c) as usize) {
+                for item in &c.rows {
+                    collect_tensor_ids(item, roots, visited_arrays, visited_structs);
+                }
+            }
+        }
+        Value::MapEntry(items) | Value::Array(items) => {
             let ptr = Rc::as_ptr(items) as usize;
             if visited_arrays.insert(ptr) {
                 for item in items.borrow().iter() {
@@ -2303,7 +2360,19 @@ pub(crate) fn eval_comparison(
 
 fn index_value_lookup(collection: Value, index: Value) -> Result<Value, RuntimeError> {
     match collection {
-        Value::Array(items) => {
+        Value::Collection(c) => {
+            let Value::Int(i) = index else {
+                return Err(RuntimeError::new("RT-INDEX-001", "position must be int"));
+            };
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| c.rows.get(i))
+                .cloned()
+                .ok_or_else(|| {
+                    RuntimeError::new("RT-INDEX-002", format!("index out of range: {i}"))
+                })
+        }
+        Value::MapEntry(items) | Value::Array(items) => {
             let index_int = match index {
                 Value::Int(value) => value,
                 _ => return Err(RuntimeError::new("RT-INDEX-001", "array index must be int")),
@@ -2334,7 +2403,10 @@ fn member_lookup(owner: Value, member: &str) -> Result<Value, RuntimeError> {
                     format!("unknown field {member} on {}", struct_value.type_name),
                 )
             }),
-        Value::Array(items) if member == "length" => Ok(Value::Int(items.borrow().len() as i64)),
+        Value::Collection(c) if member == "length" => Ok(Value::Int(c.rows.len() as i64)),
+        Value::MapEntry(items) | Value::Array(items) if member == "length" => {
+            Ok(Value::Int(items.borrow().len() as i64))
+        }
         Value::Json(value) => value
             .as_object()
             .and_then(|values| values.get(member))
@@ -2354,6 +2426,32 @@ fn member_lookup(owner: Value, member: &str) -> Result<Value, RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_traversals_poll_execution_control() {
+        use crate::collection::Collection;
+        let rows: Vec<_> = (0..100).map(Value::Int).collect();
+        let c = Collection::build(false, &rows, || Ok(())).unwrap();
+        for compare in [false, true] {
+            let token = CancellationToken::default();
+            let mut budget = ExecutionBudget::default();
+            budget.limit = Some(100);
+            budget.control.token = Some(token.clone());
+            let step = || {
+                if budget.used.get() == 37 {
+                    token.cancel();
+                }
+                budget.charge()
+            };
+            let failure = if compare {
+                c.same(&c, step).unwrap_err()
+            } else {
+                Collection::build(false, &rows, step).unwrap_err()
+            };
+            assert_eq!(failure.code, "RT-CANCEL-001");
+            assert_eq!(budget.used.get(), 37);
+        }
+    }
     use crate::ir::decode;
 
     #[test]

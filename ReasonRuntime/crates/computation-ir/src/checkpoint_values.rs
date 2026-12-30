@@ -15,6 +15,8 @@ pub(super) enum Node {
     Enum(String, String),
     Optional(Option<usize>),
     Array(Vec<usize>),
+    Collection(bool, Vec<usize>),
+    MapEntry(Vec<usize>),
     Builder(Option<Vec<usize>>),
     Struct(String, BTreeMap<String, usize>),
 }
@@ -33,7 +35,8 @@ impl Encoder {
             return Err(invalid("checkpoint value nesting exceeds 256"));
         }
         let key = match v {
-            Value::Array(a) => Some(Rc::as_ptr(a).cast::<()>()),
+            Value::Collection(c) => Some(Rc::as_ptr(c).cast::<()>()),
+            Value::MapEntry(a) | Value::Array(a) => Some(Rc::as_ptr(a).cast::<()>()),
             Value::ArrayBuilder(a) => Some(Rc::as_ptr(a).cast::<()>()),
             Value::Struct(a) => Some(Rc::as_ptr(a).cast::<()>()),
             Value::String(a) => Some(Rc::as_ptr(a).cast::<()>()),
@@ -70,6 +73,8 @@ impl Encoder {
             Value::Optional(x) => {
                 Node::Optional(x.as_ref().map(|v| self.visit(v, depth + 1)).transpose()?)
             }
+            Value::Collection(c) => Node::Collection(c.map, children(&c.rows)?),
+            Value::MapEntry(a) => Node::MapEntry(children(&a.borrow())?),
             Value::Array(a) => Node::Array(children(&a.borrow())?),
             Value::ArrayBuilder(a) => {
                 Node::Builder(a.borrow().items.as_ref().map(children).transpose()?)
@@ -93,8 +98,12 @@ impl Encoder {
     }
 }
 
-pub(super) fn decode(nodes: Vec<Node>) -> Result<Vec<Value>, RuntimeError> {
+pub(super) fn decode(
+    nodes: Vec<Node>,
+    budget: &ExecutionBudget,
+) -> Result<Vec<Value>, RuntimeError> {
     let mut values = Vec::<Value>::with_capacity(nodes.len());
+    let mut index_bytes = 0_u64;
     for node in nodes {
         let get = |i: usize| {
             values
@@ -115,6 +124,34 @@ pub(super) fn decode(nodes: Vec<Node>) -> Result<Vec<Value>, RuntimeError> {
                 variant_name: b.into(),
             },
             Node::Optional(x) => Value::Optional(x.map(get).transpose()?.map(Box::new)),
+            Node::Collection(map, ids) => {
+                index_bytes = index_bytes
+                    .saturating_add(crate::collection::Collection::index_bytes(ids.len()));
+                if let Some(limit) = budget.memory_limit {
+                    if index_bytes > limit {
+                        return Err(managed_memory::exceeded(limit));
+                    }
+                }
+                let rows = list(ids)?;
+                if map && rows.iter().any(|v| !matches!(v, Value::MapEntry(_))) {
+                    return Err(invalid("invalid map entry edge"));
+                }
+                let c = crate::collection::Collection::build(map, &rows, || budget.control.check())
+                    .map_err(|err| {
+                        if err.code.starts_with("RT-COLLECTION-") {
+                            invalid("invalid collection index")
+                        } else {
+                            err
+                        }
+                    })?;
+                Value::Collection(Rc::new(c))
+            }
+            Node::MapEntry(ids) => {
+                if ids.len() != 2 {
+                    return Err(invalid("invalid map entry"));
+                }
+                Value::MapEntry(Rc::new(RefCell::new(list(ids)?)))
+            }
             Node::Array(ids) => Value::Array(Rc::new(RefCell::new(list(ids)?))),
             Node::Builder(ids) => Value::ArrayBuilder(Rc::new(RefCell::new(ArrayBuilder {
                 items: ids.map(list).transpose()?,

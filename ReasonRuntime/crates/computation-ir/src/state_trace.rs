@@ -91,7 +91,8 @@ type Identity = (u8, usize);
 
 fn identity(value: &Value) -> Option<Identity> {
     match value {
-        Value::Array(value) => Some((0, Rc::as_ptr(value) as usize)),
+        Value::Collection(value) => Some((5, Rc::as_ptr(value) as usize)),
+        Value::MapEntry(value) | Value::Array(value) => Some((0, Rc::as_ptr(value) as usize)),
         Value::Struct(value) => Some((1, Rc::as_ptr(value) as usize)),
         Value::ArrayBuilder(value) => Some((2, Rc::as_ptr(value) as usize)),
         Value::ReasonObject(value) => Some((3, Rc::as_ptr(value) as usize)),
@@ -263,7 +264,14 @@ impl TraceState {
             }
         }
         match value {
-            Value::Array(items) => {
+            Value::Collection(c) => {
+                for (index, item) in c.rows.iter().enumerate() {
+                    let mut child = path.clone();
+                    child.push(index.to_string());
+                    self.register(item, &child, add);
+                }
+            }
+            Value::MapEntry(items) | Value::Array(items) => {
                 for (index, item) in items.borrow().iter().enumerate() {
                     let mut child = path.clone();
                     child.push(index.to_string());

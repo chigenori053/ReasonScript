@@ -214,7 +214,27 @@ mod tests {
         let source =
             "module M {\ncalculation C {\nlet a = map {\n1: 5\n}\nresult = a[1] + a[1]\n}\n}";
         let ir = compile(source, true).unwrap();
-        assert_eq!(ir["functions"].as_array().unwrap().len(), 2);
+        let functions = ir["functions"].as_array().unwrap();
+        let ids: Vec<_> = functions
+            .iter()
+            .map(|f| f["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "C",
+                "fn.__native.collections::pair",
+                "fn.__native.collections::keys"
+            ]
+        );
+        let block = &functions[0]["blocks"][0];
+        assert_eq!(block["instructions"][0]["expr"]["native_collection"], true);
+        for side in ["left", "right"] {
+            assert_eq!(
+                block["terminator"]["value"][side]["collection"]["native_collection"],
+                true
+            );
+        }
         assert_eq!(ir["input_abi"]["entries"], serde_json::json!({}));
         assert_eq!(ir["calculations"], serde_json::json!(["C"]));
     }

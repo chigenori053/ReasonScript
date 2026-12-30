@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Use insertion-ordered, hash-indexed maps and sets in the Rust VM for
+  newly compiled programs. Preserve JSON layouts and legacy IR execution.
+  Native operations consume instruction and managed memory budgets.
+  Typed inputs now reject duplicate entries in nested collections.
+
 - Execute tuple, set and map literals through the standard Rust VM path.
   Both compilers support constant tuple indexing with `pair[1]` and `pair.1`,
   typed iteration, map updates, unordered equality and typed collection inputs.

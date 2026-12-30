@@ -56,7 +56,10 @@ impl Storage {
                 self.text(enum_name);
                 self.text(variant_name);
             }
-            Value::Array(a) if self.first(a) => self.containers.push(value.clone()),
+            Value::Collection(c) if self.first(c) => self.containers.push(value.clone()),
+            Value::MapEntry(a) | Value::Array(a) if self.first(a) => {
+                self.containers.push(value.clone())
+            }
             Value::ArrayBuilder(b) if self.first(b) => self.containers.push(value.clone()),
             Value::Struct(s) if self.first(s) => self.containers.push(value.clone()),
             Value::Json(j) if self.first(j) => self.add(HEADER.saturating_add(encoded(j.as_ref()))),
@@ -85,7 +88,11 @@ impl Storage {
         while let Some(value) = self.containers.pop() {
             self.add(HEADER);
             match value {
-                Value::Array(a) => self.slots(&a.borrow()),
+                Value::Collection(c) => {
+                    self.add(crate::collection::Collection::index_bytes(c.rows.len()));
+                    self.slots(&c.rows);
+                }
+                Value::MapEntry(a) | Value::Array(a) => self.slots(&a.borrow()),
                 Value::ArrayBuilder(b) => {
                     self.slots(b.borrow().items.as_deref().unwrap_or_default())
                 }
@@ -119,6 +126,21 @@ impl Vm<'_> {
                 return Err(exceeded(limit));
             }
             self.budget.peak.set(live.max(self.budget.peak.get()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_collection(&self, map: bool, n: usize) -> Result<(), RuntimeError> {
+        if let Some(limit) = self.budget.memory_limit {
+            let row = SLOT + if map { HEADER + 2 * SLOT } else { 0 };
+            let needed = (HEADER + SLOT)
+                .saturating_add(row.saturating_mul(n as u64))
+                .saturating_add(crate::collection::Collection::index_bytes(n));
+            let peak = self.live_bytes(None).saturating_add(needed);
+            if peak > limit {
+                return Err(exceeded(limit));
+            }
+            self.budget.peak.set(peak.max(self.budget.peak.get()));
         }
         Ok(())
     }

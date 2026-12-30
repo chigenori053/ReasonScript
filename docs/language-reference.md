@@ -161,9 +161,21 @@ Array indices may be computed at runtime. Sets have no index operation.
 Arrays, sets, maps and tuples expose `.length`. Iteration visits arrays and
 sets in element order and maps in insertion order, yielding a key/value tuple
 per entry. Comparing two maps or two sets with `==` or `!=` ignores insertion
-order. Tuple comparisons preserve position. Map lookup scans the entries.
-Dynamic uniqueness checks and unordered equality can take quadratic time
-and count against the VM instruction budget.
+order. Tuple comparisons preserve position.
+
+Recompile existing programs to enable native storage. The Rust VM keeps
+entries in insertion order and uses a hash index for lookup. With fixed-size
+keys and values, lookup and replacement take expected O(1) time. Construction,
+duplicate checking and unordered equality take expected O(n) time. Hashing
+strings and comparing composite values also depend on their size. Positive
+and negative floating-point zero identify the same key.
+
+The VM charges one instruction per native collection operation and one per
+entry visited during construction or unordered comparison. It checks
+cancellation and deadlines at each charge. Indexing typed inputs also costs
+one instruction per entry. Checkpoints preserve ordered entries and aliases.
+Resume rebuilds the index without repeating execution charges. Older IR
+without the native marker continues to execute its original helper functions.
 
 Structs support field access. Assignments may update a mutable binding,
 field, or index:
@@ -752,6 +764,9 @@ A retained result or suspended caller keeps its values live.
   argument, temporary root, retained result or collection slot costs 32.
 - Shared VM containers and strings count once by identity, with a 24-byte
   header, UTF-8 text and field names, and slots for elements or fields.
+  A native map or set adds 48 logical bytes per indexed entry. Map rows
+  use two-slot containers. The construction peak includes the temporary
+  source array and the new collection. Aliases share the index.
   Tensor storage uses element count times dtype width plus 24 bytes and
   8 per dimension, including tensors retained by autograd.
 - Trace, console, reasoning records and object data contribute logical
@@ -873,7 +888,7 @@ floats, strings, Booleans, arrays and recursively typed structs use ordinary JSO
 values. Tuples use fixed-length arrays. Sets use arrays of elements and maps
 use arrays of two-element arrays, for example `[["Ada", 91], ["Lin", 88]]`.
 The same layouts apply to calculation results. Public functions check
-uniqueness for top-level map and set parameters. Optionals use null or their
+uniqueness for map and set parameters, including nested collections. Optionals use null or their
 inner value.
 Opaque handles and unsupported types are rejected. Struct fields and argument
 names must match exactly. Input decoding constructs fresh values for each

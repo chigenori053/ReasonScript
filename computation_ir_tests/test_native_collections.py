@@ -1,0 +1,134 @@
+"""Behavioral and deterministic complexity checks on the production Rust VM."""
+from copy import deepcopy
+
+import pytest
+
+from frontend.computation_ir import lower_program
+from frontend.computation_ir.optimizer import optimize_program
+from frontend.computation_ir.rust_bridge import run_ir
+from frontend.language_surface import parse
+
+
+def program(body):
+    return lower_program(parse("module Demo {\ncalculation Answer {\n" + body + "\n}\n}"))
+
+
+def measured(ir, **options):
+    result = run_ir(ir, limits={"max_vm_instructions": 1000000}, **options)
+    assert result.ok, result.error_message
+    return result.calculation_results["Answer"], result.metadata["runtime_metrics"]["vm_instructions_charged"]
+
+
+def test_lookup_and_update_cost_independent_of_position():
+    for n in (8, 256, 1024):
+        rows = "\n".join(f"{i}: {i}" for i in range(n))
+        costs = []
+        for key in (0, n - 1):
+            ir = program(f"let m = map {{\n{rows}\n}}\nm[{key}] = 77\nresult = m[{key}]")
+            result, cost = measured(ir)
+            assert result == 77
+            costs.append(cost - n)
+        assert costs == [6, 6]
+
+
+@pytest.mark.parametrize("kind", ["map", "set"])
+def test_linear_construction_and_equality(kind):
+    costs = []
+    for n in (16, 128, 1024):
+        rows = [f"{i}: {2*i}" if kind == "map" else str(i) for i in range(n)]
+        a, b = "\n".join(rows), "\n".join(reversed(rows))
+        ir = program(f"let a = {kind} {{\n{a}\n}}\nlet b = {kind} {{\n{b}\n}}\nresult = a == b")
+        result, cost = measured(optimize_program(ir))
+        assert result is True
+        costs.append(cost - 3*n)
+        assert run_ir(ir, limits={"max_vm_instructions": cost-1}).error_code == "RT-BUDGET-001"
+    assert len(set(costs)) == 1
+
+
+SOURCE = """let m = map {
+"b": 2
+"a": 1
+}
+let alias = m
+let tags = set {
+"b"
+"a"
+}
+let total = 0
+for row in m {
+  alias[row.0] = row.1 + 10
+  total = total + row.1
+}
+print(m)
+result = (total, m, tags, alias["a"])"""
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_alias_memory_trace_and_incremental_resume(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    ir = program(SOURCE)
+
+    def execute(memory=1000000, checkpoint=None):
+        return run_ir(ir, cwd=tmp_path, trace_enabled=True, trace_config={"mode": mode},
+                      limits={"max_managed_bytes": memory, "max_vm_instructions": 10000, "max_output_bytes": 1000000},
+                      checkpoint=checkpoint)
+
+    whole = execute()
+    assert whole.ok, whole.error_message
+    assert whole.calculation_results == {"Answer": [23, [["b", 12], ["a", 11]], ["b", "a"], 11]}
+    peak = whole.metadata["runtime_metrics"]["peak_managed_bytes"]
+    assert execute(peak).ok
+    assert execute(peak-1).error_code == "RT-BUDGET-003"
+    first = execute(checkpoint={"output": "base", "after_steps": 8})
+    assert first.ok and "checkpoint" in first.metadata
+    second = execute(checkpoint={"output": "delta", "resume": "base", "incremental": True, "after_steps": 7})
+    assert second.metadata["checkpoint"]["generation"] == 1
+    final = execute(checkpoint={"resume": "delta"})
+    assert final.calculation_results == whole.calculation_results
+    assert final.console_output == whole.console_output
+    assert final.metadata == whole.metadata
+
+
+def test_unmarked_ir_retains_helper_execution():
+    ir = program(SOURCE)
+    legacy = deepcopy(ir)
+    def unmark(node):
+        if isinstance(node, dict):
+            node.pop("native_collection", None)
+            for child in node.values():
+                unmark(child)
+        elif isinstance(node, list):
+            for child in node:
+                unmark(child)
+    unmark(legacy)
+    value, cost = measured(ir)
+    reference, old_cost = measured(legacy)
+    assert value == reference and cost < old_cost
+
+
+def test_numeric_key_zero_and_missing_update():
+    duplicate = program("let x = -0.0\nlet s = set {\nx\n0.0\n}\nresult = s")
+    assert run_ir(duplicate).error_code == "RT-COLLECTION-001"
+    assert measured(program("let m = map {\n0.0: 42\n}\nresult = m[-0.0]"))[0] == 42
+    missing = program("let m = map {\n10: 3\n}\nm[9] = 0\nresult = m")
+    assert run_ir(missing).error_code == "RT-INDEX-002"
+
+
+def test_ir_cannot_replace_an_indexed_key():
+    ir = program('let m = map {\n10: 1\n}\nm[10] = 2\nresult = m')
+    update = ir["functions"][0]["blocks"][0]["instructions"][1]
+    assert update["op"] == "index_assign"
+    update["index"]["value"] = 0
+    assert run_ir(ir).error_code == "RT-COLLECTION-002"
+
+
+def test_typed_input_budget_and_no_helper_frame():
+    ir = lower_program(parse("""module Demo {
+      pub fn Get(m: map<int, int>) -> int { return m[99] }
+    }"""))
+    opts = dict(entry="Demo::Get", inputs={"m": [[i, i*2] for i in range(100)]})
+    assert run_ir(ir, **opts, limits={"max_vm_instructions": 99}).error_code == "RT-BUDGET-001"
+    assert run_ir(ir, **opts, limits={"max_managed_bytes": 10000}).error_code == "RT-BUDGET-003"
+    result = run_ir(ir, **opts, limits={"max_call_depth": 1, "max_managed_bytes": 100000})
+    assert result.ok, result.error_message
+    assert result.metadata["runtime_metrics"]["peak_call_frames"] == 1

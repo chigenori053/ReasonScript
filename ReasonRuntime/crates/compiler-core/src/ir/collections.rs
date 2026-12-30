@@ -97,11 +97,14 @@ impl Type {
                 json!({"unsupported":format!("NamedTypeNode(name='{name}')")})
             }
             Self::Named(name) => json!({"struct":format!("{}.{name}",ctx.owners[name.as_ref()])}),
-            Self::Array(item) | Self::Set(item) => json!({"array":item.layout(ctx)}),
+            Self::Array(item) => json!({"array":item.layout(ctx)}),
+            Self::Set(item) => json!({"array":item.layout(ctx),"collection":"set"}),
             Self::Tuple(items) => {
                 json!({"tuple":items.iter().map(|t|t.layout(ctx)).collect::<Vec<_>>()})
             }
-            Self::Map(k, v) => json!({"array":{"tuple":[k.layout(ctx),v.layout(ctx)]}}),
+            Self::Map(k, v) => {
+                json!({"array":{"tuple":[k.layout(ctx),v.layout(ctx)]},"collection":"map"})
+            }
             _ => json!(format!("{self:?}")),
         }
     }
@@ -345,7 +348,6 @@ pub(super) fn literal(
     ctx: &Context<'_, '_>,
 ) -> Result<Typed, Diagnostic> {
     let map = t.value == "map";
-    let mut runtime_check = false;
     if map || t.value == "set" {
         let mut keys = HashSet::new();
         for item in items.iter().step_by(if map { 2 } else { 1 }) {
@@ -360,14 +362,12 @@ pub(super) fn literal(
                 ));
             }
             if item.ir["op"] != "const" && item.ir["op"] != "enum_value" {
-                runtime_check = true;
                 continue;
             }
             if !keys.insert(&item.ir) {
                 // A collision discovered only after folding must fail at runtime
                 // just as the original dynamic expression would.
                 if optimized {
-                    runtime_check = true;
                     continue;
                 }
                 return Err(t.error(
@@ -399,7 +399,7 @@ pub(super) fn literal(
         items.into_iter().map(|x| x.ir).collect()
     };
     let mut ir = json!({"op":"array","elements":elements});
-    if let Some(check) = ty.unique().filter(|_| runtime_check) {
+    if let Some(check) = ty.unique() {
         ir = ctx.helpers.call(check, vec![ir]);
     }
     Ok(Typed { ty, ir })

@@ -174,9 +174,17 @@ impl Vm<'_> {
                     continue;
                 }
                 let result = match frame.expr {
-                    Expr::CallFunction { name, .. } => {
+                    Expr::CallFunction {
+                        name,
+                        native_collection,
+                        ..
+                    } => {
                         let args = operands.split_off(base);
-                        self.call_function(name, args).await?
+                        if *native_collection {
+                            self.collection_call(name, &args)?
+                        } else {
+                            self.call_function(name, args).await?
+                        }
                     }
                     Expr::RelationFilter { binding, .. } => {
                         operands.truncate(base);
@@ -211,8 +219,15 @@ impl Vm<'_> {
     fn validate_expression(&self, expr: &Expr, call_depth: u32) -> Result<(), RuntimeError> {
         match expr {
             Expr::CallFunction {
-                name, arguments, ..
-            } => self.validate_call(name, arguments, call_depth),
+                name,
+                arguments,
+                native_collection,
+                ..
+            } => self.validate_call(
+                name,
+                arguments,
+                if *native_collection { 0 } else { call_depth },
+            ),
             Expr::RelationFilter { predicate, .. } => {
                 let mut pending = vec![predicate.as_ref()];
                 while let Some(node) = pending.pop() {

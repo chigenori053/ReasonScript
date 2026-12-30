@@ -127,7 +127,7 @@ class _Scope:
     def call_helper(self, name, *args):
         target = f"__native.collections::{name}"
         self.helpers.add(f"fn.{target}")
-        return {"op": "call_function", "name": target, "arguments": list(args)}
+        return {"op": "call_function", "native_collection": True, "name": target, "arguments": list(args)}
 
 
 def _uses_collections(value):
@@ -775,15 +775,12 @@ def _lower_expression(value: Any, declared_functions: _Scope) -> dict[str, Any]:
             elements = [{"op": "array", "elements": [_lower_expression(entry.key, declared_functions),
                                                      _lower_expression(entry.value, declared_functions)]}
                         for entry in value.entries]
-            keys = [pair["elements"][0] for pair in elements]
             check = "keys"
         else:
-            elements = keys = [_lower_expression(item, declared_functions) for item in value.elements]
+            elements = [_lower_expression(item, declared_functions) for item in value.elements]
             check = "items"
         array = {"op": "array", "elements": elements}
-        if any(key["op"] not in {"const", "enum_value"} for key in keys):
-            return spanned(declared_functions.call_helper(check, array))
-        return spanned(array)
+        return spanned(declared_functions.call_helper(check, array))
     if isinstance(value, (ArrayLiteralNode, TupleLiteralNode)):
         return spanned({"op": "array", "elements": [_lower_expression(item, declared_functions) for item in value.elements]})
     if isinstance(value, StructLiteralNode):

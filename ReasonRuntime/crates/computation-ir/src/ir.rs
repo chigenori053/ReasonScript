@@ -379,6 +379,8 @@ pub enum Expr {
     #[serde(rename = "call_function")]
     CallFunction {
         name: String,
+        #[serde(default)]
+        native_collection: bool,
         arguments: Vec<Expr>,
         #[serde(default)]
         source_span: Option<serde_json::Value>,

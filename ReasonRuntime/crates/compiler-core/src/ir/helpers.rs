@@ -16,7 +16,7 @@ pub(super) struct Helpers(RefCell<BTreeSet<Helper>>);
 impl Helpers {
     pub fn call(&self, kind: Helper, args: Vec<Value>) -> Value {
         self.0.borrow_mut().insert(kind);
-        json!({"op":"call_function","name":kind.name(),"arguments":args})
+        json!({"op":"call_function","native_collection":true,"name":kind.name(),"arguments":args})
     }
     pub fn emit(&self, functions: &mut Vec<Value>) {
         let used = self.0.borrow();

@@ -440,7 +440,7 @@ impl Vm<'_> {
                 return Err(invalid("checkpoint execution profile mismatch: restore the original device policy, precision and optimization settings"));
             }
         }
-        let nodes = values::decode(snap.nodes)?;
+        let nodes = values::decode(snap.nodes, &self.budget)?;
         let bindings = |rows: Vec<(String, usize)>| {
             rows.into_iter()
                 .map(|(k, i)| Ok((k, nodes.get(i).cloned().ok_or_else(bad)?)))

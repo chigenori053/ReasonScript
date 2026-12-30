@@ -109,6 +109,12 @@ impl Ledger {
         self.visit(v, add, &mut pending);
         while let Some(v) = pending.pop() {
             self.adjust(HEADER, add);
+            if let Value::Collection(c) = &v {
+                self.adjust(
+                    crate::collection::Collection::index_bytes(c.rows.len()),
+                    add,
+                );
+            }
             if let Value::Struct(s) = &v {
                 self.adjust(s.type_name.len() as u64, add);
             }
@@ -153,7 +159,8 @@ fn container(mut v: &Value) -> Option<Id> {
         v = inner
     }
     match v {
-        Value::Array(a) => Some(id(a)),
+        Value::Collection(c) => Some(id(c)),
+        Value::MapEntry(a) | Value::Array(a) => Some(id(a)),
         Value::ArrayBuilder(a) => Some(id(a)),
         Value::Struct(s) => Some(id(s)),
         _ => None,
@@ -164,7 +171,12 @@ fn children(mut v: &Value, mut f: impl FnMut(&str, &Value)) {
         v = inner
     }
     match v {
-        Value::Array(a) => {
+        Value::Collection(c) => {
+            for child in &c.rows {
+                f("", child)
+            }
+        }
+        Value::MapEntry(a) | Value::Array(a) => {
             for child in a.borrow().iter() {
                 f("", child)
             }

@@ -9,6 +9,7 @@
 
 pub mod causal;
 pub mod causal_bridge;
+mod collection;
 pub mod complex_dispatch;
 pub mod console_dispatch;
 pub mod foundation_dispatch;

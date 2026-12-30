@@ -21,8 +21,10 @@ def input_contract(program):
         if isinstance(t, PrimitiveTypeNode):
             return t.kind.value
         if isinstance(t, MapTypeNode):
-            return {'array': {'tuple': [layout(t.key_type, namespace), layout(t.value_type, namespace)]}}
-        if isinstance(t, (ArrayTypeNode, SetTypeNode)):
+            return {'collection': 'map', 'array': {'tuple': [layout(t.key_type, namespace), layout(t.value_type, namespace)]}}
+        if isinstance(t, SetTypeNode):
+            return {'collection': 'set', 'array': layout(t.element_type, namespace)}
+        if isinstance(t, ArrayTypeNode):
             return {'array': layout(t.element_type, namespace)}
         if isinstance(t, OptionalTypeNode):
             return {'optional': layout(t.inner_type, namespace)}
