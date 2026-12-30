@@ -265,7 +265,19 @@ impl<'a> Builder<'_, '_, 'a> {
                             format!("{code} unknown {kind} assignment target: {}", name.value),
                         ));
                     }
-                    let mut place = self.evaluate(target, &scope)?;
+                    let mut place = match target {
+                        Expr::Binary(op, base, key) if op.value == "[" => {
+                            let collection = self.evaluate(base, &scope)?;
+                            if matches!(collection.ty, Type::Tuple(_)) {
+                                return Err(
+                                    name.error("TYP-0001", "CV5-9 tuple slots are read-only")
+                                );
+                            }
+                            self.ctx
+                                .index(*op, collection, self.evaluate(key, &scope)?)?
+                        }
+                        _ => self.evaluate(target, &scope)?,
+                    };
                     let rhs = self.evaluate(value, &scope)?;
                     place.ty.require(
                         &rhs.ty,

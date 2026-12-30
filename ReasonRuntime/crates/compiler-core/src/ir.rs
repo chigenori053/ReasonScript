@@ -102,7 +102,7 @@ impl Typed {
                 Some("TYPE-V005 comparison operands must have the same type")
             }
             "comparison"
-                if matches!(self.ty, Type::Bool | Type::Named(_))
+                if !matches!(self.ty, Type::Int | Type::Float | Type::String)
                     && !matches!(op.value, "==" | "!=") =>
             {
                 Some("CV-2 comparison operands must be comparable")
@@ -227,7 +227,7 @@ impl<'a> Context<'_, 'a> {
         match expr {
             Expr::Collection(t, items) => {
                 let values = items.iter().map(child).collect::<Result<Vec<_>, _>>()?;
-                collections::literal(*t, values, optimize, &self.helpers)
+                collections::literal(*t, values, optimize, self)
             }
             Expr::Struct(t, fields) => self.record(*t, fields, names, bindings),
             Expr::Member(base, field) => {
@@ -247,7 +247,25 @@ impl<'a> Context<'_, 'a> {
                 self.member(child(base)?, *field)
             }
             Expr::Binary(op, base, index) if op.value == "[" => {
-                self.index(*op, child(base)?, child(index)?)
+                let collection = child(base)?;
+                let key = child(index)?;
+                if let Type::Tuple(items) = &collection.ty {
+                    let slot = match index.as_ref() {
+                        Expr::Atom(token) => token.value.parse::<usize>().ok(),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        op.error("TYP-0001", "CV5-2 tuple index must be an integer literal")
+                    })?;
+                    let ty = items
+                        .get(slot)
+                        .ok_or_else(|| op.error("TYP-0001", "CV5-2 tuple index out of range"))?;
+                    return Ok(Typed {
+                        ty: ty.clone(),
+                        ir: collections::index(collection.ir, key.ir),
+                    });
+                }
+                self.index(*op, collection, key)
             }
             Expr::ArrayCall(t, args, span) => collections::array_call(
                 *t,

@@ -1,23 +1,27 @@
-"""AST -> reason-computation-ir/0.2 basic-block lowering.
+"""Lower surface AST to reason-computation-ir/0.2 basic blocks.
 
-Implements the Phase 2 "AST→basic block lowering" item from the
-ReasonScript modernization plan, plus the Phase 1 enum/optional/match
-unification (schema 0.2). Scope is bounded to exactly what
-`frontend.integrated_computation_runtime` (the existing AST evaluator)
-supports, since that is the oracle this IR is differentially tested
-against (`frontend.computation_ir.differential`); constructs it doesn't
-handle (map/set literals and reason_object graph queries) raise
-`LoweringError` rather than being silently mishandled.
+Tuples, maps and sets use array storage. Type information selects the
+operations that need shared collection routines before types are erased.
+Unsupported expressions raise LoweringError.
 """
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any
 
 from frontend.language_surface.nodes import (
     ArrayLiteralNode,
+    MapLiteralNode,
+    MapTypeNode,
+    SetLiteralNode,
+    SetTypeNode,
+    TupleLiteralNode,
+    TupleTypeNode,
+    Visibility,
     AssignmentStatementNode,
     BinaryExpressionNode,
     BooleanLiteralNode,
@@ -117,16 +121,43 @@ class _Scope:
     functions: dict[str, str]
     enums: dict[str, frozenset[str]]
     bindings: frozenset[str] = frozenset()
+    collection_types: dict[int, Any] = field(default_factory=dict)
+    helpers: set[str] = field(default_factory=set)
+
+    def call_helper(self, name, *args):
+        target = f"__native.collections::{name}"
+        self.helpers.add(f"fn.{target}")
+        return {"op": "call_function", "name": target, "arguments": list(args)}
+
+
+def _uses_collections(value):
+    if isinstance(value, (TupleLiteralNode, MapLiteralNode, SetLiteralNode,
+                          TupleTypeNode, MapTypeNode, SetTypeNode)):
+        return True
+    if is_dataclass(value):
+        return any(_uses_collections(getattr(value, f.name)) for f in fields(value))
+    if isinstance(value, dict):
+        return any(map(_uses_collections, value.values()))
+    return isinstance(value, (tuple, list)) and any(map(_uses_collections, value))
+
+
+def _int(value):
+    return {"op": "const", "kind": "int", "value": value}
 
 
 def lower_program(program: ProgramNode) -> dict[str, Any]:
     """Lower every function and calculation in every module to IR Functions.
 
-    Returns a `reason-computation-ir/0.1` Program document (plain dict).
+    Returns a `reason-computation-ir/0.2` Program document (plain dict).
     Calculation bodies are lowered in module order, each into its own
     Function whose id is the calculation name (mirroring the scoping the
     AST evaluator already uses, e.g. `f"fn.{name}"` for user functions).
     """
+    types = {}
+    helpers = set()
+    if _uses_collections(program):
+        from frontend.language_surface.validation import collection_types
+        program, types = collection_types(program)
     functions: list[dict[str, Any]] = []
     calculation_ids: list[str] = []
     reason_object_bindings: list[dict[str, Any]] = []
@@ -172,7 +203,7 @@ def lower_program(program: ProgramNode) -> dict[str, Any]:
             item.name: f"{module_namespace}::{item.name}"
             for item in declared_function_nodes
         }
-        scope = _Scope(declared_function_names, declared_enums)
+        scope = _Scope(declared_function_names, declared_enums, collection_types=types, helpers=helpers)
         for item in declared_function_nodes:
             functions.append(
                 _lower_function(
@@ -180,6 +211,7 @@ def lower_program(program: ProgramNode) -> dict[str, Any]:
                     item.parameters,
                     item.body,
                     scope,
+                    public=item.visibility != Visibility.PRIVATE,
                 )
             )
         for item in module.body:
@@ -188,6 +220,9 @@ def lower_program(program: ProgramNode) -> dict[str, Any]:
                     _lower_function(item.name, (), item.body, scope)
                 )
                 calculation_ids.append(item.name)
+    if helpers:
+        library = json.loads(Path(__file__).with_name("collection_helpers.json").read_text(encoding="utf-8"))
+        functions.extend(f for f in library if f["id"] in helpers)
     from .input_abi import input_contract
     return {
         "input_abi": input_contract(program),
@@ -207,6 +242,7 @@ def _lower_function(
     parameters: tuple[Any, ...],
     body: tuple[Any, ...],
     scope: _Scope,
+    *, public: bool = False,
 ) -> dict[str, Any]:
     names = set(scope.bindings) | {_parameter_name(parameter) for parameter in parameters}
 
@@ -236,6 +272,13 @@ def _lower_function(
     )
     entry = builder.new_block("entry")
     builder.enter(entry)
+    if public:
+        for param in parameters:
+            if isinstance(param, dict) and isinstance(param["type"], (MapTypeNode, SetTypeNode)):
+                name = param["name"]
+                check = "keys" if isinstance(param["type"], MapTypeNode) else "items"
+                builder.emit({"op": "assign", "target": name,
+                              "expr": scope.call_helper(check, {"op": "local", "name": name})})
     _lower_statements(body, builder, loop=None)
     if builder.current_terminator() is None:
         # Falling off the end without `result`/`return` is a distinct
@@ -352,10 +395,11 @@ def _lower_statement(statement: Any, builder: _BlockBuilder, *, loop: _LoopTarge
         target = _unwrap(statement.target)
         if not isinstance(target, IndexAccessNode):
             raise LoweringError("IR-LOWER-001", "invalid index assignment target")
+        place = _lower_expression(target, declared_functions)
         builder.emit({
             "op": "index_assign",
-            "collection": _lower_expression(target.collection, declared_functions),
-            "index": _lower_expression(target.index, declared_functions),
+            "collection": place["collection"],
+            "index": place["index"],
             "expr": _lower_expression(statement.expression, declared_functions),
         })
         return
@@ -726,7 +770,21 @@ def _lower_expression(value: Any, declared_functions: _Scope) -> dict[str, Any]:
         })
     if isinstance(value, IdentifierNode):
         return spanned({"op": "local", "name": value.name})
-    if isinstance(value, ArrayLiteralNode):
+    if isinstance(value, (SetLiteralNode, MapLiteralNode)):
+        if isinstance(value, MapLiteralNode):
+            elements = [{"op": "array", "elements": [_lower_expression(entry.key, declared_functions),
+                                                     _lower_expression(entry.value, declared_functions)]}
+                        for entry in value.entries]
+            keys = [pair["elements"][0] for pair in elements]
+            check = "keys"
+        else:
+            elements = keys = [_lower_expression(item, declared_functions) for item in value.elements]
+            check = "items"
+        array = {"op": "array", "elements": elements}
+        if any(key["op"] not in {"const", "enum_value"} for key in keys):
+            return spanned(declared_functions.call_helper(check, array))
+        return spanned(array)
+    if isinstance(value, (ArrayLiteralNode, TupleLiteralNode)):
         return spanned({"op": "array", "elements": [_lower_expression(item, declared_functions) for item in value.elements]})
     if isinstance(value, StructLiteralNode):
         return spanned({
@@ -750,6 +808,12 @@ def _lower_expression(value: Any, declared_functions: _Scope) -> dict[str, Any]:
             "right": _lower_expression(value.right, declared_functions),
         })
     if isinstance(value, ComparisonExpressionNode):
+        if isinstance(declared_functions.collection_types.get(id(value.left)), (MapTypeNode, SetTypeNode)):
+            same = declared_functions.call_helper("same", _lower_expression(value.left, declared_functions),
+                                                  _lower_expression(value.right, declared_functions))
+            if value.operator.value == "NotEqual":
+                return spanned({"op": "unary", "operator": "Not", "operand": same})
+            return spanned(same)
         return spanned({
             "op": "comparison",
             "operator": value.operator.value,
@@ -764,12 +828,16 @@ def _lower_expression(value: Any, declared_functions: _Scope) -> dict[str, Any]:
             "right": _lower_expression(value.right, declared_functions),
         })
     if isinstance(value, IndexAccessNode):
-        return spanned({
-            "op": "index",
-            "collection": _lower_expression(value.collection, declared_functions),
-            "index": _lower_expression(value.index, declared_functions),
-        })
+        collection = _lower_expression(value.collection, declared_functions)
+        index = _lower_expression(value.index, declared_functions)
+        if isinstance(declared_functions.collection_types.get(id(value.collection)), MapTypeNode):
+            collection = declared_functions.call_helper("pair", collection, index)
+            index = _int(1)
+        return spanned({"op": "index", "collection": collection, "index": index})
     if isinstance(value, MemberAccessNode):
+        if value.member.isdigit() and isinstance(declared_functions.collection_types.get(id(value.object)), TupleTypeNode):
+            return spanned({"op": "index", "collection": _lower_expression(value.object, declared_functions),
+                            "index": _int(int(value.member))})
         if (
             isinstance(value.object, IdentifierNode)
             and value.object.name in declared_functions.enums

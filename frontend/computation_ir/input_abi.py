@@ -1,6 +1,6 @@
 """Static input layouts for public typed functions; no runtime data enters compilation."""
 from frontend.language_surface.nodes import (
-    ArrayTypeNode, NamedTypeNode, OptionalTypeNode, PrimitiveTypeNode,
+    ArrayTypeNode, MapTypeNode, SetTypeNode, NamedTypeNode, OptionalTypeNode, PrimitiveTypeNode,
     StructDeclarationNode, FunctionDeclarationNode, TupleTypeNode, Visibility,
 )
 
@@ -20,7 +20,9 @@ def input_contract(program):
     def layout(t, namespace):
         if isinstance(t, PrimitiveTypeNode):
             return t.kind.value
-        if isinstance(t, ArrayTypeNode):
+        if isinstance(t, MapTypeNode):
+            return {'array': {'tuple': [layout(t.key_type, namespace), layout(t.value_type, namespace)]}}
+        if isinstance(t, (ArrayTypeNode, SetTypeNode)):
             return {'array': layout(t.element_type, namespace)}
         if isinstance(t, OptionalTypeNode):
             return {'optional': layout(t.inner_type, namespace)}

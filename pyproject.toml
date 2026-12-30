@@ -25,7 +25,7 @@ include = ["toolchain*", "runtime*", "frontend*", "playground*", "conformance*",
 
 [tool.setuptools.package-data]
 toolchain = ["../VERSION", "../schemas/*.json", "../examples/**/*.rsn"]
-frontend = ["schemas/*.json"]
+frontend = ["schemas/*.json", "computation_ir/collection_helpers.json"]
 
 [tool.ruff.lint]
 select = [

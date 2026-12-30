@@ -51,7 +51,7 @@ from frontend.console.integration import (
 )
 
 from .expressions import MAX_PATTERN_DEPTH, ExpressionSyntaxError, parse_expression
-from .namespace import ModuleNamespace, NamespaceResolutionError, resolve_program
+from .namespace import ModuleNamespace, NamespaceResolutionError, resolve_imports, resolve_program
 from .nodes import (
     ActionNode,
     ArrayLiteralNode,
@@ -348,6 +348,30 @@ class _Binding:
 
 
 def validate(program: ProgramNode) -> None:
+    _validate_program(program, None)
+
+
+class _Symbols(dict[str, Any]):
+    """Module symbols with an optional output table for type-directed lowering."""
+
+    def __init__(self, collections: dict[int, Any] | None):
+        super().__init__()
+        self.collections = collections
+
+
+def _record_collection(symbols: dict[str, Any], node: Any, ty: Any) -> None:
+    if isinstance(symbols, _Symbols) and symbols.collections is not None:
+        if isinstance(ty, (TupleTypeNode, SetTypeNode, MapTypeNode)):
+            symbols.collections[id(node)] = ty
+
+
+def collection_types(program: ProgramNode) -> tuple[ProgramNode, dict[int, Any]]:
+    """Keep the resolved tree alive alongside its per-expression collection types."""
+    types = {}
+    return _validate_program(program, types), types
+
+
+def _validate_program(program: ProgramNode, collections: dict[int, Any] | None) -> ProgramNode:
     global _CURRENT_NAMESPACE
     if not isinstance(program, ProgramNode):
         raise SurfaceValidationError("AST-V001 root must be ProgramNode")
@@ -358,7 +382,10 @@ def validate(program: ProgramNode) -> None:
             raise SurfaceValidationError("RV-1 ReservedRuntimeNamespace")
         _identifier(program.package.name, "PV-1 PackageDeclarationNode.name")
     try:
-        resolved_program, namespaces = resolve_program(program, strict=False)
+        # Lowering already receives a resolved tree. Retain expression identity
+        # and call-site locations while rebuilding module symbol tables.
+        resolve = resolve_program if collections is None else resolve_imports
+        resolved_program, namespaces = resolve(program, strict=False)
     except NamespaceResolutionError as error:
         raise SurfaceValidationError(str(error)) from error
     module_names: set[str] = set()
@@ -380,12 +407,13 @@ def validate(program: ProgramNode) -> None:
             raise SurfaceValidationError("AST-V001 invalid module visibility")
         if module.source_kind not in {"module", "model"}:
             raise SurfaceValidationError("AST-V001 invalid module source_kind")
-        _validate_module(module)
+        _validate_module(module, collections)
     _CURRENT_NAMESPACE = None
+    return resolved_program
 
 
-def _validate_module(module: ModuleNode) -> None:
-    symbols: dict[str, Any] = {}
+def _validate_module(module: ModuleNode, collections: dict[int, Any] | None) -> None:
+    symbols = _Symbols(collections)
     for node in module.body:
         if isinstance(node, ImportNode):
             if not node.path:
@@ -1158,10 +1186,10 @@ def _validate_calculation_statements(
             _validate_calculation_expression(
                 statement.iterable, symbols, local_bindings
             )
-            _require_iterable(statement.iterable, symbols, local_bindings)
+            item_type = _require_iterable(statement.iterable, symbols, local_bindings)
             loop_bindings = dict(local_bindings)
             loop_bindings[statement.iterator] = _Binding(
-                _UNKNOWN_TYPE,
+                item_type,
                 mutable=False,
             )
             _validate_calculation_statements(
@@ -1408,10 +1436,10 @@ def _validate_function_statements(
             _validate_calculation_expression(
                 statement.iterable, symbols, local_bindings
             )
-            _require_iterable(statement.iterable, symbols, local_bindings)
+            item_type = _require_iterable(statement.iterable, symbols, local_bindings)
             loop_bindings = dict(local_bindings)
             loop_bindings[statement.iterator] = _Binding(
-                _UNKNOWN_TYPE,
+                item_type,
                 mutable=False,
             )
             _validate_function_statements(
@@ -2125,6 +2153,7 @@ def _expression_type(
         return PrimitiveTypeNode(PrimitiveKind.INT)
     if isinstance(value, ComparisonExpressionNode):
         left = _expression_type(value.left, symbols, bindings)
+        _record_collection(symbols, value.left, left)
         right = _expression_type(value.right, symbols, bindings)
         if isinstance(left, OptionalTypeNode) or isinstance(right, OptionalTypeNode):
             if value.operator in {
@@ -2175,6 +2204,7 @@ def _expression_type(
         if enum_type is not None:
             return enum_type
         object_type = _expression_type(value.object, symbols, bindings)
+        _record_collection(symbols, value.object, object_type)
         if isinstance(object_type, TupleTypeNode) and value.member.isdigit():
             index = int(value.member)
             if index >= len(object_type.element_types):
@@ -2213,9 +2243,16 @@ def _expression_type(
         raise SurfaceValidationError("TV-9 field access requires valid field")
     if isinstance(value, IndexAccessNode):
         collection_type = _expression_type(value.collection, symbols, bindings)
+        _record_collection(symbols, value.collection, collection_type)
         index_type = _expression_type(value.index, symbols, bindings)
         if isinstance(collection_type, OptionalTypeNode):
             raise SurfaceValidationError("OV-4 CannotUseOptionalAsValue")
+        if isinstance(collection_type, TupleTypeNode):
+            if not isinstance(value.index, IntegerLiteralNode):
+                raise SurfaceValidationError("CV5-2 tuple index must be an integer literal")
+            if not 0 <= value.index.value < len(collection_type.element_types):
+                raise SurfaceValidationError("CV5-2 tuple index out of range")
+            return collection_type.element_types[value.index.value]
         if isinstance(collection_type, ArrayTypeNode):
             if index_type != PrimitiveTypeNode(PrimitiveKind.INT):
                 raise SurfaceValidationError("CV5-6 index expression must be int")
@@ -2729,16 +2766,15 @@ def _require_iterable(
     expression: ExpressionNode,
     symbols: dict[str, Any],
     bindings: dict[str, Any],
-) -> None:
+) -> Any:
     expression_type = _expression_type(expression.expression, symbols, bindings)
-    if isinstance(expression_type, (ArrayTypeNode, SetTypeNode, MapTypeNode)):
-        return
+    if isinstance(expression_type, (ArrayTypeNode, SetTypeNode)):
+        return expression_type.element_type
+    if isinstance(expression_type, MapTypeNode):
+        return TupleTypeNode((expression_type.key_type, expression_type.value_type))
     if expression_type is _UNKNOWN_TYPE:
-        return
-    if isinstance(expression_type, PrimitiveTypeNode) or isinstance(
-        expression_type, (NamedTypeNode, TupleTypeNode)
-    ):
-        raise SurfaceValidationError("IV-8 iteration source must be iterable")
+        return _UNKNOWN_TYPE
+    raise SurfaceValidationError("IV-8 iteration source must be iterable")
 
 
 def _homogeneous_type(
@@ -3104,6 +3140,8 @@ def _validate_field_assignment(
         raise SurfaceValidationError(f"TV-10 unknown field assignment target: {root}")
     if not bindings[root].mutable:
         raise SurfaceValidationError(f"TV-10 CannotModifyConstant: {root}")
+    if isinstance(_expression_type(target.object, symbols, bindings), TupleTypeNode):
+        raise SurfaceValidationError("CV5-9 tuple slots are read-only")
     expected = _expression_type(target, symbols, bindings)
     actual = _expression_type(statement.expression.expression, symbols, bindings)
     _require_compatible(
@@ -3132,6 +3170,8 @@ def _validate_index_assignment(
         raise SurfaceValidationError(f"CV5-9 unknown collection assignment target: {root}")
     if not bindings[root].mutable:
         raise SurfaceValidationError(f"CV5-9 CannotModifyConstant: {root}")
+    if isinstance(_expression_type(target.collection, symbols, bindings), TupleTypeNode):
+        raise SurfaceValidationError("CV5-9 tuple slots are read-only")
     expected = _expression_type(target, symbols, bindings)
     actual = _expression_type(statement.expression.expression, symbols, bindings)
     _require_compatible(

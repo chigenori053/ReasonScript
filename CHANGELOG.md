@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Execute tuple, set and map literals through the standard Rust VM path.
+  Both compilers support constant tuple indexing with `pair[1]` and `pair.1`,
+  typed iteration, map updates, unordered equality and typed collection inputs.
+  Function signatures now accept nested tuple and map types.
+
 - Share runtime limit names, defaults and bounds across the request schema,
   Rust host and toolchain. Unknown settings now fail validation. Single-file
   and resident VM runs inherit the nearest manifest's limits. Use

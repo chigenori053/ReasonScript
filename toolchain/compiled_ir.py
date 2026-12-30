@@ -17,6 +17,8 @@ IR_SCHEMA = 'reason-computation-ir/0.2'
 RUNTIME_ABI = 'reasonscript-runtime/1.0'
 BUILD_SCHEMA = 'reasonscript-compiled-build/1.0'
 ROOT = Path(__file__).resolve().parents[1]
+# Non-Python source linked into both cached standalone and package IR.
+COLLECTION_LIBRARY = Path("frontend/computation_ir/collection_helpers.json")
 
 class ArtifactError(ValueError):
     def __init__(self, code: str, message: str):
@@ -55,6 +57,7 @@ def compilation_identity(project_root: Path, dependency_roots: tuple[Path, ...] 
             {'path': p.relative_to(root).as_posix(), 'sha256': sha(project_contents[p] if root == project_root and project_contents is not None else p.read_bytes())} for p in sources
         ]})
     files = [p for folder in ['frontend', 'conformance', 'toolchain'] for p in (ROOT/folder).rglob('*.py') if '__pycache__' not in p.parts]
+    files.append(ROOT / COLLECTION_LIBRARY)
     compiler = sha(canonical({str(p.relative_to(ROOT)): sha(p.read_bytes()) for p in sorted(files)}))
     binary = find_binary()
     return {'schema': BUILD_SCHEMA, 'version': (ROOT/'VERSION').read_text().strip(),

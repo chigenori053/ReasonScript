@@ -572,6 +572,12 @@ def test_collection_ir(compiler, native_runtime_host, source, answer):
 
 
 @pytest.mark.parametrize("body,answer", [
+    ('let s = set {\nnull\n}\nresult = s.length', 1),
+    ('let m = map {\n10: 3\n}\nlet alias = m\nm[10] = 4\nresult = alias[10]', 4),
+    ('let s = set {\n1\n2\n}\nlet t = set {\n2\n1\n}\nresult = s != t', False),
+    ('let pair = ("Ada", 91)\nresult = pair[1]', 91),
+    ('let tags: set<string> = set {\n"stable"\n"native"\n}\nresult = tags', ["stable", "native"]),
+    ('let scores: map<string, int> = map {\n"Ada": 91\n"Lin": 88\n}\nresult = scores["Ada"]', 91),
     ('let pair = ("score", 42)\nresult = pair.1', 42),
     ('let ids: set<int> = set {\n2\n4\n6\n}\nlet total = 0\nfor id in ids {\ntotal = total + id\n}\nresult = total', 12),
     ('let scores: map<string, int> = map {\n"a": 1\n"b": 4\n}\nlet key = "b"\nscores[key] = 7\nresult = scores[key] + scores.length', 9),
@@ -581,8 +587,10 @@ def test_native_collection_execution(compiler, native_runtime_host, body, answer
     source = collection_source(body)
     reference = CompilerFrontend.analyze(FrontendRequest(source))
     assert reference.ok, reference.diagnostics
-    for mode in ["lower", "compile"]:
+    raw = lower_program(parse(source))
+    for mode, reference in [("lower", raw), ("compile", optimize_program(raw))]:
         actual = invoke(compiler, mode, source)
+        assert actual == reference
         assert not validate_program(actual)
         result = run_ir(actual, binary=native_runtime_host, filesystem_read=False, filesystem_write=False)
         assert result.ok and result.calculation_results["Answer"] == answer, result.error_message
@@ -604,7 +612,13 @@ def test_native_collection_execution(compiler, native_runtime_host, body, answer
     "let p = Point { x: true, y: 2 }\nresult = p",
     "let p = Point { x: 1, y: 2 }\nresult = p.z",
     "let p = Point { x: 1, y: 2 }\np.x = true\nresult = p",
+    "let pair = (1, true)\nresult = pair < pair",
+    "let pair = (1, true)\nresult = pair[-1]",
+    "let pair = (1, true)\nresult = pair[0 + 1]",
     "let pair = (1, true)\nresult = pair.2",
+    "let pair = (1, true)\nresult = pair[2]",
+    "let pair = (1, true)\nlet i = 0\nresult = pair[i]",
+    "let pair = (1, true)\npair[0] = 3\nresult = pair",
     "let ids = set {\n1\n1\n}\nresult = ids",
     "let ids = set {\n1\ntrue\n}\nresult = ids",
     'let m = map {\n"x": 1\n"x": 2\n}\nresult = m',
@@ -635,6 +649,8 @@ def test_mutable_literal_identity(compiler, native_runtime_host, body, answer):
 
 
 @pytest.mark.parametrize("body,answer,error", [
+    ('let m = map {\n10: 1\n}\nm[11] = 2\nresult = m', None, "RT-INDEX-002"),
+    ('let m: map<int, int> = map {\n}\nresult = m.length', 0, None),
     ("let x = 1\nlet s = set {\nx\n1\n}\nresult = s.length", None, "RT-COLLECTION-001"),
     ('let x = 2\nlet m = map {\nx: 3\n2: 4\n}\nresult = m.length', None, "RT-COLLECTION-001"),
     ('let m = map {\n"x": 2\n}\nresult = m["z"]', None, "RT-INDEX-002"),
@@ -646,8 +662,10 @@ def test_mutable_literal_identity(compiler, native_runtime_host, body, answer):
 def test_native_key_semantics(compiler, native_runtime_host, body, answer, error):
     source = collection_source(body)
     assert CompilerFrontend.analyze(FrontendRequest(source)).ok
-    for mode in ["lower", "compile"]:
+    raw = lower_program(parse(source))
+    for mode, reference in [("lower", raw), ("compile", optimize_program(raw))]:
         doc = invoke(compiler, mode, source)
+        assert doc == reference
         assert not validate_program(doc)
         result = run_ir(doc, binary=native_runtime_host, limits={"max_loop_iterations": 100},
                         filesystem_read=False, filesystem_write=False)
@@ -662,6 +680,8 @@ def test_native_key_semantics(compiler, native_runtime_host, body, answer, error
     ("[Point]", "xs[0].y", [{"x": 1}], None, "RTH-INPUT-001"),
     ("(int, string)", "xs.0", [7, "ok"], 7, None),
     ("(int, string)", "xs.0", [7], None, "RTH-INPUT-001"),
+    ("map<string, (int, string)>", 'xs["b"][0]', [["b", [9, "ok"]]], 9, None),
+    ("map<string, int>", 'xs["b"]', [["b", "bad"]], None, "RTH-INPUT-001"),
     ("set<int>", "xs.length", [1, 2], 2, None),
     ("set<int>", "xs.length", [1, 1], None, "RT-COLLECTION-001"),
     ("map<string, int>", 'xs["b"]', [["a", 2], ["b", 9]], 9, None),
@@ -670,12 +690,11 @@ def test_native_key_semantics(compiler, native_runtime_host, body, answer, error
 def test_native_collection_entry(compiler, native_runtime_host, annotation, expr, argument, answer, error):
     source = ("module Demo {\n" + POINT + "\n"
               f"  pub fn Read(xs: {annotation}) -> int {{ return {expr} }}\n}}\n")
-    for mode in ["lower", "compile"]:
+    raw = lower_program(parse(source))
+    for mode, reference in [("lower", raw), ("compile", optimize_program(raw))]:
         doc = invoke(compiler, mode, source)
+        assert doc == reference
         assert not validate_program(doc)
-        if annotation == "[Point]":
-            raw = lower_program(parse(source))
-            assert doc == (raw if mode == "lower" else optimize_program(raw))
         result = run_ir(doc, binary=native_runtime_host, entry="Demo::Read", inputs={"xs": argument},
                         filesystem_read=False, filesystem_write=False)
         assert result.error_code == error
@@ -713,6 +732,23 @@ def match_source(ty, arms, arg="1", decl=""):
 
 
 COLOR = "  enum Color {\n    Red\n    Blue\n  }"
+
+
+def test_enum_key_collections(compiler, native_runtime_host):
+    source = collection_source("""
+    let colors: set<Color> = set {
+      Color.Red
+      Color.Blue
+    }
+    let values: map<Color, int> = map {
+      Color.Red: 7
+    }
+    result = colors.length + values[Color.Red]
+    """, COLOR)
+    raw = lower_program(parse(source))
+    for mode, reference in [("lower", raw), ("compile", optimize_program(raw))]:
+        assert invoke(compiler, mode, source) == reference
+        assert run_ir(reference, binary=native_runtime_host).calculation_results == {"Answer": 9}
 
 
 @pytest.mark.parametrize("source,answer", [

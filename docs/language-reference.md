@@ -148,9 +148,25 @@ let scores: map<string, int> = map {
 }
 ```
 
-Arrays, maps, and tuples support indexing where their type permits it. Structs
-support field access. Assignments may update a mutable binding, field, or
-index:
+Use `scores["Ada"]` to read a map value and `scores["Ada"] = 95` to update
+an existing key. An absent key raises `RT-INDEX-002` on either operation.
+Keys and set elements must be homogeneous primitives or enum variants.
+A duplicate literal is a type error. Duplicates discovered during execution
+raise `RT-COLLECTION-001`, including after constant folding.
+
+For `let pair = ("Ada", 91)`, both `pair.1` and `pair[1]` return 91.
+Tuple slots are read-only and require a zero-based integer literal in range.
+Array indices may be computed at runtime. Sets have no index operation.
+
+Arrays, sets, maps and tuples expose `.length`. Iteration visits arrays and
+sets in element order and maps in insertion order, yielding a key/value tuple
+per entry. Comparing two maps or two sets with `==` or `!=` ignores insertion
+order. Tuple comparisons preserve position. Map lookup scans the entries.
+Dynamic uniqueness checks and unordered equality can take quadratic time
+and count against the VM instruction budget.
+
+Structs support field access. Assignments may update a mutable binding,
+field, or index:
 
 ```reasonscript
 value = value + 1
@@ -854,7 +870,11 @@ module Scoring {
 
 An input is `{"request":{"score":4.5,"adjustments":[2.0]}}`. Integers, finite
 floats, strings, Booleans, arrays and recursively typed structs use ordinary JSON
-values. Tuples use fixed-length arrays; optionals use null or their inner value.
+values. Tuples use fixed-length arrays. Sets use arrays of elements and maps
+use arrays of two-element arrays, for example `[["Ada", 91], ["Lin", 88]]`.
+The same layouts apply to calculation results. Public functions check
+uniqueness for top-level map and set parameters. Optionals use null or their
+inner value.
 Opaque handles and unsupported types are rejected. Struct fields and argument
 names must match exactly. Input decoding constructs fresh values for each
 execution; no Knowledge, Evidence, UNKNOWN or previous outcome is implicitly

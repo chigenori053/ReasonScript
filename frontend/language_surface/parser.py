@@ -909,7 +909,7 @@ def _parse_enum(cursor: _Cursor) -> EnumDeclarationNode:
 
 def _parse_function(cursor: _Cursor) -> FunctionDeclarationNode:
     compact = re.fullmatch(
-        r"(?:(pub|export)\s+)?fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+        r"(?:(pub|export)\s+)?fn\s+([A-Za-z_]\w*)\s*\(([^{]*?)\)"
         r"(?:\s*(?:->|:)\s*(.+?))?\s*\{\s*(.*?)\s*\}",
         cursor.current(),
     )
@@ -925,7 +925,7 @@ def _parse_function(cursor: _Cursor) -> FunctionDeclarationNode:
         )
     signature = _collect_function_signature(cursor)
     match = re.fullmatch(
-        r"(?:(pub|export)\s+)?fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)"
+        r"(?:(pub|export)\s+)?fn\s+([A-Za-z_]\w*)\s*\(([^{]*?)\)"
         r"(?:\s*(?:->|:)\s*(.+?))?\s*\{",
         signature,
     )
@@ -1387,6 +1387,27 @@ def _pattern(source: str):
         raise SurfaceSyntaxError(str(error)) from error
 
 
+def _type_parts(source: str) -> list[str]:
+    """Split parameter and type lists only at their outermost commas."""
+    closing = {"(": ")", "[": "]", "<": ">"}
+    stack = []
+    parts = []
+    start = 0
+    for i, char in enumerate(source):
+        if char in closing:
+            stack.append(closing[char])
+        elif char in ")]>":
+            if not stack or stack.pop() != char:
+                raise SurfaceSyntaxError("TYPE-V001 unmatched type delimiter")
+        elif char == "," and not stack:
+            parts.append(source[start:i].strip())
+            start = i + 1
+    if stack:
+        raise SurfaceSyntaxError("TYPE-V001 unclosed type delimiter")
+    parts.append(source[start:].strip())
+    return parts
+
+
 def _type_annotation(source: str):
     source = source.strip()
     if source.startswith("[") and source.endswith("]"):
@@ -1398,16 +1419,16 @@ def _type_annotation(source: str):
         inner = source[1:-1].strip()
         if not inner:
             raise SurfaceSyntaxError("TYPE-V001 tuple type requires elements")
-        return TupleTypeNode(tuple(_type_annotation(item.strip()) for item in inner.split(",")))
+        return TupleTypeNode(tuple(_type_annotation(item.strip()) for item in _type_parts(inner)))
     set_match = re.fullmatch(r"set\s*<\s*(.+)\s*>", source)
     if set_match:
         return SetTypeNode(_type_annotation(set_match.group(1)))
-    map_match = re.fullmatch(r"map\s*<\s*(.+)\s*,\s*(.+)\s*>", source)
+    map_match = re.fullmatch(r"map\s*<(.+)>", source)
     if map_match:
-        return MapTypeNode(
-            _type_annotation(map_match.group(1)),
-            _type_annotation(map_match.group(2)),
-        )
+        args = _type_parts(map_match.group(1))
+        if len(args) != 2 or not all(args):
+            raise SurfaceSyntaxError("TYPE-V001 map requires key and value types")
+        return MapTypeNode(_type_annotation(args[0]), _type_annotation(args[1]))
     primitive_aliases = {
         "int": PrimitiveKind.INT,
         "float": PrimitiveKind.FLOAT,
@@ -1433,7 +1454,7 @@ def _parameters(source: str) -> tuple[dict[str, object], ...]:
         return ()
     parameters: list[object] = []
     seen: set[str] = set()
-    for part in text.split(","):
+    for part in _type_parts(text):
         parameter = part.strip()
         match = re.fullmatch(r"([A-Za-z_]\w*)\s*:\s*(.+)", parameter)
         if not match:

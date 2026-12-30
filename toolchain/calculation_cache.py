@@ -14,12 +14,14 @@ _LIMIT = 32 << 20
 
 @lru_cache(maxsize=1)
 def _compiler():
+    from .compiled_ir import COLLECTION_LIBRARY
     root = Path(__file__).resolve().parents[1]
     digest = hashlib.sha256(sys.version.encode())
     for tree in ("frontend", "toolchain"):
         for path in sorted((root / tree).rglob("*.py")):
             digest.update(str(path.relative_to(root)).encode())
             digest.update(path.read_bytes())
+    digest.update((root / COLLECTION_LIBRARY).read_bytes())
     return digest.digest()
 
 

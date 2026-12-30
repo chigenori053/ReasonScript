@@ -108,6 +108,13 @@ impl Type {
 }
 
 impl Context<'_, '_> {
+    fn valid_key(&self, ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::Int | Type::Bool | Type::String | Type::Float | Type::Null
+        ) || matches!(ty, Type::Named(name) if self.enums.contains_key(name.as_ref()))
+    }
+
     pub(super) fn check_type(&self, ty: &Type, at: Token) -> Result<(), Diagnostic> {
         match ty {
             Type::Named(name)
@@ -119,12 +126,10 @@ impl Context<'_, '_> {
                     format!("TYPE-V001 TV-4 unresolved composite type: {name}"),
                 ))
             }
-            Type::Set(t) if !matches!(**t, Type::Int | Type::Bool | Type::String | Type::Float) => {
+            Type::Set(t) if !self.valid_key(t) => {
                 return Err(at.error("TYP-0001", "CV5-3 set elements must be hashable"))
             }
-            Type::Map(k, _)
-                if !matches!(**k, Type::Int | Type::Bool | Type::String | Type::Float) =>
-            {
+            Type::Map(k, _) if !self.valid_key(k) => {
                 return Err(at.error("TYP-0001", "CV5-4 map keys must be valid key types"))
             }
             Type::Optional(t) | Type::Array(t) | Type::Set(t) => self.check_type(t, at)?,
@@ -337,14 +342,14 @@ pub(super) fn literal(
     t: Token,
     items: Vec<Typed>,
     optimized: bool,
-    helpers: &super::helpers::Helpers,
+    ctx: &Context<'_, '_>,
 ) -> Result<Typed, Diagnostic> {
     let map = t.value == "map";
     let mut runtime_check = false;
     if map || t.value == "set" {
         let mut keys = HashSet::new();
         for item in items.iter().step_by(if map { 2 } else { 1 }) {
-            if !matches!(item.ty, Type::Int | Type::String | Type::Bool | Type::Float) {
+            if !ctx.valid_key(&item.ty) {
                 return Err(t.error(
                     "TYP-0001",
                     if map {
@@ -354,7 +359,7 @@ pub(super) fn literal(
                     },
                 ));
             }
-            if item.ir["op"] != "const" {
+            if item.ir["op"] != "const" && item.ir["op"] != "enum_value" {
                 runtime_check = true;
                 continue;
             }
@@ -395,7 +400,7 @@ pub(super) fn literal(
     };
     let mut ir = json!({"op":"array","elements":elements});
     if let Some(check) = ty.unique().filter(|_| runtime_check) {
-        ir = helpers.call(check, vec![ir]);
+        ir = ctx.helpers.call(check, vec![ir]);
     }
     Ok(Typed { ty, ir })
 }

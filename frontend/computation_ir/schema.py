@@ -29,13 +29,8 @@ SCHEMA = "reason-computation-ir/0.2"
 
 TERMINATOR_KINDS = ("jump", "branch", "return", "result", "trap", "match")
 
-# Expression IR node "op" tags. Deliberately not exhaustive over the full
-# ReasonScript language surface: scope is bounded to what
-# `frontend.integrated_computation_runtime` (the AST evaluator this IR is
-# differentially tested against) itself supports. Constructs outside this
-# set (map/set literals, reason_object graph queries) are out of scope for
-# this phase and are rejected by the lowering with a clear "not supported"
-# error rather than silently mishandled.
+# Surface constructs can lower to several operations. In particular, tuples,
+# sets and maps use arrays and calls to the shared collection IR library.
 EXPRESSION_OPS = (
     "const",
     "local",
