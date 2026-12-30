@@ -276,18 +276,19 @@ fn decode(
         }
         let items = items
             .iter()
-            .map(|v| decode(v, element, structs, depth + 1, budget, control))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|v| decode(v, element, structs, depth + 1, budget, control));
         if let Some(kind) = ty.get("collection") {
             let map = match kind.as_str() {
                 Some("map") => true,
                 Some("set") => false,
                 _ => return Err(error("invalid collection layout")),
             };
-            let c = crate::collection::Collection::build(map, &items, || control.check())?;
+            let c = crate::collection::Collection::from_values(map, items, || control.check())?;
             return Ok(Value::Collection(Rc::new(RefCell::new(c))));
         }
-        return Ok(Value::Array(Rc::new(RefCell::new(items))));
+        return Ok(Value::Array(Rc::new(RefCell::new(
+            items.collect::<Result<_, _>>()?,
+        ))));
     }
     if let Some(types) = ty.get("tuple").and_then(Json::as_array) {
         let items = value

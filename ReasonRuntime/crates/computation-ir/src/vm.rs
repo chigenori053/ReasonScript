@@ -1006,11 +1006,7 @@ impl<'a> Vm<'a> {
                 },
             ),
             Value::Collection(c) => serde_json::Value::Array(
-                c.borrow()
-                    .rows
-                    .iter()
-                    .map(|v| self.transport_value(v))
-                    .collect(),
+                c.borrow().live().map(|v| self.transport_value(v)).collect(),
             ),
             Value::MapEntry(items) | Value::Array(items) => serde_json::Value::Array(
                 items
@@ -1260,6 +1256,7 @@ impl<'a> Vm<'a> {
                 value,
                 Value::Tensor(_)
                     | Value::MapEntry(_)
+                    | Value::Rows(_)
                     | Value::Collection(_)
                     | Value::Array(_)
                     | Value::ArrayBuilder(_)
@@ -1885,15 +1882,19 @@ impl<'a> Vm<'a> {
             }
             (Some("rows"), [Value::Collection(c)]) => {
                 let c = c.borrow();
-                self.reserve_edit(
-                    managed_memory::HEADER + managed_memory::SLOT * (c.rows.len() as u64 + 1),
-                )?;
-                let mut rows = Vec::with_capacity(c.rows.len());
-                for row in &c.rows {
-                    step()?;
-                    rows.push(row.clone());
+                if c.rows.len() == c.len() {
+                    return Ok(Value::Rows(c.rows.clone()));
                 }
-                return Ok(Value::Array(Rc::new(RefCell::new(rows))));
+                // A sparse snapshot needs dense ordinal access for the loop.
+                self.reserve_edit(
+                    managed_memory::HEADER + managed_memory::SLOT * (c.len() as u64 + 1),
+                )?;
+                let mut rows = Vec::with_capacity(c.len());
+                for row in c.live() {
+                    step()?;
+                    rows.push(Some(row.clone()));
+                }
+                return Ok(Value::Rows(Rc::new(rows)));
             }
             (Some(operation), [owner @ Value::Collection(c), key, rest @ ..])
                 if operation.contains('.') =>
@@ -1914,11 +1915,28 @@ impl<'a> Vm<'a> {
                 if add == position.is_some() {
                     return Ok(Value::Bool(false));
                 }
-                if let Some(i) = position {
-                    for _ in i + 1..c.borrow().rows.len() {
+                // Charge all linear work before committing either the order or index.
+                let (before, shared, compact) = {
+                    let c = c.borrow();
+                    (
+                        c.rows.len(),
+                        (Rc::strong_count(&c.rows) > 1).then(|| Value::Rows(c.rows.clone())),
+                        !add && c.needs_compaction(),
+                    )
+                };
+                let mut extra = 0;
+                if shared.is_some() {
+                    for _ in 0..before {
                         step()?;
                     }
-                } else {
+                    extra = managed_memory::HEADER + managed_memory::SLOT * before as u64;
+                }
+                if compact {
+                    for _ in 0..before {
+                        step()?;
+                    }
+                }
+                if add {
                     if rest
                         .first()
                         .is_some_and(|value| managed_memory::references(value, owner))
@@ -1928,12 +1946,13 @@ impl<'a> Vm<'a> {
                             "cyclic map insertion",
                         ));
                     }
-                    let pair = if map {
-                        managed_memory::HEADER + 2 * managed_memory::SLOT
-                    } else {
-                        0
-                    };
-                    self.reserve_edit(managed_memory::SLOT + Collection::index_bytes(1) + pair)?;
+                    extra += managed_memory::SLOT + Collection::index_bytes(1);
+                    if map {
+                        extra += managed_memory::HEADER + 2 * managed_memory::SLOT;
+                    }
+                }
+                if extra != 0 {
+                    self.reserve_edit(extra)?;
                 }
                 let trace = |after| {
                     if !self.trace_suppressed.get() {
@@ -1948,7 +1967,9 @@ impl<'a> Vm<'a> {
                     None => c.borrow_mut().append(key, rest.first())?,
                 };
                 if let Some(ledger) = &self.budget.ledger {
-                    ledger.borrow_mut().collection_row(&row, add);
+                    ledger
+                        .borrow_mut()
+                        .collection_row(&row, add, before, &c.borrow().rows, shared);
                 }
                 trace(true);
                 return Ok(Value::Bool(true));
@@ -2081,8 +2102,7 @@ fn tensor_trace_value(
             .unwrap_or_else(|| serde_json::json!({"tensor_id": id.as_ref()})),
         Value::Collection(c) => serde_json::Value::Array(
             c.borrow()
-                .rows
-                .iter()
+                .live()
                 .map(|v| tensor_trace_value(v, store))
                 .collect(),
         ),
@@ -2107,9 +2127,16 @@ fn collect_tensor_ids(
         Value::Tensor(id) => {
             roots.insert(id.to_string());
         }
+        Value::Rows(rows) => {
+            if visited_arrays.insert(Rc::as_ptr(rows) as usize) {
+                for item in rows.iter().flatten() {
+                    collect_tensor_ids(item, roots, visited_arrays, visited_structs);
+                }
+            }
+        }
         Value::Collection(c) => {
             if visited_arrays.insert(Rc::as_ptr(c) as usize) {
-                for item in &c.borrow().rows {
+                for item in c.borrow().live() {
                     collect_tensor_ids(item, roots, visited_arrays, visited_structs);
                 }
             }
@@ -2435,13 +2462,25 @@ pub(crate) fn eval_comparison(
 
 fn index_value_lookup(collection: Value, index: Value) -> Result<Value, RuntimeError> {
     match collection {
+        Value::Rows(rows) => {
+            let Value::Int(i) = index else {
+                return Err(RuntimeError::new("RT-INDEX-001", "position must be int"));
+            };
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| rows.get(i))
+                .and_then(Clone::clone)
+                .ok_or_else(|| {
+                    RuntimeError::new("RT-INDEX-002", format!("index out of range: {i}"))
+                })
+        }
         Value::Collection(c) => {
             let Value::Int(i) = index else {
                 return Err(RuntimeError::new("RT-INDEX-001", "position must be int"));
             };
             usize::try_from(i)
                 .ok()
-                .and_then(|i| c.borrow().rows.get(i).cloned())
+                .and_then(|i| c.borrow().live().nth(i).cloned())
                 .ok_or_else(|| {
                     RuntimeError::new("RT-INDEX-002", format!("index out of range: {i}"))
                 })
@@ -2477,7 +2516,8 @@ fn member_lookup(owner: Value, member: &str) -> Result<Value, RuntimeError> {
                     format!("unknown field {member} on {}", struct_value.type_name),
                 )
             }),
-        Value::Collection(c) if member == "length" => Ok(Value::Int(c.borrow().rows.len() as i64)),
+        Value::Rows(rows) if member == "length" => Ok(Value::Int(rows.len() as i64)),
+        Value::Collection(c) if member == "length" => Ok(Value::Int(c.borrow().len() as i64)),
         Value::MapEntry(items) | Value::Array(items) if member == "length" => {
             Ok(Value::Int(items.borrow().len() as i64))
         }
@@ -2529,6 +2569,38 @@ mod tests {
     use crate::ir::decode;
 
     #[test]
+    fn dense_loop_shares_rows_until_the_first_structural_edit() {
+        let program =
+            decode(r#"{"schema":"reason-computation-ir/0.2","calculations":[],"functions":[]}"#)
+                .unwrap();
+        let vm = Vm::new(&program);
+        let values: Vec<_> = (0..128).map(Value::Int).collect();
+        let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
+        let c = Rc::new(RefCell::new(set));
+        let owner = Value::Collection(c.clone());
+        let snapshot = vm
+            .collection_call("__native.collections::rows", std::slice::from_ref(&owner))
+            .unwrap();
+        let Value::Rows(rows) = &snapshot else {
+            panic!("expected a snapshot")
+        };
+        assert!(Rc::ptr_eq(rows, &c.borrow().rows));
+        for i in 0..128 {
+            vm.collection_call(
+                "__native.collections::set.remove",
+                &[owner.clone(), Value::Int(i)],
+            )
+            .unwrap();
+            let live = c.borrow();
+            assert!(!Rc::ptr_eq(rows, &live.rows));
+            assert!(live.rows.is_empty() || live.rows.len() < 2 * live.len());
+            assert_eq!(live.len(), 127 - i as usize);
+            assert_eq!(rows[i as usize], Some(Value::Int(i)));
+        }
+        assert_eq!(c.borrow().rows.capacity(), 0);
+    }
+
+    #[test]
     fn failed_collection_edit_keeps_order_and_index() {
         let program =
             decode(r#"{"schema":"reason-computation-ir/0.2","calculations":[],"functions":[]}"#)
@@ -2537,14 +2609,30 @@ mod tests {
         let values: Vec<_> = (0..8).map(Value::Int).collect();
         let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
         let owner = Value::Collection(Rc::new(RefCell::new(set)));
-        vm.configure_instruction_budget(Some(3));
         let remove = "__native.collections::set.remove";
+        // The next removal must compact the eight physical slots.
+        for i in [0, 3, 5] {
+            vm.collection_call(remove, &[owner.clone(), Value::Int(i)])
+                .unwrap();
+        }
+        vm.configure_instruction_budget(Some(3));
         let error = vm
             .collection_call(remove, &[owner.clone(), Value::Int(1)])
             .unwrap_err();
         assert_eq!(error.code, "RT-BUDGET-001");
-        assert_eq!(to_json(&owner), serde_json::json!([0, 1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(to_json(&owner), serde_json::json!([1, 2, 4, 6, 7]));
         vm.configure_instruction_budget(None);
+        let token = CancellationToken::default();
+        token.cancel();
+        vm.configure_execution_control(Some(token), None);
+        assert_eq!(
+            vm.collection_call(remove, &[owner.clone(), Value::Int(1)])
+                .unwrap_err()
+                .code,
+            "RT-CANCEL-001"
+        );
+        assert_eq!(to_json(&owner), serde_json::json!([1, 2, 4, 6, 7]));
+        vm.configure_execution_control(None, None);
         assert_eq!(
             vm.collection_call(remove, &[owner.clone(), Value::Int(1)])
                 .unwrap(),
@@ -2555,7 +2643,7 @@ mod tests {
                 .unwrap(),
             Value::Bool(true)
         );
-        assert_eq!(to_json(&owner), serde_json::json!([0, 2, 3, 4, 5, 7]));
+        assert_eq!(to_json(&owner), serde_json::json!([2, 4, 7]));
     }
 
     #[test]

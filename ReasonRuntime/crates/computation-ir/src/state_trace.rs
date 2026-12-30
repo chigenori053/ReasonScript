@@ -282,7 +282,7 @@ impl TraceState {
     fn register_children(&mut self, value: &Value, path: &Path, add: bool) {
         match value {
             Value::Collection(c) => {
-                for (index, item) in c.borrow().rows.iter().enumerate() {
+                for (index, item) in c.borrow().live().enumerate() {
                     let mut child = path.clone();
                     child.push(index.to_string());
                     self.register(item, &child, add);

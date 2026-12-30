@@ -57,6 +57,9 @@ pub enum Value {
     String(Rc<str>),
     Array(Rc<RefCell<Vec<Value>>>),
     Collection(Rc<RefCell<crate::collection::Collection>>),
+    /// Ordered storage shared with a loop snapshot. None marks a vacant
+    /// physical slot, distinct from a live Null key or element.
+    Rows(Rc<Vec<Option<Value>>>),
     MapEntry(Rc<RefCell<Vec<Value>>>),
     ArrayBuilder(Rc<RefCell<ArrayBuilder>>),
     Struct(Rc<StructValue>),
@@ -136,7 +139,7 @@ impl Value {
                     "Set"
                 }
             }
-            Value::Array(_) | Value::MapEntry(_) => "Array",
+            Value::Rows(_) | Value::Array(_) | Value::MapEntry(_) => "Array",
             Value::ArrayBuilder(_) => "ArrayBuilder",
             Value::Struct(_) => "Struct",
             Value::Enum { .. } => "Enum",
@@ -158,6 +161,7 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::Rows(a), Value::Rows(b)) => a == b,
             (Value::Collection(a), Value::Collection(b)) => {
                 a.borrow().same(&b.borrow(), || Ok(())).unwrap_or(false)
             }
@@ -210,7 +214,9 @@ impl fmt::Display for Value {
             Value::Int(value) => write!(f, "{value}"),
             Value::Float(value) => write!(f, "{value}"),
             Value::String(value) => write!(f, "{value}"),
-            Value::Collection(_) | Value::MapEntry(_) | Value::Array(_) => write!(f, "<array>"),
+            Value::Rows(_) | Value::Collection(_) | Value::MapEntry(_) | Value::Array(_) => {
+                write!(f, "<array>")
+            }
             Value::ArrayBuilder(_) => write!(f, "<array_builder>"),
             Value::Struct(value) => write!(f, "<struct {}>", value.type_name),
             Value::Enum {
@@ -249,9 +255,8 @@ pub fn to_json(value: &Value) -> serde_json::Value {
         Value::Int(value) => serde_json::Value::from(*value),
         Value::Float(value) => serde_json::json!(value),
         Value::String(value) => serde_json::Value::String(value.to_string()),
-        Value::Collection(c) => {
-            serde_json::Value::Array(c.borrow().rows.iter().map(to_json).collect())
-        }
+        Value::Rows(rows) => serde_json::Value::Array(rows.iter().flatten().map(to_json).collect()),
+        Value::Collection(c) => serde_json::Value::Array(c.borrow().live().map(to_json).collect()),
         Value::MapEntry(items) | Value::Array(items) => {
             serde_json::Value::Array(items.borrow().iter().map(to_json).collect())
         }

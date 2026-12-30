@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Build native maps and sets directly from literal operands and typed inputs.
+  Dense loop snapshots share rows until a structural edit. Removal now
+  compacts storage periodically. Instruction and managed memory charges
+  reflect the new storage model. Resume preserves vacancies and shared rows.
+
 - Add `map.insert`, `set.add`, and `remove` and `contains` for both types.
   Mutations return whether the collection changed. Map and set loops
   retain the entries present at loop start in insertion order.

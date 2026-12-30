@@ -56,6 +56,7 @@ impl Storage {
                 self.text(enum_name);
                 self.text(variant_name);
             }
+            Value::Rows(a) if self.first(a) => self.containers.push(value.clone()),
             Value::Collection(c) if self.first(c) => self.containers.push(value.clone()),
             Value::MapEntry(a) | Value::Array(a) if self.first(a) => {
                 self.containers.push(value.clone())
@@ -89,10 +90,14 @@ impl Storage {
             self.add(HEADER);
             match value {
                 Value::Collection(c) => {
-                    self.add(crate::collection::Collection::index_bytes(
-                        c.borrow().rows.len(),
-                    ));
-                    self.slots(&c.borrow().rows);
+                    self.add(crate::collection::Collection::index_bytes(c.borrow().len()));
+                    self.payload(&Value::Rows(c.borrow().rows.clone()));
+                }
+                Value::Rows(rows) => {
+                    self.add(SLOT * rows.len() as u64);
+                    for v in rows.iter().flatten() {
+                        self.payload(v);
+                    }
                 }
                 Value::MapEntry(a) | Value::Array(a) => self.slots(&a.borrow()),
                 Value::ArrayBuilder(b) => {
@@ -145,7 +150,7 @@ impl Vm<'_> {
 
     pub(super) fn reserve_collection(&self, map: bool, n: usize) -> Result<(), RuntimeError> {
         let row = SLOT + if map { HEADER + 2 * SLOT } else { 0 };
-        let needed = (HEADER + SLOT)
+        let needed = (2 * HEADER + SLOT)
             .saturating_add(row.saturating_mul(n as u64))
             .saturating_add(crate::collection::Collection::index_bytes(n));
         self.reserve_edit(needed)

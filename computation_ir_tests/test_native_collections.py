@@ -190,7 +190,7 @@ def test_structural_edits_resume_and_memory(tmp_path, monkeypatch, mode):
     assert final.metadata == whole.metadata
 
 
-def test_collection_edits_meter_shifted_suffix_and_release_storage(monkeypatch):
+def test_collection_edits_skip_suffix_and_release_storage(monkeypatch):
     monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
     rows = "\n".join(str(i) for i in range(64))
 
@@ -198,7 +198,7 @@ def test_collection_edits_meter_shifted_suffix_and_release_storage(monkeypatch):
         return measured(program(f"let s = set {{\n{rows}\n}}\nresult = {expr}"))[1]
 
     assert cost("set.contains(s, 0)") == cost("set.contains(s, 63)") == cost("set.contains(s, 99)")
-    assert cost("set.remove(s, 0)") - cost("set.remove(s, 63)") == 63
+    assert cost("set.remove(s, 0)") == cost("set.remove(s, 63)")
     ir = program("""let m: map<int, int> = map {
 }
 let i = 0
@@ -210,3 +210,72 @@ while i < 500 {
 result = m.length""")
     result = run_ir(ir, limits={"max_managed_bytes": 4096})
     assert result.calculation_results == {"Answer": 0}, result.error_message
+
+
+@pytest.mark.parametrize("kind,baseline,percent", [("map", 295320, 70), ("set", 115096, 80)])
+def test_collection_peak_and_bulk_delete(kind, baseline, percent):
+    # Release 4eaa8704, same 1,024 integer rows and budget settings.
+    n = 1024
+    rows = "\n".join(f"{i}: {i}" if kind == "map" else str(i) for i in range(n))
+    prefix = f"let xs = {kind} {{\n{rows}\n}}\n"
+
+    def execute(body, expected):
+        ir = program(prefix + body)
+        result = run_ir(ir, limits={"max_managed_bytes": 10000000, "max_vm_instructions": 10000000})
+        assert result.calculation_results == {"Answer": expected}, result.error_message
+        return result.metadata["runtime_metrics"]
+
+    peak = execute("result = xs.length", n)["peak_managed_bytes"]
+    assert peak * 100 <= baseline * percent
+    loop = execute("let total = 0\nfor x in xs {\ntotal = total + 1\n}\nresult = total", n)
+    assert loop["peak_managed_bytes"] - peak < 1024
+    delete = execute(f"let i = 0\nwhile i < {n} {{\n{kind}.remove(xs, i)\ni = i + 1\n}}\nresult = xs.length", 0)
+    assert delete["vm_instructions_charged"] * 10 <= 531975
+    assert delete["vm_instructions_charged"] <= 11*n
+
+
+@pytest.mark.parametrize("kind", ["map", "set"])
+def test_sparse_rows_snapshot_and_resume_at_each_boundary(tmp_path, monkeypatch, kind):
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    rows = "\n".join(f"{i}: {i}" if kind == "map" else str(i) for i in range(6))
+    key = "x.0" if kind == "map" else "x"
+    add = "map.insert(xs, 1, 100)" if kind == "map" else "set.add(xs, 1)"
+    ir = program(f"""let xs = {kind} {{
+{rows}
+}}
+let alias = xs
+let total = 0
+for x in xs {{
+  {kind}.remove(alias, 1)
+  total = total + {key}
+}}
+for x in alias {{
+  total = total + {key}
+}}
+{kind}.remove(xs, 0)
+{kind}.remove(alias, 4)
+{add}
+result = (total, xs, {kind}.contains(alias, 4))""")
+
+    def run(checkpoint=None, memory=100000):
+        return run_ir(ir, cwd=tmp_path, limits={"max_managed_bytes": memory,
+                      "max_vm_instructions": 10000, "max_output_bytes": 1000000},
+                      checkpoint=checkpoint)
+
+    whole = run()
+    expected = [[2, 2], [3, 3], [5, 5], [1, 100]] if kind == "map" else [2, 3, 5, 1]
+    assert whole.calculation_results == {"Answer": [29, expected, False]}
+    peak = whole.metadata["runtime_metrics"]["peak_managed_bytes"]
+    assert run(memory=peak-1).error_code == "RT-BUDGET-003"
+    parent = None
+    for i in range(160):
+        config = {"output": f"step-{i}", "after_steps": 3}
+        if parent:
+            config.update(resume=parent, incremental=i % 10 != 0)
+        result = run(config, peak)
+        assert result.ok, result.error_message
+        if "checkpoint" not in result.metadata:
+            break
+        parent = config["output"]
+    assert parent and result.calculation_results == whole.calculation_results
+    assert result.metadata == whole.metadata

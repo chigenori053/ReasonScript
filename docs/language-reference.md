@@ -172,19 +172,22 @@ order. Tuple comparisons preserve position.
 Recompile existing programs to enable native storage. The Rust VM keeps
 entries in insertion order and uses a hash index for lookup. With fixed-size
 keys and values, lookup, membership tests and replacement take expected O(1)
-time. Adding an entry takes amortized expected O(1) time. Removal shifts
-the following entries to preserve order and takes O(n) time on average.
-Recording changes in a state trace can also visit the whole collection.
-Construction,
-duplicate checking and unordered equality take expected O(n) time. Hashing
+time. With unshared storage, adding and removing entries take amortized
+expected O(1) time. Removal releases the entry and leaves its slot vacant.
+When at least half the slots are vacant, the VM compacts the rows in
+insertion order and updates the index in O(n) time. Recording changes in
+a state trace can also visit the whole collection. Construction, duplicate
+checking and unordered equality take expected O(n) time. Hashing
 strings and comparing composite values also depend on their size. Positive
 and negative floating-point zero identify the same key.
 
 The VM charges one instruction per native collection operation and one per
-entry visited during construction, iteration snapshotting or unordered
-comparison. Removal charges for each shifted entry before editing the
-collection. A loop snapshot costs one array header and one slot per row.
-The VM checks
+entry visited during construction or unordered comparison. A loop shares
+dense row storage. If there are vacancies, the loop copies the live entries
+into a dense snapshot and charges one instruction per copied entry. The first
+structural edit while rows are shared copies the row storage. The VM charges
+one instruction per physical slot for each copy or compaction before editing.
+Updating an existing map value keeps its entry shared. The VM checks
 cancellation and deadlines at each charge. Indexing typed inputs also costs
 one instruction per entry. Checkpoints preserve ordered entries and aliases.
 Resume rebuilds the index without repeating execution charges. Older IR
@@ -777,9 +780,12 @@ A retained result or suspended caller keeps its values live.
   argument, temporary root, retained result or collection slot costs 32.
 - Shared VM containers and strings count once by identity, with a 24-byte
   header, UTF-8 text and field names, and slots for elements or fields.
-  A native map or set adds 48 logical bytes per indexed entry. Map rows
-  use two-slot containers. The construction peak includes the temporary
-  source array and the new collection. Aliases share the index.
+  A native map or set has a container header, a shared row storage header
+  and 48 logical bytes per live index entry. Each physical slot costs 32
+  bytes until compacted. Map entries use two-slot containers. Literal
+  construction transfers evaluated operands into storage. A dense snapshot
+  shares row storage until a structural edit requires a separate copy.
+  Aliases share the index.
   Tensor storage uses element count times dtype width plus 24 bytes and
   8 per dimension, including tensors retained by autograd.
 - Trace, console, reasoning records and object data contribute logical

@@ -69,8 +69,16 @@ pub fn format_console_value(value: &Value) -> String {
             }
         }
         Value::String(s) => s.to_string(),
+        Value::Rows(rows) => format!(
+            "[{}]",
+            rows.iter()
+                .flatten()
+                .map(format_console_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Value::Collection(c) => {
-            let parts: Vec<String> = c.borrow().rows.iter().map(format_console_value).collect();
+            let parts: Vec<String> = c.borrow().live().map(format_console_value).collect();
             format!("[{}]", parts.join(", "))
         }
         Value::MapEntry(items) | Value::Array(items) => {

@@ -111,9 +111,18 @@ impl Ledger {
             self.adjust(HEADER, add);
             if let Value::Collection(c) = &v {
                 self.adjust(
-                    crate::collection::Collection::index_bytes(c.borrow().rows.len()),
+                    crate::collection::Collection::index_bytes(c.borrow().len()),
                     add,
                 );
+                self.visit(&Value::Rows(c.borrow().rows.clone()), add, &mut pending);
+                continue;
+            }
+            if let Value::Rows(rows) = &v {
+                self.adjust(SLOT * rows.len() as u64, add);
+                for child in rows.iter().flatten() {
+                    self.visit(child, add, &mut pending);
+                }
+                continue;
             }
             if let Value::Struct(s) = &v {
                 self.adjust(s.type_name.len() as u64, add);
@@ -141,10 +150,23 @@ impl Ledger {
         self.adjust(SLOT, add);
         self.payload(v, add);
     }
-    pub(in crate::vm) fn collection_row(&mut self, row: &Value, add: bool) {
-        if !self.cyclic {
-            self.adjust(crate::collection::Collection::index_bytes(1), add);
-            self.slot(row, add);
+    pub(in crate::vm) fn collection_row(
+        &mut self,
+        row: &Value,
+        add: bool,
+        before: usize,
+        after: &Rc<Vec<Option<Value>>>,
+        shared: Option<Value>,
+    ) {
+        if self.cyclic {
+            return;
+        }
+        self.adjust(crate::collection::Collection::index_bytes(1), add);
+        if let Some(old) = shared {
+            self.replace(Some(&old), Some(&Value::Rows(after.clone())));
+        } else {
+            self.adjust(SLOT * before.abs_diff(after.len()) as u64, add);
+            self.payload(row, add);
         }
     }
 
@@ -166,6 +188,7 @@ fn container(mut v: &Value) -> Option<Id> {
         v = inner
     }
     match v {
+        Value::Rows(rows) => Some(id(rows)),
         Value::Collection(c) => Some(id(c)),
         Value::MapEntry(a) | Value::Array(a) => Some(id(a)),
         Value::ArrayBuilder(a) => Some(id(a)),
@@ -179,7 +202,12 @@ fn children(mut v: &Value, mut f: impl FnMut(&str, &Value)) {
     }
     match v {
         Value::Collection(c) => {
-            for child in &c.borrow().rows {
+            for child in c.borrow().live() {
+                f("", child)
+            }
+        }
+        Value::Rows(rows) => {
+            for child in rows.iter().flatten() {
                 f("", child)
             }
         }

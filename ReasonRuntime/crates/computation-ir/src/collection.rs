@@ -39,7 +39,9 @@ impl Key {
 #[derive(Debug)]
 pub struct Collection {
     pub(crate) map: bool,
-    pub(crate) rows: Vec<Value>,
+    // A loop can retain this allocation without copying the index. Vacant
+    // slots release payloads immediately and are never recycled out of order.
+    pub(crate) rows: Rc<Vec<Option<Value>>>,
     index: HashMap<Key, usize>,
 }
 
@@ -59,27 +61,46 @@ impl Collection {
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(crate) fn live(&self) -> impl Iterator<Item = &Value> {
+        self.rows.iter().flatten()
+    }
+
     pub(crate) fn build(
         map: bool,
         source: &[Value],
+        step: impl FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Self, RuntimeError> {
+        Self::from_values(map, source.iter().cloned().map(Ok), step)
+    }
+
+    pub(crate) fn from_values(
+        map: bool,
+        source: impl ExactSizeIterator<Item = Result<Value, RuntimeError>>,
         mut step: impl FnMut() -> Result<(), RuntimeError>,
     ) -> Result<Self, RuntimeError> {
         let mut index = HashMap::with_capacity(source.len());
         let mut rows = Vec::with_capacity(source.len());
-        for (i, row) in source.iter().enumerate() {
+        for item in source {
+            let mut row = item?;
             step()?;
-            // Detach mutable input pairs. Only slot 1 of a MapEntry is writable.
-            let row = match row {
-                Value::Array(pair) if map => {
-                    let pair = pair.borrow();
-                    if pair.len() != 2 {
+            if map {
+                if let Value::Array(pair) = row {
+                    // Transfer fresh pairs; detach only externally aliased inputs.
+                    if pair.borrow().len() != 2 {
                         return Err(invalid());
                     }
-                    Value::MapEntry(Rc::new(RefCell::new(pair.clone())))
+                    row = Value::MapEntry(if Rc::strong_count(&pair) == 1 {
+                        pair
+                    } else {
+                        Rc::new(RefCell::new(pair.borrow().clone()))
+                    });
                 }
-                _ => row.clone(),
-            };
-            if index.insert(Self::key(map, &row)?, i).is_some() {
+            }
+            if index.insert(Self::key(map, &row)?, rows.len()).is_some() {
                 return Err(RuntimeError::new(
                     "RT-COLLECTION-001",
                     if map {
@@ -89,7 +110,31 @@ impl Collection {
                     },
                 ));
             }
-            rows.push(row);
+            rows.push(Some(row));
+        }
+        Ok(Self {
+            map,
+            rows: Rc::new(rows),
+            index,
+        })
+    }
+
+    pub(crate) fn restore(
+        map: bool,
+        rows: Rc<Vec<Option<Value>>>,
+        mut poll: impl FnMut() -> Result<(), RuntimeError>,
+    ) -> Result<Self, RuntimeError> {
+        let mut index = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            poll()?;
+            if let Some(v) = row {
+                if index.insert(Self::key(map, v)?, i).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        if !rows.is_empty() && index.len() * 2 <= rows.len() {
+            return Err(invalid());
         }
         Ok(Self { map, rows, index })
     }
@@ -108,17 +153,33 @@ impl Collection {
             None => key.clone(),
         };
         self.index.insert(Key::from_value(key)?, self.rows.len());
-        self.rows.push(row.clone());
+        Rc::make_mut(&mut self.rows).push(Some(row.clone()));
         Ok(row)
     }
 
-    // Keep iteration order. The caller charges for the shifted suffix before
-    // changing either representation so interruption cannot split the edit.
+    pub(crate) fn needs_compaction(&self) -> bool {
+        self.len().saturating_sub(1) * 2 <= self.rows.len()
+    }
+
+    // The VM precharges compaction before committing a structural edit.
     pub(crate) fn remove(&mut self, position: usize) -> Result<Value, RuntimeError> {
-        let row = self.rows.remove(position);
+        let compact = self.needs_compaction();
+        let rows = Rc::make_mut(&mut self.rows);
+        let row = rows[position].take().ok_or_else(invalid)?;
         self.index.remove(&Self::key(self.map, &row)?);
-        for (i, item) in self.rows.iter().enumerate().skip(position) {
-            self.index.insert(Self::key(self.map, item)?, i);
+        if compact {
+            rows.retain(Option::is_some);
+            for (i, item) in rows.iter().flatten().enumerate() {
+                *self
+                    .index
+                    .get_mut(&Self::key(self.map, item)?)
+                    .ok_or_else(invalid)? = i;
+            }
+            // Avoid retaining a high-water allocation after bulk deletion.
+            if rows.capacity() > 3 * rows.len() {
+                rows.shrink_to_fit();
+                self.index.shrink_to_fit();
+            }
         }
         Ok(row)
     }
@@ -129,7 +190,7 @@ impl Collection {
         }
         self.index
             .get(&Key::from_value(key)?)
-            .map(|&i| self.rows[i].clone())
+            .and_then(|&i| self.rows[i].clone())
             .ok_or_else(|| RuntimeError::new("RT-INDEX-002", "map key not found"))
     }
 
@@ -138,15 +199,15 @@ impl Collection {
         rhs: &Self,
         mut step: impl FnMut() -> Result<(), RuntimeError>,
     ) -> Result<bool, RuntimeError> {
-        if self.map != rhs.map || self.rows.len() != rhs.rows.len() {
+        if self.map != rhs.map || self.len() != rhs.len() {
             return Ok(false);
         }
-        for row in &self.rows {
+        for row in self.live() {
             step()?;
             let Some(&i) = rhs.index.get(&Self::key(self.map, row)?) else {
                 return Ok(false);
             };
-            if self.map && *row != rhs.rows[i] {
+            if self.map && Some(row) != rhs.rows[i].as_ref() {
                 return Ok(false);
             }
         }
@@ -156,7 +217,12 @@ impl Collection {
     pub(crate) fn deep_clone(&self) -> Self {
         Self {
             map: self.map,
-            rows: self.rows.iter().map(Value::deep_clone).collect(),
+            rows: Rc::new(
+                self.rows
+                    .iter()
+                    .map(|v| v.as_ref().map(Value::deep_clone))
+                    .collect(),
+            ),
             index: self.index.clone(),
         }
     }

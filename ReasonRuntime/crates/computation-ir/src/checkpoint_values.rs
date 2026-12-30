@@ -15,7 +15,9 @@ pub(super) enum Node {
     Enum(String, String),
     Optional(Option<usize>),
     Array(Vec<usize>),
-    Collection(bool, Vec<usize>),
+    Collection(bool, Vec<usize>), // Legacy dense checkpoint.
+    Indexed(bool, usize),
+    Rows(Vec<Option<usize>>),
     MapEntry(Vec<usize>),
     Builder(Option<Vec<usize>>),
     Struct(String, BTreeMap<String, usize>),
@@ -35,6 +37,7 @@ impl Encoder {
             return Err(invalid("checkpoint value nesting exceeds 256"));
         }
         let key = match v {
+            Value::Rows(rows) => Some(Rc::as_ptr(rows).cast::<()>()),
             Value::Collection(c) => Some(Rc::as_ptr(c).cast::<()>()),
             Value::MapEntry(a) | Value::Array(a) => Some(Rc::as_ptr(a).cast::<()>()),
             Value::ArrayBuilder(a) => Some(Rc::as_ptr(a).cast::<()>()),
@@ -73,7 +76,15 @@ impl Encoder {
             Value::Optional(x) => {
                 Node::Optional(x.as_ref().map(|v| self.visit(v, depth + 1)).transpose()?)
             }
-            Value::Collection(c) => Node::Collection(c.borrow().map, children(&c.borrow().rows)?),
+            Value::Collection(c) => {
+                let c = c.borrow();
+                Node::Indexed(c.map, self.visit(&Value::Rows(c.rows.clone()), depth)?)
+            }
+            Value::Rows(rows) => Node::Rows(
+                rows.iter()
+                    .map(|row| row.as_ref().map(|v| self.visit(v, depth + 1)).transpose())
+                    .collect::<Result<_, _>>()?,
+            ),
             Value::MapEntry(a) => Node::MapEntry(children(&a.borrow())?),
             Value::Array(a) => Node::Array(children(&a.borrow())?),
             Value::ArrayBuilder(a) => {
@@ -124,27 +135,24 @@ pub(super) fn decode(
                 variant_name: b.into(),
             },
             Node::Optional(x) => Value::Optional(x.map(get).transpose()?.map(Box::new)),
+            Node::Rows(ids) => Value::Rows(Rc::new(
+                ids.into_iter()
+                    .map(|id| id.map(get).transpose())
+                    .collect::<Result<_, _>>()?,
+            )),
+            Node::Indexed(map, id) => {
+                let Value::Rows(rows) = get(id)? else {
+                    return Err(invalid("invalid collection rows"));
+                };
+                restore_collection(map, rows, budget, &mut index_bytes)?
+            }
             Node::Collection(map, ids) => {
-                index_bytes = index_bytes
-                    .saturating_add(crate::collection::Collection::index_bytes(ids.len()));
-                if let Some(limit) = budget.memory_limit {
-                    if index_bytes > limit {
-                        return Err(managed_memory::exceeded(limit));
-                    }
-                }
-                let rows = list(ids)?;
-                if map && rows.iter().any(|v| !matches!(v, Value::MapEntry(_))) {
-                    return Err(invalid("invalid map entry edge"));
-                }
-                let c = crate::collection::Collection::build(map, &rows, || budget.control.check())
-                    .map_err(|err| {
-                        if err.code.starts_with("RT-COLLECTION-") {
-                            invalid("invalid collection index")
-                        } else {
-                            err
-                        }
-                    })?;
-                Value::Collection(Rc::new(RefCell::new(c)))
+                let rows = Rc::new(
+                    ids.into_iter()
+                        .map(|id| get(id).map(Some))
+                        .collect::<Result<_, _>>()?,
+                );
+                restore_collection(map, rows, budget, &mut index_bytes)?
             }
             Node::MapEntry(ids) => {
                 if ids.len() != 2 {
@@ -169,4 +177,70 @@ pub(super) fn decode(
         values.push(v);
     }
     Ok(values)
+}
+
+fn restore_collection(
+    map: bool,
+    rows: Rc<Vec<Option<Value>>>,
+    budget: &ExecutionBudget,
+    index_bytes: &mut u64,
+) -> Result<Value, RuntimeError> {
+    use crate::collection::Collection;
+    *index_bytes =
+        index_bytes.saturating_add(Collection::index_bytes(rows.iter().flatten().count()));
+    if let Some(limit) = budget.memory_limit {
+        if *index_bytes > limit {
+            return Err(managed_memory::exceeded(limit));
+        }
+    }
+    let c = Collection::restore(map, rows, || budget.control.check()).map_err(|err| {
+        if err.code.starts_with("RT-COLLECTION-") {
+            invalid("invalid collection index")
+        } else {
+            err
+        }
+    })?;
+    Ok(Value::Collection(Rc::new(RefCell::new(c))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_dense_rows_and_shared_sparse_storage() {
+        let budget = ExecutionBudget::default();
+        let legacy = decode(
+            vec![Node::Int(7), Node::Collection(false, vec![0])],
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(to_json(&legacy[1]), json!([7]));
+        let shared = decode(
+            vec![
+                Node::Int(9),
+                Node::Int(8),
+                Node::Rows(vec![Some(0), None, Some(1)]),
+                Node::Indexed(false, 2),
+            ],
+            &budget,
+        )
+        .unwrap();
+        let (Value::Rows(rows), Value::Collection(c)) = (&shared[2], &shared[3]) else {
+            panic!("missing collection");
+        };
+        assert!(Rc::ptr_eq(rows, &c.borrow().rows));
+        assert_eq!(to_json(&shared[3]), json!([9, 8]));
+        assert_eq!(c.borrow().position(&Value::Int(8)).unwrap(), Some(2));
+        let bad = decode(
+            vec![
+                Node::Int(7),
+                Node::Rows(vec![Some(0), Some(0)]),
+                Node::Indexed(false, 1),
+            ],
+            &budget,
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, "RT-CHECKPOINT-001");
+    }
 }

@@ -6,7 +6,16 @@ use crate::ir::Children;
 mod filter;
 use filter::Filter;
 
+#[derive(Clone, Copy, Default)]
+enum ArrayTarget {
+    #[default]
+    Array,
+    Collection(bool),
+    Pair,
+}
+
 struct EvalFrame<'a> {
+    target: ArrayTarget,
     expr: &'a Expr,
     children: Children<'a>,
     base: usize,
@@ -18,6 +27,7 @@ struct EvalFrame<'a> {
 impl<'a> EvalFrame<'a> {
     fn new(expr: &'a Expr, base: usize, roots: usize) -> Self {
         Self {
+            target: ArrayTarget::Array,
             expr,
             children: expr.children(),
             base,
@@ -166,34 +176,72 @@ impl Vm<'_> {
                     _ => frame.next(&operands[base..])?,
                 };
                 if let Some(child) = next {
-                    stack.push(EvalFrame::new(
-                        child,
-                        operands.len(),
-                        self.temporary_roots.borrow().len(),
-                    ));
+                    let mut next =
+                        EvalFrame::new(child, operands.len(), self.temporary_roots.borrow().len());
+                    // Fuse only literal arrays, never a local or a function result:
+                    // externally shared pairs must still be detached on import.
+                    if matches!(child, Expr::Array { .. }) {
+                        next.target = match frame.expr {
+                            Expr::CallFunction {
+                                native_collection: true,
+                                name,
+                                ..
+                            } => match name.as_str() {
+                                "__native.collections::keys" => ArrayTarget::Collection(true),
+                                "__native.collections::items" => ArrayTarget::Collection(false),
+                                _ => ArrayTarget::Array,
+                            },
+                            _ if matches!(frame.target, ArrayTarget::Collection(true)) => {
+                                ArrayTarget::Pair
+                            }
+                            _ => ArrayTarget::Array,
+                        };
+                    }
+                    stack.push(next);
                     continue;
                 }
-                let result = match frame.expr {
-                    Expr::CallFunction {
-                        name,
-                        native_collection,
-                        ..
-                    } => {
-                        let args = operands.split_off(base);
-                        if *native_collection {
-                            self.collection_call(name, &args)?
-                        } else {
-                            self.call_function(name, args).await?
+                let result = match frame.target {
+                    ArrayTarget::Pair => {
+                        Value::MapEntry(Rc::new(RefCell::new(operands.drain(base..).collect())))
+                    }
+                    ArrayTarget::Collection(map) => {
+                        use crate::collection::Collection;
+                        // The temporary roots already pay for the incoming slots
+                        // and pair payloads. Only the index and headers are new.
+                        let n = operands.len() - base;
+                        self.reserve_edit(
+                            2 * managed_memory::HEADER
+                                + managed_memory::SLOT
+                                + Collection::index_bytes(n),
+                        )?;
+                        let c =
+                            Collection::from_values(map, operands.drain(base..).map(Ok), || {
+                                self.budget.charge()
+                            })?;
+                        Value::Collection(Rc::new(RefCell::new(c)))
+                    }
+                    ArrayTarget::Array => match frame.expr {
+                        Expr::CallFunction {
+                            name,
+                            native_collection,
+                            ..
+                        } => {
+                            let args = operands.split_off(base);
+                            if *native_collection {
+                                self.collection_call(name, &args)?
+                            } else {
+                                self.call_function(name, args).await?
+                            }
                         }
-                    }
-                    Expr::RelationFilter { binding, .. } => {
-                        operands.truncate(base);
-                        filter.take().unwrap().finish(self, binding)?
-                    }
-                    _ => {
-                        let scope = filter.as_ref().map_or(env, |f| &f.scoped);
-                        self.apply_expression(frame.expr, scope, operands.drain(base..))?
-                    }
+                        Expr::RelationFilter { binding, .. } => {
+                            operands.truncate(base);
+                            filter.take().unwrap().finish(self, binding)?
+                        }
+                        _ => {
+                            let scope = filter.as_ref().map_or(env, |f| &f.scoped);
+                            self.apply_expression(frame.expr, scope, operands.drain(base..))?
+                        }
+                    },
                 };
                 #[cfg(feature = "gpu")]
                 self.budget.check_gpu()?;
