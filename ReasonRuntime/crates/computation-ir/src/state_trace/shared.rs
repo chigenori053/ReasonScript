@@ -111,6 +111,9 @@ impl TraceState {
                 if let Some((state, changes)) = self.charges.get() {
                     self.charges.set(Some((state - NULL_BYTES, changes)));
                 }
+                if let Some(journal) = self.journals.remove(&root) {
+                    self.journal_bytes -= journal.bytes();
+                }
                 self.store.clean.remove(&root);
                 self.store.data.remove(&root).unwrap()
             };

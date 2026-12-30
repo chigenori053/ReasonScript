@@ -176,10 +176,15 @@ impl TraceState {
         result
     }
 
-    pub(crate) fn into_saved(mut self, shared: bool) -> Self {
+    pub(crate) fn into_saved(
+        mut self,
+        shared: bool,
+        control: &super::ExecutionControl,
+    ) -> Result<Self, super::RuntimeError> {
         // Version 3 reuses the frame locals and VM value graph. Only the
         // hash accumulator, pending edits and trace cursor need persistence.
         if shared {
+            self.save_journals(control)?;
             self.state.clear();
         } else {
             self.state = self.expanded();
@@ -187,7 +192,7 @@ impl TraceState {
         self.store = Default::default();
         self.sparse.clear();
         self.slot_bytes = 0;
-        self
+        Ok(self)
     }
 }
 

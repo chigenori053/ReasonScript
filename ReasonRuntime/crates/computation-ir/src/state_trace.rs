@@ -2,6 +2,7 @@
 //! retain hashes and changes, never a copy of the whole environment.
 
 mod keyed;
+mod rows;
 mod shared;
 mod slots;
 mod snapshot;
@@ -30,6 +31,7 @@ pub struct TraceConfig {
     pub keyed_hash: bool,
     pub shared_checkpoints: bool,
     pub incremental_checkpoints: bool,
+    pub row_checkpoints: bool,
     pub checkpoint_interval: u64,
     pub max_bytes: usize,
 }
@@ -41,6 +43,7 @@ impl Default for TraceConfig {
             keyed_hash: false,
             shared_checkpoints: false,
             incremental_checkpoints: false,
+            row_checkpoints: false,
             checkpoint_interval: 1_000,
             max_bytes: 104_857_600,
         }
@@ -87,19 +90,23 @@ impl TraceConfig {
             None => false,
             Some(Json::String(name)) if name == "dense" => false,
             Some(Json::String(name))
-                if matches!(name.as_str(), "shared" | "incremental")
+                if matches!(name.as_str(), "shared" | "incremental" | "row-delta")
                     && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
             {
                 true
             }
             _ => return Err(RuntimeError::new(
                 "TRACE-DELTA-001",
-                "checkpoint_format must be dense, shared or incremental (delta or sampled only)",
+                "checkpoint_format must be dense, shared, incremental or row-delta (delta or sampled only)",
             )),
         };
         let mut config = Self {
             shared_checkpoints,
-            incremental_checkpoints: value["checkpoint_format"] == "incremental",
+            incremental_checkpoints: matches!(
+                value["checkpoint_format"].as_str(),
+                Some("incremental" | "row-delta")
+            ),
+            row_checkpoints: value["checkpoint_format"] == "row-delta",
             keyed_hash,
             mode,
             ..Self::default()
@@ -162,6 +169,10 @@ pub struct TraceState {
     digest: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<snapshot::Base>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    journals: BTreeMap<String, rows::Journal>,
+    #[serde(skip)]
+    journal_bytes: u64,
     #[serde(skip)]
     aliases: HashMap<Identity, BTreeSet<Path>>,
     // Derived from the fingerprinted trace config and restored VM bindings.
@@ -194,6 +205,7 @@ impl TraceState {
         &mut self,
         new: &mut Self,
         shared: bool,
+        control: &ExecutionControl,
     ) -> Result<(), RuntimeError> {
         // The shared checkpoint refers to this frame's restored locals.
         // Validate the reconstructed state without expanding each alias.
@@ -214,7 +226,7 @@ impl TraceState {
         self.slot_bytes = new.slot_bytes;
         self.aliases = std::mem::take(&mut new.aliases);
         self.keyed = new.keyed;
-        Ok(())
+        self.restore_journals(control)
     }
     pub(crate) fn managed_bytes(&self) -> u64 {
         let (state, changes) = self.charges.get().unwrap_or_else(|| {
@@ -232,10 +244,22 @@ impl TraceState {
             self.charges.set(Some(sizes));
             sizes
         });
-        state + changes + self.store.bytes + self.slot_bytes + self.base_bytes()
+        state
+            + changes
+            + self.store.bytes
+            + self.slot_bytes
+            + self.base_bytes()
+            + self.journal_bytes
     }
     pub(crate) fn scan_managed_bytes(&self) -> u64 {
-        let mut total = encoded(&self.state) + encoded(&self.changes) + self.base_bytes();
+        let mut total = encoded(&self.state)
+            + encoded(&self.changes)
+            + self.base_bytes()
+            + self
+                .journals
+                .values()
+                .map(rows::Journal::bytes)
+                .sum::<u64>();
         for (name, value) in &self.store.data {
             let path = vec![name.clone()];
             total += shared::COLLECTION_HEADER;
@@ -567,6 +591,7 @@ impl TraceState {
                 xor(&mut delta, &s.enclosing_hash(self));
             }
             xor(&mut self.digest, &delta);
+            self.mark_row(&path[0], index, true);
             self.record_row(&views, index, &old, false, len > 1);
         }
         Ok(())
@@ -704,6 +729,10 @@ impl TraceState {
     }
 
     fn replace(&mut self, path: &Path, value: &Value, edits: &mut Vec<(Path, Vec<Json>)>) {
+        if path.len() > 1 && self.journals.contains_key(&path[0]) {
+            let index = self.wire_path(path)[1].parse().expect("collection row");
+            self.mark_row(&path[0], index, false);
+        }
         let views = self.views(path);
         let mut contribution = [0; 32];
         for view in &views {

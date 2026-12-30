@@ -17,6 +17,7 @@ mod values;
 mod delta;
 #[path = "checkpoint_events.rs"]
 mod events;
+const ROW_FORMAT: &str = "reasonscript-checkpoint/5.0";
 const INCREMENTAL_FORMAT: &str = "reasonscript-checkpoint/4.0";
 const SHARED_FORMAT: &str = "reasonscript-checkpoint/3.0";
 const STACK_FORMAT: &str = "reasonscript-checkpoint/2.0";
@@ -254,7 +255,9 @@ fn checksum(
 
 impl Vm<'_> {
     fn checkpoint_format(&self) -> &'static str {
-        if self.trace_config.incremental_checkpoints {
+        if self.trace_config.row_checkpoints {
+            ROW_FORMAT
+        } else if self.trace_config.incremental_checkpoints {
             INCREMENTAL_FORMAT
         } else if self.trace_config.shared_checkpoints {
             SHARED_FORMAT
@@ -658,7 +661,8 @@ impl Vm<'_> {
                 trace: traces
                     .get_mut(depth)
                     .and_then(Option::take)
-                    .map(|trace| trace.into_saved(self.trace_config.shared_checkpoints)),
+                    .map(|trace| trace.into_saved(self.trace_config.shared_checkpoints, control))
+                    .transpose()?,
                 frame_id: self.trace_frame_id.get(),
             };
             callers.push(Caller {

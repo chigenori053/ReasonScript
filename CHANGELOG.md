@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `--trace-checkpoint-format row-delta` to persist partial map and
+  set edits across state checkpoints. Version 5 execution saves retain
+  pending row edits. The Python stream reader resolves row patches.
+
 - Add `--trace-checkpoint-format incremental` for delta and sampled
   traces. Reuse unchanged collection bodies across checkpoints and
   resume with version 4 execution saves. Python readers can resolve

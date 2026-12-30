@@ -1358,7 +1358,11 @@ impl<'a> Vm<'a> {
             self.trace_frame_id.set(pos.frame_id);
             if let Some(state) = self.trace_states.borrow_mut().last_mut() {
                 if let (Some(new), Some(mut saved)) = (state.as_mut(), pos.trace) {
-                    saved.restore_aliases(new, self.trace_config.shared_checkpoints)?;
+                    saved.restore_aliases(
+                        new,
+                        self.trace_config.shared_checkpoints,
+                        &self.budget.control,
+                    )?;
                     *new = saved;
                 }
             }
@@ -2652,11 +2656,13 @@ mod tests {
                 "RT-DEADLINE-001"
             );
             assert_eq!(event, serde_json::json!({}));
-            let mut saved = state.into_saved(true);
+            let mut saved = state
+                .into_saved(true, &ExecutionControl::default())
+                .unwrap();
             let mut different = TraceState::with_hash([("n", &changed)], keyed);
             assert_eq!(
                 saved
-                    .restore_aliases(&mut different, true)
+                    .restore_aliases(&mut different, true, &ExecutionControl::default())
                     .unwrap_err()
                     .code,
                 "RT-CHECKPOINT-001"

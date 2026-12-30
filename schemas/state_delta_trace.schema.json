@@ -22,14 +22,27 @@
       "type": "object",
       "required": ["schema", "bindings", "collections", "links"],
       "properties": {
-        "schema": {"enum": ["reasonscript-state-checkpoint/1.0", "reasonscript-state-checkpoint/2.0"]},
+        "schema": {"enum": ["reasonscript-state-checkpoint/1.0", "reasonscript-state-checkpoint/2.0", "reasonscript-state-checkpoint/3.0"]},
         "frame_depth": {"type": "integer", "minimum": 1},
         "durable": {"type": "boolean"},
         "base_event_id": {"type": "integer", "minimum": 1},
         "bindings": {"type": "object"},
         "collections": {"type": "array", "items": {"oneOf": [
           {"type": "array"},
-          {"type": "object", "required": ["reuse"], "properties": {"reuse": {"type": "integer", "minimum": 1}}, "additionalProperties": false}
+          {"type": "object", "required": ["reuse"], "properties": {"reuse": {"type": "integer", "minimum": 1}}, "additionalProperties": false},
+          {
+            "type": "object", "required": ["patch", "length", "remove", "replace", "append"],
+            "properties": {
+              "patch": {"type": "integer", "minimum": 1},
+              "length": {"type": "integer", "minimum": 1},
+              "remove": {"type": "array", "items": {"type": "integer", "minimum": 0}, "maxItems": 128, "uniqueItems": true},
+              "replace": {"type": "array", "maxItems": 128, "items": {
+                "type": "array", "minItems": 2, "maxItems": 2, "prefixItems": [{"type": "integer", "minimum": 0}, {}]
+              }},
+              "append": {"type": "array"}
+            },
+            "additionalProperties": false
+          }
         ]}},
         "links": {
           "type": "array",
@@ -47,7 +60,11 @@
       },
       "allOf": [
         {
-          "if": {"properties": {"schema": {"const": "reasonscript-state-checkpoint/2.0"}}},
+          "if": {"properties": {"collections": {"contains": {"type": "object", "required": ["patch"]}}}},
+          "then": {"properties": {"schema": {"const": "reasonscript-state-checkpoint/3.0"}}}
+        },
+        {
+          "if": {"properties": {"schema": {"enum": ["reasonscript-state-checkpoint/2.0", "reasonscript-state-checkpoint/3.0"]}}},
           "then": {"required": ["durable", "frame_depth"]},
           "else": {"not": {"anyOf": [{"required": ["frame_depth"]}, {"required": ["durable"]}, {"required": ["base_event_id"]}]}}
         },

@@ -358,6 +358,34 @@ def expand_state_checkpoint(event: dict[str, Any], *, max_nodes: int = 1_000_000
     return result
 
 
+def _apply_row_patch(rows, patch):
+    """Validate base-relative indices before constructing a detached row table."""
+    if (set(patch) != {"patch", "length", "remove", "replace", "append"}
+            or type(patch["length"]) is not int or patch["length"] != len(rows) or not rows
+            or not all(isinstance(patch[k], list) for k in ("remove", "replace", "append"))
+            or len(patch["remove"]) + len(patch["replace"]) > 128):
+        raise ValueError("invalid checkpoint row patch")
+    removed, replacements = set(), {}
+    last = -1
+    for index in patch["remove"]:
+        if type(index) is not int or not last < index < len(rows):
+            raise ValueError("invalid checkpoint deletion")
+        removed.add(index)
+        last = index
+    last = -1
+    for item in patch["replace"]:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("invalid checkpoint replacement")
+        index, value = item
+        if type(index) is not int or not last < index < len(rows) or index in removed:
+            raise ValueError("invalid checkpoint replacement index")
+        replacements[index] = value
+        last = index
+    result = [replacements.get(i, row) for i, row in enumerate(rows) if i not in removed]
+    result.extend(patch["append"])
+    return result
+
+
 def iter_resolved_state_events(events):
     """Resolve incremental loop events in order to shared 1.0 events.
 
@@ -378,7 +406,7 @@ def iter_resolved_state_events(events):
         fields = {"schema", "bindings", "links", "collections", "durable", "frame_depth"}
         if (not isinstance(snapshot, dict) or "checkpoint" in event
                 or set(snapshot) not in (fields, fields | {"base_event_id"})
-                or snapshot["schema"] != "reasonscript-state-checkpoint/2.0"
+                or snapshot["schema"] not in ("reasonscript-state-checkpoint/2.0", "reasonscript-state-checkpoint/3.0")
                 or not isinstance(snapshot["collections"], list)
                 or not isinstance(snapshot["bindings"], dict)
                 or not isinstance(snapshot["links"], list)
@@ -402,25 +430,33 @@ def iter_resolved_state_events(events):
             base = snapshot["base_event_id"]
             if type(base) is not int or level not in bases or bases[level][:2] != (frame, base):
                 raise ValueError("missing or stale checkpoint base")
-            _, _, prior, depth = bases[level]
+            _, _, prior, depth, schema = bases[level]
+            if schema != snapshot["schema"]:
+                raise ValueError("incompatible checkpoint base")
             depth += 1
             if depth > 31:
                 raise ValueError("checkpoint chain too deep")
         bodies = []
-        reused = False
+        sources = set()
+        row_mode = snapshot["schema"] == "reasonscript-state-checkpoint/3.0"
         for body in snapshot["collections"]:
             if isinstance(body, list):
                 bodies.append(body)
-            elif (isinstance(body, dict) and set(body) == {"reuse"}
-                  and type(body["reuse"]) is int and 1 <= body["reuse"] <= len(prior)):
-                bodies.append(prior[body["reuse"] - 1])
-                reused = True
-            else:
+                continue
+            if not isinstance(body, dict):
+                raise ValueError("invalid collection reference")
+            patch = row_mode and "patch" in body
+            source = body.get("patch" if patch else "reuse")
+            if (type(source) is not int or not 1 <= source <= len(prior)
+                    or (not patch and set(body) != {"reuse"}) or (row_mode and source in sources)):
                 raise ValueError("invalid collection reuse")
-        if reused != ("base_event_id" in snapshot):
+            sources.add(source)
+            rows = prior[source - 1]
+            bodies.append(_apply_row_patch(rows, body) if patch else rows)
+        if bool(sources) != ("base_event_id" in snapshot):
             raise ValueError("unused checkpoint base")
         if snapshot["durable"]:
-            bases[level] = frame, current, bodies, depth
+            bases[level] = frame, current, bodies, depth, snapshot["schema"]
         yield {**event, "shared_checkpoint": {
             "schema": "reasonscript-state-checkpoint/1.0", "bindings": snapshot["bindings"],
             "links": snapshot["links"], "collections": bodies,

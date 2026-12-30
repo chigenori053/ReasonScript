@@ -322,6 +322,40 @@ all bodies again. Missing bases or invalid indices cause a reader error.
 This trace option works independently of `--incremental`, which controls
 whether an execution checkpoint file depends on a parent file.
 
+### Save changed collection rows
+
+```sh
+./reason run program.rsn --trace=delta --trace-state-hash keyed \
+  --trace-checkpoint-format row-delta --trace-checkpoint-interval 1 --json
+```
+
+Choose `row-delta` for large native maps and sets with frequent small
+edits. It supports delta and sampled tracing. Use the same
+`iter_resolved_state_events` reader as for incremental tracing. A reader
+must keep the last durable collection table for each active frame depth.
+
+In `reasonscript-state-checkpoint/3.0`, each entry in `collections` is
+a full array, a whole-body reuse reference or a row patch. For example,
+given the first base collection `[10,20,30,40]`, the following patch
+produces `[10,35,40,50]`.
+
+```json
+{"patch":1,"length":4,"remove":[1],"replace":[[2,35]],"append":[50]}
+```
+
+`patch` is a one-based collection number at `base_event_id`. Check the
+original row count against `length`. Both `remove` and `replace` use
+zero-based indices in the original dense array. Indices in each list
+must increase strictly, and the lists must be disjoint. Preserve the
+order of survivors, append the new rows, then resolve the current links.
+Each original body can supply at most one collection in the new table.
+
+The VM tracks up to 128 distinct removed or modified original rows per
+body. Additional rows come from the live suffix. The VM writes a full
+body when that tracking limit is exceeded, a patch would cost at least
+as much as the array, or a new independent checkpoint is needed.
+Use `incremental` when whole-body reuse alone is sufficient.
+
 ### Stream a trace to disk
 
 Use `--trace-output run.jsonl --allow-write` for standalone VM calculations
@@ -781,6 +815,8 @@ frame rebuilds its live trace from the saved VM locals and checks its
 digest. Incremental state tracing selects `reasonscript-checkpoint/4.0`.
 It also saves the per-frame collection fingerprints and packs repeated
 inline event fields. Use a version 4 reader for these files.
+Row-delta traces require a `reasonscript-checkpoint/5.0` reader. These
+saves preserve pending row edits in each frame, including suspended callers.
 Keep the same trace settings on resume and throughout an
 incremental chain.
 On a private native `--serve` pipe, omit `after_steps` and send a single

@@ -126,7 +126,7 @@ SOURCE = """module Graph {
 
 @pytest.mark.parametrize("mode", ["sampled", "delta"])
 @pytest.mark.parametrize("state_hash", ["positional", "keyed"])
-@pytest.mark.parametrize("fmt", ["shared", "incremental"])
+@pytest.mark.parametrize("fmt", ["shared", "incremental", "row-delta"])
 def test_nested_sharing_and_incremental_stack(tmp_path, monkeypatch, mode, state_hash, fmt):
     monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
     ir = lower_program(parse(SOURCE))

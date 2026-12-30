@@ -545,6 +545,13 @@ same frame. Read events in order. Managed memory includes the base
 fingerprints and lookup slots. State hashes still describe the expanded
 visible state, independent of checkpoint storage.
 
+[Row-delta checkpoints](reference/cli.md#save-changed-collection-rows)
+can also reuse the surviving rows of a partially changed map or set.
+Removal and replacement indices refer to the last durable checkpoint
+in the same frame. Added rows follow surviving rows in insertion order.
+Managed memory includes the per-collection edit journal. These storage
+choices preserve the event's visible edits and hash semantics.
+
 A write inside an ordinary array can rehash that array in keyed mode.
 Initial bindings, compaction, periodic checkpoints and full snapshots
 can visit the entire collection. A value with multiple visible aliases

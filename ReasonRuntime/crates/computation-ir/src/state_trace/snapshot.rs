@@ -1,20 +1,27 @@
 //! Shared and incremental snapshots for trace readers. IDs are assigned in order
 //! of discovery from visible paths, independent of VM addresses, prior
 //! allocations, slot vacancies and frame reconstruction order.
+use super::rows::Journal;
 use super::{
     shared::public, Digest, ExecutionControl, Json, Path, RuntimeError, Sha256, TraceConfig,
     TraceMode, TraceState,
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-// Store fingerprints only. VM addresses and physical slots change on resume.
+// Incremental mode stores fingerprints. Row mode retains source numbers. VM addresses and physical slots change on resume.
 // A cold cache recomputes the same fingerprints from restored dense rows.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Base {
     event: u64,
     depth: u8,
     hashes: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) row_sources: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl TraceMode {
@@ -78,6 +85,7 @@ impl TraceState {
         }
         let mut hashes = Vec::new();
         let mut clean = HashMap::new();
+        let mut journals = BTreeMap::new();
         let mut reused = false;
         let mut ids = HashMap::new();
         let mut queue = Vec::new();
@@ -110,7 +118,19 @@ impl TraceState {
                 let rows = self.store.data[root].as_array().expect("native collection");
                 let slots = self.sparse.get(&path);
                 let mut reference = None;
-                if incremental {
+                if config.row_checkpoints {
+                    if durable {
+                        journals.insert(
+                            root.clone(),
+                            Journal::new(owner, slots.map_or(rows.len(), |s| s.live)),
+                        );
+                    }
+                    if base.is_some() {
+                        if let Some(journal) = self.journals.get(root) {
+                            reference = journal.patch(rows, slots, control)?;
+                        }
+                    }
+                } else if incremental {
                     let hash = if let Some(index) = self.store.clean.get(root) {
                         self.base.as_ref().unwrap().hashes[*index]
                     } else {
@@ -126,15 +146,15 @@ impl TraceState {
                         }
                         digest.finalize().into()
                     };
-                    reference = previous.get(&hash);
+                    reference = previous.get(&hash).map(|index| json!({"reuse":index}));
                     if durable {
                         clean.insert(root.clone(), hashes.len());
                         hashes.push(hash);
                     }
                 }
-                if let Some(index) = reference {
+                if let Some(body) = reference {
                     reused = true;
-                    bodies.push(json!({"reuse":index}));
+                    bodies.push(body);
                 } else {
                     let mut body = Vec::with_capacity(slots.map_or(rows.len(), |s| s.live));
                     for (i, row) in rows.iter().enumerate() {
@@ -171,7 +191,11 @@ impl TraceState {
         debug_assert_eq!(bodies.len(), self.store.data.len());
         let mut snapshot = json!({"schema":"reasonscript-state-checkpoint/1.0"});
         if incremental {
-            snapshot["schema"] = json!("reasonscript-state-checkpoint/2.0");
+            snapshot["schema"] = if config.row_checkpoints {
+                json!("reasonscript-state-checkpoint/3.0")
+            } else {
+                json!("reasonscript-state-checkpoint/2.0")
+            };
             snapshot["frame_depth"] = json!(frame_depth);
             snapshot["durable"] = json!(durable);
             let mut depth = 0;
@@ -185,8 +209,11 @@ impl TraceState {
                     event,
                     depth,
                     hashes,
+                    row_sources: journals.len(),
                 });
                 self.store.clean = clean;
+                self.journal_bytes = journals.values().map(Journal::bytes).sum();
+                self.journals = journals;
             }
         }
         snapshot["bindings"] = Json::Object(bindings);
