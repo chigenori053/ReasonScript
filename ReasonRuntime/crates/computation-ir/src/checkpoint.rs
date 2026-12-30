@@ -638,7 +638,10 @@ impl Vm<'_> {
                 block: live.block,
                 instruction: live.instruction,
                 visits: live.visits.clone(),
-                trace: traces.get_mut(depth).and_then(Option::take),
+                trace: traces
+                    .get_mut(depth)
+                    .and_then(Option::take)
+                    .map(TraceState::into_dense),
                 frame_id: self.trace_frame_id.get(),
             };
             callers.push(Caller {

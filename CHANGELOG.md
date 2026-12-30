@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep native collection rows and aliases in stable slots between
+  compactions in delta and sampled traces. Events, hashes and saved
+  checkpoints retain dense indices. Managed memory now includes sparse
+  trace indexes and vacant slots, which may change the budget required.
+
 - Add opt-in `--trace-state-hash keyed` for delta and sampled state traces.
   Native collection removals update predecessor links and the removed
   payload without rehashing shifted rows. Positional hashes remain the

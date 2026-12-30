@@ -507,7 +507,7 @@ In delta and sampled modes, a successful native map or set insertion or
 removal records edits to the affected row at each visible alias. A failed
 membership change produces no collection edits. Appending or removing the
 last row avoids hashing other rows. By default, a middle removal updates
-positional hashes and alias paths for the shifted suffix.
+positional hashes for the shifted suffix.
 
 For repeated removals, use `--trace=delta --trace-state-hash keyed` or
 `trace_config={"mode": "delta", "state_hash": "keyed"}` with tracing enabled.
@@ -517,13 +517,18 @@ native map or set takes constant hash work per visible alias, including
 when other rows shift. A sequence of front removals takes linear hash work.
 The default `positional` mode can take quadratic hash work in that case.
 
-Total runtime also includes shifting JSON rows, locating visible indices
-among vacant slots, and updating alias paths. Those costs can still be
-linear per removal. A write inside an ordinary array can rehash that
-array in keyed mode. Initial bindings, periodic checkpoints and full
-snapshots can visit the entire collection. The keyed path index adds
-the compact JSON byte length of each registered collection path (an
-array of strings) to managed memory.
+The trace keeps JSON rows and alias paths in physical slots until the
+VM compacts the collection. The first vacancy creates an index with one
+block per 64 slots. Subsequent lookups between physical slots and visible
+indices take O(log n) time. When at least half the slots are vacant,
+compaction moves surviving rows and updates affected aliases. Trace
+events and checkpoints always expose dense indices in insertion order.
+Resuming rebuilds the index from the VM rows.
+
+A write inside an ordinary array can rehash that array in keyed mode.
+Initial bindings, compaction, periodic checkpoints and full snapshots
+can visit the entire collection. A value with multiple visible aliases
+produces edits at each alias in the same order as before.
 
 RU is a minimal Reason Unit, RUS a non-spatial Reason Unit Structure, and RUO
 a three-dimensional Reason Unit Object. RUS and RUO are different structure
@@ -813,6 +818,12 @@ A retained result or suspended caller keeps its values live.
 - Trace, console, reasoning records and object data contribute logical
   payload sizes. JSON records use compact serialized bytes. Distinct
   recorded snapshots each count even if they describe the same value.
+  Keyed mode counts the compact JSON size of each registered collection
+  path (an array of strings). In both delta and sampled modes, each sparse
+  trace array also counts its path, a 24-byte index header, 16 bytes per
+  block of up to 64 physical slots and 32 bytes per vacant slot. These
+  charges apply to managed memory. The trace byte budget still uses the
+  dense event payloads.
 
 Checks run on frame entry, expression results and instruction boundaries.
 Typed input admission checks minimum slot costs. Range creation and Tensor

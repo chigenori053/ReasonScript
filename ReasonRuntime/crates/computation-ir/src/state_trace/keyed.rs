@@ -1,7 +1,7 @@
 //! Ordered keyed arrays. The same fingerprint can be reconstructed from JSON
 //! alone. Native collections guarantee distinct keys, so their edits can skip
 //! classification and touch only the affected predecessor links.
-use super::{hash_leaf, hash_tree, pointer, Json, Path, TraceState};
+use super::{hash_leaf, hash_tree, Json, Path, TraceState};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -74,17 +74,21 @@ pub(super) fn tree(path: &[String], value: &Json, out: &mut Digest) {
 }
 
 // XOR is symmetric, so insertion and removal use the same link update.
-pub(super) fn edit(path: &[String], rows: &[Json], index: usize, append: Option<&Json>) -> Digest {
+pub(super) fn edit(
+    path: &[String],
+    longer: usize,
+    row: &Json,
+    prev: Option<&Json>,
+    next: Option<&Json>,
+) -> Digest {
     let mut out = [0; 32];
-    let longer = rows.len() + usize::from(append.is_some());
     for len in [longer - 1, longer] {
         hash_leaf(path, &json!({"keyed":len}), &mut out);
     }
-    let row = append.unwrap_or_else(|| &rows[index]);
-    let prev = index.checked_sub(1).and_then(|i| token(&rows[i]));
+    let prev = prev.and_then(token);
     let key = token(row).expect("native row key");
     link(path, prev.as_deref(), &key, &mut out);
-    if let Some(next) = rows.get(index + 1).and_then(token) {
+    if let Some(next) = next.and_then(token) {
         link(path, Some(&key), &next, &mut out);
         link(path, prev.as_deref(), &next, &mut out);
     }
@@ -107,11 +111,7 @@ impl Scope {
     pub fn enclosing_hash(&self, state: &TraceState) -> Digest {
         let mut result = [0; 32];
         if let Some(p) = &self.enclosing {
-            tree(
-                &self.path,
-                state.state[&p[0]].pointer(&pointer(&p[1..])).unwrap(),
-                &mut result,
-            );
+            tree(&self.path, &state.dense_at(p), &mut result);
         }
         result
     }

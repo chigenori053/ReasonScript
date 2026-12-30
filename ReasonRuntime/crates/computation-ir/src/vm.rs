@@ -1352,7 +1352,7 @@ impl<'a> Vm<'a> {
             self.trace_frame_id.set(pos.frame_id);
             if let Some(state) = self.trace_states.borrow_mut().last_mut() {
                 if let (Some(new), Some(mut saved)) = (state.as_mut(), pos.trace) {
-                    saved.restore_aliases(new);
+                    saved.restore_aliases(new)?;
                     *new = saved;
                 }
             }

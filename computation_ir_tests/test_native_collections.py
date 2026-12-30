@@ -347,3 +347,65 @@ def test_keyed_hash_incremental_resume_storage_and_limits(tmp_path, monkeypatch,
     final = execute({"resume": "delta"})
     assert final.calculation_results == whole.calculation_results
     assert final.metadata == whole.metadata
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+def test_sparse_trace_nested_aliases_and_dense_resume(tmp_path, monkeypatch, keyed):
+    from computation_ir_tests.test_relation_state_runtime import verify_trace
+    from frontend.computation_ir.rust_bridge import restore_trace_file
+
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    rows = "\n".join(f"{i}: shared" for i in range(16))
+    items = "\n".join(str(i) for i in range(12))
+    ir = program(f"""let shared = set {{
+{items}
+}}
+let m = map {{
+{rows}
+}}
+let wrapper = [m]
+map.remove(m, 2)
+let late = m
+let i = 0
+while i < 9 {{
+  map.remove(late, i)
+  set.remove(shared, i)
+  i = i + 1
+}}
+map.insert(m, 2, shared)
+set.add(shared, 42)
+result = m""")
+
+    def run(root, checkpoint=None, memory=4000000, output=None):
+        config = {"mode": "delta", "state_hash": "keyed" if keyed else "positional",
+                  "checkpoint_interval": 3}
+        if output:
+            config.update(output=output, format="compact")
+        return run_ir(ir, cwd=root, trace_enabled=True, trace_config=config,
+                      limits={"max_managed_bytes": memory, "max_output_bytes": 4000000,
+                              "max_vm_instructions": 100000}, checkpoint=checkpoint)
+
+    whole = run(tmp_path)
+    expected = [[i, [9, 10, 11, 42]] for i in [*range(9, 16), 2]]
+    assert whole.calculation_results == {"Answer": expected}, whole.error_message
+    events = whole.metadata["loop_trace"]
+    state, = verify_trace(events, keyed).values()
+    assert state["m"] == state["late"] == state["wrapper"][0] == expected
+    # Aliases on either side of the decimal digit boundary retain wire order.
+    for event in events:
+        paths = [c["path"] for c in event["changes"]
+                 if c["path"].startswith("/m/") and c["path"].endswith("/1/0")]
+        assert paths == sorted(paths)
+    metrics = whole.metadata["runtime_metrics"]
+    peak = metrics["peak_managed_bytes"]
+    assert run(tmp_path, memory=peak - 1).error_code == "RT-BUDGET-003"
+    step = metrics["vm_instructions_charged"] // 4
+    assert run(tmp_path, {"after_steps": step, "output": "base"}, peak).ok
+    second = run(tmp_path, {"after_steps": step, "output": "next", "resume": "base",
+                            "incremental": True}, peak)
+    assert second.metadata["checkpoint"]["generation"] == 1
+    resumed = run(tmp_path, {"resume": "next"}, peak)
+    assert resumed.metadata == whole.metadata
+    external = run(tmp_path, output="history.jsonl")
+    restored = restore_trace_file(tmp_path / "history.jsonl", external.metadata)
+    assert restored["loop_trace"] == events
