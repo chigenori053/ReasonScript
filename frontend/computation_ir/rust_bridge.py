@@ -10,7 +10,9 @@ already uses for the (unrelated) native ReasonUnit Runtime binary.
 
 from __future__ import annotations
 
+import copy
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -386,8 +388,78 @@ def _apply_row_patch(rows, patch):
     return result
 
 
-def iter_resolved_state_events(events):
-    """Resolve incremental loop events in order to shared 1.0 events.
+def expand_state_changes(event: dict[str, Any], *, max_changes: int = 1_000_000,
+                         max_bytes: int = 104_857_600) -> list[dict[str, Any]]:
+    """Return detached absolute edits, bounded per event before alias expansion."""
+    if any(type(n) is not int or n < 1 for n in (max_changes, max_bytes)):
+        raise ValueError("change limits must be positive integers")
+    if not isinstance(event, dict) or ("changes" in event) == ("shared_changes" in event):
+        raise ValueError("expected exactly one state change representation")
+    shared = "shared_changes" in event
+    if shared:
+        data = event["shared_changes"]
+        if (not isinstance(data, dict) or set(data) != {"schema", "groups"}
+                or data["schema"] != "reasonscript-state-changes/1.0"):
+            raise ValueError("invalid shared changes")
+        groups = data["groups"]
+    else:
+        groups = event["changes"]
+    if not isinstance(groups, list):
+        raise ValueError("invalid state changes")
+
+    def pointer(path, relative=False):
+        return (isinstance(path, str) and (path.startswith("/") or (relative and not path))
+                and not re.search(r"~(?![01])", path))
+
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+    result = []
+    total = 2
+    previous_paths = None
+    for group in groups:
+        grouped = shared and isinstance(group, dict) and set(group) == {"paths", "edits"}
+        if grouped:
+            paths, edits = group["paths"], group["edits"]
+            if paths == "previous":
+                if previous_paths is None:
+                    raise ValueError("missing previous alias paths")
+                paths = previous_paths
+            elif (not isinstance(paths, list) or len(paths) < 2 or not all(map(pointer, paths))
+                  or len(set(paths)) != len(paths)):
+                raise ValueError("invalid alias paths")
+            previous_paths = paths
+            if not isinstance(edits, list) or not edits:
+                raise ValueError("invalid alias group")
+        else:
+            paths, edits = [""], [group]
+        count = len(paths) * len(edits)
+        if len(result) + count > max_changes:
+            raise ValueError("state expansion exceeds max_changes")
+        for edit in edits:
+            if (not isinstance(edit, dict) or set(edit) != {"operation", "path", "old", "new"}
+                    or edit["operation"] not in ("add", "remove", "replace")
+                    or not pointer(edit["path"], grouped)):
+                raise ValueError("invalid state edit")
+        # Prefixes add only their escaped contents to each JSON path.
+        total += len(paths) * sum(map(size, edits)) + len(edits) * sum(size(p) - 2 for p in paths)
+        total += count - int(not result)
+        if total > max_bytes:
+            raise ValueError("state expansion exceeds max_bytes")
+        for prefix in paths:
+            for edit in edits:
+                absolute = copy.deepcopy(edit)
+                absolute["path"] = prefix + edit["path"]
+                result.append(absolute)
+    if shared and previous_paths is None:
+        raise ValueError("missing alias group")
+    if total > max_bytes:
+        raise ValueError("state expansion exceeds max_bytes")
+    return result
+
+
+def iter_resolved_state_events(events, *, max_changes=1_000_000, max_change_bytes=104_857_600):
+    """Resolve shared edits and incremental snapshots in loop event order.
 
     Treat the yielded bodies as read-only. Use expand_state_checkpoint
     for detached bindings. Only the last durable table per frame is needed.
@@ -397,6 +469,10 @@ def iter_resolved_state_events(events):
     for event in events:
         if not isinstance(event, dict):
             raise ValueError("invalid state event")
+        if "shared_changes" in event:
+            changes = expand_state_changes(event, max_changes=max_changes, max_bytes=max_change_bytes)
+            event = {("changes" if k == "shared_changes" else k):
+                     (changes if k == "shared_changes" else v) for k, v in event.items()}
         snapshot = event.get("shared_checkpoint")
         if "shared_checkpoint" not in event or (
             isinstance(snapshot, dict) and snapshot.get("schema") == "reasonscript-state-checkpoint/1.0"

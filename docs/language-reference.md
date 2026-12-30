@@ -557,6 +557,12 @@ Initial bindings, compaction, periodic checkpoints and full snapshots
 can visit the entire collection. A value with multiple visible aliases
 produces edits at each alias in the same order as before.
 
+With [shared changes](reference/cli.md#share-changes-across-aliases),
+the VM stores one edit sequence for the visible paths of a single write.
+Separate writes retain their order even when their values match. Expanding
+the groups recovers the same absolute JSON Pointers and state hashes.
+This option is independent of the checkpoint format.
+
 RU is a minimal Reason Unit, RUS a non-spatial Reason Unit Structure, and RUO
 a three-dimensional Reason Unit Object. RUS and RUO are different structure
 forms; execution-state revisions are separate. Use ordinary structs and the

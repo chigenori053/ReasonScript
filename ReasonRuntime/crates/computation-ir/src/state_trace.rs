@@ -1,6 +1,7 @@
 //! Incremental state tracing. Only writes visit a collection; loop boundaries
 //! retain hashes and changes, never a copy of the whole environment.
 
+mod changes;
 mod keyed;
 mod rows;
 mod shared;
@@ -29,6 +30,7 @@ pub enum TraceMode {
 pub struct TraceConfig {
     pub mode: TraceMode,
     pub keyed_hash: bool,
+    pub shared_changes: bool,
     pub shared_checkpoints: bool,
     pub incremental_checkpoints: bool,
     pub row_checkpoints: bool,
@@ -41,6 +43,7 @@ impl Default for TraceConfig {
         Self {
             mode: TraceMode::Delta,
             keyed_hash: false,
+            shared_changes: false,
             shared_checkpoints: false,
             incremental_checkpoints: false,
             row_checkpoints: false,
@@ -86,6 +89,21 @@ impl TraceConfig {
                 ))
             }
         };
+        let shared_changes = match value.get("change_format") {
+            None => false,
+            Some(Json::String(name)) if name == "expanded" => false,
+            Some(Json::String(name))
+                if name == "shared" && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
+            {
+                true
+            }
+            _ => {
+                return Err(RuntimeError::new(
+                    "TRACE-DELTA-001",
+                    "change_format must be expanded or shared (delta or sampled only)",
+                ))
+            }
+        };
         let shared_checkpoints = match value.get("checkpoint_format") {
             None => false,
             Some(Json::String(name)) if name == "dense" => false,
@@ -102,6 +120,7 @@ impl TraceConfig {
         };
         let mut config = Self {
             shared_checkpoints,
+            shared_changes,
             incremental_checkpoints: matches!(
                 value["checkpoint_format"].as_str(),
                 Some("incremental" | "row-delta")
@@ -193,6 +212,10 @@ pub struct TraceState {
     loops: HashMap<String, Vec<LoopFrame>>,
     previous_hash: Option<String>,
     changes: Vec<Json>,
+    #[serde(skip)]
+    pub(crate) shared_changes: bool,
+    #[serde(skip)]
+    last_paths: Option<usize>,
     // Lazily enabled only by a metered execution. Restore starts cold.
     #[serde(skip)]
     charges: std::cell::Cell<Option<(u64, u64)>>,
@@ -226,6 +249,10 @@ impl TraceState {
         self.slot_bytes = new.slot_bytes;
         self.aliases = std::mem::take(&mut new.aliases);
         self.keyed = new.keyed;
+        self.shared_changes = new.shared_changes;
+        if self.shared_changes {
+            self.last_paths = self.changes.iter().rposition(|c| c["paths"].is_array());
+        }
         self.restore_journals(control)
     }
     pub(crate) fn managed_bytes(&self) -> u64 {
@@ -351,13 +378,21 @@ impl TraceState {
         }
         let resulting = self.hash();
         let previous = self.previous_hash.replace(resulting.clone());
-        json!({
+        let mut event = json!({
             "frame_id": self.frame_id,
             "parent_event_id": self.previous_event_id,
             "previous_state_hash": previous,
-            "changes": std::mem::take(&mut self.changes),
-            "resulting_state_hash": resulting,
-        })
+        });
+        let changes = std::mem::take(&mut self.changes);
+        if self.last_paths.take().is_some() {
+            let mut shared = json!({"schema":"reasonscript-state-changes/1.0"});
+            shared["groups"] = Json::Array(changes);
+            event["shared_changes"] = shared;
+        } else {
+            event["changes"] = Json::Array(changes);
+        }
+        event["resulting_state_hash"] = Json::String(resulting);
+        event
     }
 
     pub fn assign(&mut self, name: &str, previous: Option<&Value>, value: &Value) {
@@ -371,7 +406,7 @@ impl TraceState {
         if let Some(previous) = previous {
             self.register(previous, &path, false);
         }
-        let mut edits = Vec::new();
+        let mut edits = changes::Edits::default();
         self.replace(&path, value, &mut edits);
         self.register(value, &path, true);
         self.emit_edits(edits);
@@ -387,7 +422,7 @@ impl TraceState {
         previous: Option<&Value>,
         value: &Value,
     ) {
-        let mut edits = Vec::new();
+        let mut edits = changes::Edits::default();
         for mut path in self.paths(owner) {
             path.extend_from_slice(suffix);
             if let Some(previous) = previous {
@@ -399,15 +434,9 @@ impl TraceState {
         self.emit_edits(edits);
     }
 
-    fn emit_edits(&mut self, mut edits: Vec<(Path, Vec<Json>)>) {
-        if edits.is_empty() {
-            return;
-        }
-        edits.sort_by(|a, b| a.0.cmp(&b.0));
+    fn emit_edits(&mut self, edits: changes::Edits) {
         let start = self.changes.len();
-        for (_, mut group) in edits {
-            self.changes.append(&mut group);
-        }
+        edits.emit(self);
         if let Some((state, changes)) = self.charges.get() {
             self.update_charges(state, changes, start);
         }
@@ -649,13 +678,17 @@ impl TraceState {
     ) {
         let start = self.changes.len();
         if self.previous_hash.is_some() {
-            for view in views {
-                diff(
-                    (!add).then_some(row),
-                    add.then_some(row),
-                    &row_path(&view.wire, index),
-                    &mut self.changes,
-                );
+            let old = (!add).then_some(row);
+            let new = add.then_some(row);
+            if self.shared_changes && views.len() > 1 {
+                let mut edits = Vec::new();
+                diff(old, new, &[index.to_string()], &mut edits);
+                let paths = views.iter().map(|view| pointer(&view.wire)).collect();
+                self.append_group(paths, edits);
+            } else {
+                for view in views {
+                    diff(old, new, &row_path(&view.wire, index), &mut self.changes);
+                }
             }
         }
         if let Some((state, changes)) = self.charges.get() {
@@ -728,7 +761,7 @@ impl TraceState {
         }
     }
 
-    fn replace(&mut self, path: &Path, value: &Value, edits: &mut Vec<(Path, Vec<Json>)>) {
+    fn replace(&mut self, path: &Path, value: &Value, edits: &mut changes::Edits) {
         if path.len() > 1 && self.journals.contains_key(&path[0]) {
             let index = self.wire_path(path)[1].parse().expect("collection row");
             self.mark_row(&path[0], index, false);
@@ -782,9 +815,7 @@ impl TraceState {
                 }
             }
             if self.previous_hash.is_some() {
-                let mut group = Vec::new();
-                diff(old.as_ref(), Some(current), &view.wire, &mut group);
-                edits.push((view.wire, group));
+                edits.record(self.shared_changes, view.wire, old.as_ref(), current);
             }
         }
         if let Some((mut state, changes)) = self.charges.get() {

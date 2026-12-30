@@ -219,8 +219,44 @@ Vision, complex and reasoning event payloads, measured as compact JSON. If excee
 recording stops with warning `TRACE-BUDGET-001` in `trace_diagnostics`; execution
 continues. Outer CLI/result envelopes may repeat those payloads and are not
 included in the budget. The native request accepts these settings in
-`context.trace` (`mode`, `state_hash`, `checkpoint_interval`, `max_bytes`). An explicit mode
+`context.trace` (`mode`, `state_hash`, `checkpoint_interval`, `checkpoint_format`,
+`change_format`, `max_bytes`). An explicit mode
 takes precedence over the legacy `enabled` flag.
+
+### Share changes across aliases
+
+```sh
+./reason run program.rsn --trace=delta --trace-change-format shared \
+  --trace-checkpoint-format row-delta --json
+```
+
+Use `--trace-change-format shared` when one write is visible through
+many aliases. Delta and sampled traces support it with any checkpoint
+format. The native setting is `context.trace.change_format`. The default
+`expanded` emits the usual `changes` array. With sharing enabled, events
+without repeated paths still use `changes`. Events containing alias groups
+use `shared_changes` with schema `reasonscript-state-changes/1.0`.
+
+Read `shared_changes.groups` in order. An entry can be a normal absolute
+edit or a group like this one.
+
+```json
+{"paths":["/a","/b"],"edits":[{"operation":"remove","path":"/0","old":7,"new":null}]}
+```
+
+For each prefix in order, apply all edits in order. Concatenate the prefix
+and relative JSON Pointer directly, keeping existing escapes. An empty
+suffix targets the prefix itself. A group with `"paths":"previous"` uses
+the most recent explicit list in this event. Never carry paths into the
+next event. Changes remain independent of checkpoint history and sampling.
+
+Python readers can call `expand_state_changes(event)` from
+`frontend.computation_ir.rust_bridge` for a detached list of absolute edits.
+The default limits are 1,000,000 edits and 104,857,600 compact UTF-8 JSON
+bytes per expanded list. Adjust `max_changes` and `max_bytes` for larger
+trusted events. `iter_resolved_state_events` also expands shared changes,
+using `max_changes` and `max_change_bytes`. Raw JSONL readers preserve the
+wire format. Trace budgets count the selected representation.
 
 ### Keyed state hashes
 
@@ -817,6 +853,9 @@ It also saves the per-frame collection fingerprints and packs repeated
 inline event fields. Use a version 4 reader for these files.
 Row-delta traces require a `reasonscript-checkpoint/5.0` reader. These
 saves preserve pending row edits in each frame, including suspended callers.
+Selecting shared changes with any checkpoint format takes precedence
+and requires a `reasonscript-checkpoint/6.0` reader. Version 6 preserves
+pending edit groups across pauses within an event.
 Keep the same trace settings on resume and throughout an
 incremental chain.
 On a private native `--serve` pipe, omit `after_steps` and send a single

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add `--trace-change-format shared` for delta and sampled traces. Store
+  repeated edits once per write across aliases. Version 6 execution saves
+  preserve pending groups. Python readers can use `expand_state_changes`
+  or `iter_resolved_state_events` to recover absolute edits.
+
 - Add `--trace-checkpoint-format row-delta` to persist partial map and
   set edits across state checkpoints. Version 5 execution saves retain
   pending row edits. The Python stream reader resolves row patches.

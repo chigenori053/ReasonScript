@@ -3,7 +3,34 @@
   "$id": "https://reasonscript.dev/schemas/state_delta_trace.schema.json",
   "title": "ReasonScript State Delta Trace Event 1.0",
   "type": "object",
-  "required": ["event_id", "parent_event_id", "frame_id", "step_id", "previous_state_hash", "changes", "resulting_state_hash"],
+  "required": ["event_id", "parent_event_id", "frame_id", "step_id", "previous_state_hash", "resulting_state_hash"],
+  "oneOf": [{"required": ["changes"]}, {"required": ["shared_changes"]}],
+  "$defs": {
+    "edit": {
+      "type": "object",
+      "required": ["operation", "path", "old", "new"],
+      "properties": {
+        "operation": {"enum": ["add", "remove", "replace"]},
+        "path": {"type": "string", "pattern": "^(?:/(?:[^~/]|~[01])*)*$"},
+        "old": {},
+        "new": {}
+      },
+      "additionalProperties": false
+    },
+    "absolute": {
+      "allOf": [{"$ref": "#/$defs/edit"}, {"properties": {"path": {"minLength": 1}}}]
+    },
+    "group": {
+      "type": "object",
+      "required": ["paths", "edits"],
+      "properties": {
+        "paths": {"oneOf": [{"const": "previous"}, {"type": "array", "minItems": 2, "uniqueItems": true,
+                  "items": {"type": "string", "pattern": "^(?:/(?:[^~/]|~[01])*)+$"}}]},
+        "edits": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/edit"}}
+      },
+      "additionalProperties": false
+    }
+  },
   "properties": {
     "event_id": {"type": "integer", "minimum": 1},
     "parent_event_id": {"type": ["integer", "null"], "minimum": 1},
@@ -76,19 +103,19 @@
       ],
       "additionalProperties": false
     },
-    "changes": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["operation", "path", "old", "new"],
-        "properties": {
-          "operation": {"enum": ["add", "remove", "replace"]},
-          "path": {"type": "string", "pattern": "^/"},
-          "old": {},
-          "new": {}
-        },
-        "additionalProperties": false
-      }
+    "changes": {"type": "array", "items": {"$ref": "#/$defs/absolute"}},
+    "shared_changes": {
+      "type": "object",
+      "required": ["schema", "groups"],
+      "properties": {
+        "schema": {"const": "reasonscript-state-changes/1.0"},
+        "groups": {
+          "type": "array",
+          "contains": {"$ref": "#/$defs/group"},
+          "items": {"oneOf": [{"$ref": "#/$defs/absolute"}, {"$ref": "#/$defs/group"}]}
+        }
+      },
+      "additionalProperties": false
     }
   },
   "not": {"required": ["checkpoint", "shared_checkpoint"]},

@@ -36,7 +36,7 @@
           "type": "object",
           "required": ["schema", "path", "steps", "bytes"],
           "properties": {
-            "schema": {"enum": ["reasonscript-checkpoint/1.0", "reasonscript-checkpoint/2.0", "reasonscript-checkpoint/3.0", "reasonscript-checkpoint/4.0", "reasonscript-checkpoint/5.0"]},
+            "schema": {"enum": ["reasonscript-checkpoint/1.0", "reasonscript-checkpoint/2.0", "reasonscript-checkpoint/3.0", "reasonscript-checkpoint/4.0", "reasonscript-checkpoint/5.0", "reasonscript-checkpoint/6.0"]},
             "frames": {"type": "integer", "minimum": 1},
             "parent": {"type": "string", "minLength": 1},
             "generation": {"type": "integer", "minimum": 0, "maximum": 32},

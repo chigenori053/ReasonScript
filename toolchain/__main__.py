@@ -106,7 +106,7 @@ def _dispatch(args: list[str]) -> int:
         choices = {"--trace-scope": ("events", "all"), "--trace-graph": ("memory", "disk")}
         trace_options = (*choices, "--trace-max-file-bytes", "--trace-max-graph-bytes")
         ck_flags = ("--checkpoint-output", "--pause-after-steps", "--resume")
-        split_options = (*ck_flags, *trace_options, "--trace-state-hash", "--trace-checkpoint-format", "--limit", "--max-execution-ms", "--trace-output")
+        split_options = (*ck_flags, *trace_options, "--trace-state-hash", "--trace-change-format", "--trace-checkpoint-format", "--limit", "--max-execution-ms", "--trace-output")
         args = [part for arg in args for part in (
             arg.split("=", 1) if arg.partition("=")[0] in split_options else [arg]
         )]
@@ -127,6 +127,7 @@ def _dispatch(args: list[str]) -> int:
                 print("--checkpoint-output requires --pause-after-steps N (positive integer)", file=sys.stderr)
                 return 2
         for flag, values in (("--trace-state-hash", ("positional", "keyed")),
+                             ("--trace-change-format", ("expanded", "shared")),
                              ("--trace-checkpoint-format", ("dense", "shared", "incremental", "row-delta"))):
             if flag in args and (args.count(flag) != 1 or _option_arg(args, flag) not in values
                                  or _trace_config_mode(args) not in ("delta", "sampled")):
@@ -455,6 +456,7 @@ def _command_usage(command: str) -> None:
         print("  --trace-output PATH  Stream VM events to a new JSON Lines file (--allow-write)")
         print("  --trace-scope all    Also record Reason Units, Evidence and native causal analysis")
         print("  --trace-max-file-bytes N  Limit the entire JSON Lines file")
+        print("  --trace-change-format expanded|shared   Share repeated edits across aliases")
         print("  --trace-checkpoint-format dense|shared|incremental|row-delta   Choose state checkpoint storage")
         print("  --trace-state-hash keyed   Track collection order by key in delta or sampled mode")
         print("  --trace-graph disk   Use a temporary causal graph with --trace-scope all")
@@ -527,6 +529,8 @@ def _trace_config_mode(args: list[str]) -> str:
 def _trace_config(args: list[str]) -> dict:
     output = _option_arg(args, "--trace-output")
     config = {"mode": _trace_config_mode(args)}
+    if change_format := _option_arg(args, "--trace-change-format"):
+        config["change_format"] = change_format
     if checkpoint_format := _option_arg(args, "--trace-checkpoint-format"):
         config["checkpoint_format"] = checkpoint_format
     if state_hash := _option_arg(args, "--trace-state-hash"):
@@ -548,7 +552,7 @@ _SOURCE_OPTIONS = {
     "--compiler-mode", "--diagnostic-format", "--entry", "--inputs", "--out",
     "--checkpoint-output", "--pause-after-steps", "--resume",
     "--package", "--result-output", "--limit", "--max-execution-ms", "--trace-checkpoint-interval", "--trace-max-bytes", "--trace-output",
-    "--trace-checkpoint-format", "--trace-state-hash", "--trace-scope", "--trace-max-file-bytes", "--trace-graph", "--trace-max-graph-bytes",
+    "--trace-change-format", "--trace-checkpoint-format", "--trace-state-hash", "--trace-scope", "--trace-max-file-bytes", "--trace-graph", "--trace-max-graph-bytes",
 }
 
 
