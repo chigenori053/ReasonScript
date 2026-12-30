@@ -34,7 +34,9 @@ pub use console_dispatch::ConsoleEvent;
 pub use ir::{decode, Program, SCHEMA};
 pub use reasonscript_tensor_core::{NumericMode, TensorPolicy};
 pub use value::{from_json, to_json, Value};
-pub use vm::{RuntimeError, Vm, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_LOOP_ITERATIONS};
+pub use vm::{
+    CancellationToken, RuntimeError, Vm, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_LOOP_ITERATIONS,
+};
 
 #[cfg(feature = "gpu")]
 mod gpu;

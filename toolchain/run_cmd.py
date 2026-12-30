@@ -23,9 +23,11 @@ def run(
     filesystem_read: bool = False,
     filesystem_write: bool = False,
     auto_build: bool = False,
+    checkpoint: dict | None = None,
     trace_config: dict | None = None,
     frozen: bool = False,
     inputs_path: str | None = None,
+    max_execution_ms: int | None = None,
 ) -> int:
     try:
         workspace = PackageGraphService().discover(project_root)
@@ -50,8 +52,9 @@ def run(
             filesystem_read=filesystem_read,
             filesystem_write=filesystem_write,
             auto_build=auto_build,
+            **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             trace_config=trace_config,
-            frozen=frozen, inputs_path=inputs_path,
+            frozen=frozen, inputs_path=inputs_path, max_execution_ms=max_execution_ms,
             dependency_roots=workspace.graph.dependency_roots(node.name),
         )
 
@@ -66,8 +69,9 @@ def run(
         filesystem_read=filesystem_read,
         filesystem_write=filesystem_write,
         auto_build=auto_build,
+        **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         trace_config=trace_config,
-        frozen=frozen, inputs_path=inputs_path,
+        frozen=frozen, inputs_path=inputs_path, max_execution_ms=max_execution_ms,
     )
 
 
@@ -80,9 +84,11 @@ def _run_package(
     filesystem_read: bool = False,
     filesystem_write: bool = False,
     auto_build: bool = False,
+    checkpoint: dict | None = None,
     trace_config: dict | None = None,
     frozen: bool = False,
     inputs_path: str | None = None,
+    max_execution_ms: int | None = None,
     dependency_roots: tuple[Path, ...] = (),
 ) -> int:
     try:
@@ -171,15 +177,26 @@ def _run_package(
             **({"entry": entry, "inputs": inputs} if inputs is not None else {}),
             include_trace=include_trace,
             max_call_depth=manifest.max_call_depth,
+            **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             trace_config=trace_config,
             max_loop_iterations=manifest.max_loop_iterations,
             max_input_elements=manifest.max_input_elements,
             max_input_bytes=manifest.max_input_bytes,
+            max_execution_ms=min(
+                (ms for ms in (max_execution_ms, manifest.max_execution_ms) if ms is not None),
+                default=None,
+            ),
+            max_managed_bytes=manifest.max_managed_bytes,
+            max_vm_instructions=manifest.max_vm_instructions,
+            max_output_bytes=manifest.max_output_bytes,
         )
     except RustDispatchError as error:
         print(json.dumps({"status": "failure", "diagnostics": [error.to_diagnostic()]}, indent=2))
         return 2
 
+    if runtime_result.get("status") == "paused":
+        print(json.dumps({"status": "paused", "goal_reached": False, "runtime_result": runtime_result}))
+        return 0
     calculations = runtime_result["calculations"]
     selected_entry_name: str | None = None
     if inputs is not None:

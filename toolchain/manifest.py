@@ -24,13 +24,24 @@ KNOWN_SECTIONS = {
     "capabilities",
 }
 
+RUNTIME_LIMITS = {
+    "max_call_depth": 128,
+    "max_loop_iterations": 2**63 - 1,
+    "max_execution_ms": 2**63 - 1,
+    "max_managed_bytes": 2**63 - 1,
+    "max_vm_instructions": 2**63 - 1,
+    "max_output_bytes": 2**63 - 1,
+    "max_input_elements": 10_000_000,
+    "max_input_bytes": 1_073_741_824,
+}
+
 KNOWN_SECTION_KEYS = {
     "package": {"name", "version", "identifier"},
     "project": {"name", "version", "reason_version"},
     "source": {"entry"},
     "artifacts": {"directory"},
     "compiler": {"language_core", "platform"},
-    "runtime": {"backend", "max_call_depth", "max_loop_iterations", "max_input_elements", "max_input_bytes"},
+    "runtime": {"backend", *RUNTIME_LIMITS},
 }
 
 
@@ -65,6 +76,11 @@ class Manifest:
     source_entry: str | None = None
     artifacts_directory: str = "artifacts"
     capabilities: dict[str, object] = field(default_factory=dict)
+
+    max_execution_ms: int | None = None
+    max_managed_bytes: int | None = None
+    max_vm_instructions: int | None = None
+    max_output_bytes: int | None = None
 
     @staticmethod
     def load(project_root: Path) -> Manifest:
@@ -195,7 +211,7 @@ class Manifest:
                 f"Unknown runtime backend '{backend}'. "
                 f"Supported: {', '.join(sorted(SUPPORTED_BACKENDS))}"
             )
-        for limit_key in ("max_call_depth", "max_loop_iterations", "max_input_elements", "max_input_bytes"):
+        for limit_key, ceiling in RUNTIME_LIMITS.items():
             limit_value = runtime.get(limit_key)
             if limit_value is not None and (
                 isinstance(limit_value, bool)
@@ -204,9 +220,8 @@ class Manifest:
             ):
                 raise ManifestError(f"runtime.{limit_key} must be a positive integer")
 
-        for key, ceiling in (("max_input_elements", 10_000_000), ("max_input_bytes", 1_073_741_824)):
-            if runtime.get(key, 1) > ceiling:
-                raise ManifestError(f"runtime.{key} must be <= {ceiling}")
+            if limit_value is not None and limit_value > ceiling:
+                raise ManifestError(f"runtime.{limit_key} must be <= {ceiling}")
 
         # Validate [dependencies] & [capabilities]
         dependencies = data.get("dependencies", {})
@@ -226,6 +241,10 @@ class Manifest:
             max_loop_iterations=runtime.get("max_loop_iterations"),
             max_input_elements=runtime.get("max_input_elements"),
             max_input_bytes=runtime.get("max_input_bytes"),
+            max_execution_ms=runtime.get("max_execution_ms"),
+            max_managed_bytes=runtime.get("max_managed_bytes"),
+            max_vm_instructions=runtime.get("max_vm_instructions"),
+            max_output_bytes=runtime.get("max_output_bytes"),
             dependencies=dict(dependencies),
             identifier=pkg_identifier,
             project_name=proj_name,

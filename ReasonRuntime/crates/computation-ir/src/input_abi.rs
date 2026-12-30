@@ -62,14 +62,18 @@ fn admit(
     structs: &Json,
     depth: usize,
     remaining: &mut usize,
+    control: &crate::vm::ExecutionControl,
 ) -> Result<(), RuntimeError> {
     if depth > 64 || *remaining == 0 {
         return Err(error("input nesting or element budget exceeded"));
     }
     *remaining -= 1;
+    if *remaining % 256 == 0 {
+        control.check()?;
+    }
     if let Some(inner) = ty.get("optional") {
         if !value.is_null() {
-            admit(value, inner, structs, depth + 1, remaining)?;
+            admit(value, inner, structs, depth + 1, remaining, control)?;
         }
     } else if let Some(items) = value.as_array() {
         if let Some(element) = ty.get("array") {
@@ -77,11 +81,11 @@ fn admit(
                 return Err(error("input element budget exceeded"));
             }
             for item in items {
-                admit(item, element, structs, depth + 1, remaining)?;
+                admit(item, element, structs, depth + 1, remaining, control)?;
             }
         } else if let Some(types) = ty.get("tuple").and_then(Json::as_array) {
             for (item, element) in items.iter().zip(types) {
-                admit(item, element, structs, depth + 1, remaining)?;
+                admit(item, element, structs, depth + 1, remaining, control)?;
             }
         }
     } else if let (Some(object), Some(name)) =
@@ -90,7 +94,7 @@ fn admit(
         if let Some(fields) = structs.get(name).and_then(|s| s["fields"].as_object()) {
             for (key, element) in fields {
                 if let Some(item) = object.get(key) {
-                    admit(item, element, structs, depth + 1, remaining)?;
+                    admit(item, element, structs, depth + 1, remaining, control)?;
                 }
             }
         }
@@ -115,6 +119,24 @@ pub fn arguments_with_limits(
     entry: &str,
     input: &Json,
     limits: InputLimits,
+) -> Result<(String, HashMap<String, Value>), RuntimeError> {
+    arguments_with_budget(
+        program,
+        entry,
+        input,
+        limits,
+        None,
+        &crate::vm::ExecutionControl::default(),
+    )
+}
+
+pub(crate) fn arguments_with_budget(
+    program: &Program,
+    entry: &str,
+    input: &Json,
+    limits: InputLimits,
+    memory_limit: Option<u64>,
+    control: &crate::vm::ExecutionControl,
 ) -> Result<(String, HashMap<String, Value>), RuntimeError> {
     limits.validate()?;
     let abi = program
@@ -156,14 +178,29 @@ pub fn arguments_with_limits(
     }
     let mut admission = limits.max_elements;
     for (name, ty) in params {
-        admit(&values[name], ty, &abi["structs"], 0, &mut admission)?;
+        admit(
+            &values[name],
+            ty,
+            &abi["structs"],
+            0,
+            &mut admission,
+            control,
+        )?;
+    }
+    // Every admitted node needs at least one slot. Reject large inputs
+    // before constructing any typed values; the VM checks full payloads.
+    if let Some(limit) = memory_limit {
+        let nodes = (limits.max_elements - admission) as u64;
+        if nodes.saturating_mul(crate::vm::managed_memory::SLOT) > limit {
+            return Err(crate::vm::managed_memory::exceeded(limit));
+        }
     }
     let mut budget = limits.max_elements;
     let mut result = HashMap::new();
     for (name, ty) in params {
         result.insert(
             name.clone(),
-            decode(&values[name], ty, &abi["structs"], 0, &mut budget)?,
+            decode(&values[name], ty, &abi["structs"], 0, &mut budget, control)?,
         );
     }
     Ok((id.clone(), result))
@@ -175,11 +212,15 @@ fn decode(
     structs: &Json,
     depth: usize,
     budget: &mut usize,
+    control: &crate::vm::ExecutionControl,
 ) -> Result<Value, RuntimeError> {
     if depth > 64 || *budget == 0 {
         return Err(error("input nesting or element budget exceeded"));
     }
     *budget -= 1;
+    if *budget % 256 == 0 {
+        control.check()?;
+    }
     match ty.as_str() {
         Some("Int") => {
             return value
@@ -216,7 +257,7 @@ fn decode(
         }
         let items = items
             .iter()
-            .map(|v| decode(v, element, structs, depth + 1, budget))
+            .map(|v| decode(v, element, structs, depth + 1, budget, control))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Value::Array(Rc::new(RefCell::new(items))));
     }
@@ -228,7 +269,7 @@ fn decode(
         let items = items
             .iter()
             .zip(types)
-            .map(|(v, t)| decode(v, t, structs, depth + 1, budget))
+            .map(|(v, t)| decode(v, t, structs, depth + 1, budget, control))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Value::Array(Rc::new(RefCell::new(items))));
     }
@@ -242,6 +283,7 @@ fn decode(
                 structs,
                 depth + 1,
                 budget,
+                control,
             )?))))
         };
     }
@@ -263,7 +305,7 @@ fn decode(
             .map(|(k, t)| {
                 Ok((
                     k.clone(),
-                    decode(&object[k], t, structs, depth + 1, budget)?,
+                    decode(&object[k], t, structs, depth + 1, budget, control)?,
                 ))
             })
             .collect::<Result<HashMap<_, _>, RuntimeError>>()?;

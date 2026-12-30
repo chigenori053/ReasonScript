@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reasonscript.dev/schemas/runtime_pause.schema.json",
+  "title": "ReasonScript resident runtime pause signal",
+  "type": "object",
+  "required": ["schema", "request_id"],
+  "properties": {
+    "schema": {"const": "reasonscript-runtime-pause/1.0"},
+    "request_id": {"type": "string", "minLength": 1}
+  },
+  "additionalProperties": false
+}

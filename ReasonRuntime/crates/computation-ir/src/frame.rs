@@ -219,6 +219,10 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn storage_bytes(&self) -> u64 {
+        (self.slots.len() + self.extra.len()) as u64 * crate::vm::managed_memory::SLOT
+    }
+
     pub(crate) fn new(layout: Rc<SlotLayout>) -> Self {
         Frame {
             slots: vec![None; layout.names.len()],

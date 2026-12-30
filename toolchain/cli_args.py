@@ -22,3 +22,13 @@ def positional_args(args: list[str], value_options: Collection[str], *, flag_pre
 def path_arg(args: list[str], default: Path, *, value_options=("--out",)) -> Path:
     value = next(positional_args(args, value_options), None)
     return default if value is None else Path(value)
+
+
+def execution_ms(value: str) -> int:
+    from toolchain.manifest import RUNTIME_LIMITS
+
+    if value.isascii() and value.isdecimal() and len(value) <= 19:
+        milliseconds = int(value)
+        if 1 <= milliseconds <= RUNTIME_LIMITS["max_execution_ms"]:
+            return milliseconds
+    raise ValueError("--max-execution-ms requires a positive integer up to 2^63-1")

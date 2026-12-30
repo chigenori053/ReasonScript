@@ -87,10 +87,17 @@ def run_ir(
     filesystem_write: bool = True,
     backend: str = "RuntimeReal",
     trace_enabled: bool = False,
+    checkpoint: dict[str, Any] | None = None,
     trace_config: dict[str, Any] | None = None,
     semantic_events: bool = True,
     reason_units: str = "off",
     executable_reason_units: str = "off",
+    causal_observation_source: str | None = None,
+    causal_evaluation: str | None = None,
+    max_causal_depth: int | None = None,
+    max_counterfactual_runs: int | None = None,
+    causal_observations: list[dict[str, Any]] | None = None,
+    state_causality: str | None = None,
     benchmark_metrics: bool = False,
     limits: dict[str, int] | None = None,
     entry: str | None = None,
@@ -127,6 +134,17 @@ def run_ir(
             "backend": backend,
         },
     }
+    if checkpoint is not None:
+        request["operation"] = "execute_checkpoint"
+        request["context"]["checkpoint"] = checkpoint
+    for name, value in (("causal_observation_source", causal_observation_source),
+                        ("causal_evaluation", causal_evaluation),
+                        ("max_causal_depth", max_causal_depth),
+                        ("max_counterfactual_runs", max_counterfactual_runs),
+                        ("causal_observations", causal_observations),
+                        ("state_causality", state_causality)):
+        if value is not None:
+            request["context"][name] = value
     if entry is not None or inputs is not None:
         request.update(entry=entry, inputs=inputs)
     if worker is not None:
@@ -143,6 +161,18 @@ def run_ir(
         payload = json.loads(completed.stdout)
     console_output = payload.get("console_output") or payload.get("metadata", {}).get("console_output") or []
     if payload.get("ok"):
+        if "checkpoint" in payload["metadata"]:
+            return RustRunResult(True, None, None, None, payload["metadata"])
+        if trace_config and trace_config.get("scope") == "all":
+            info = payload.get("metadata", {}).get("trace_file", {})
+            if trace_config.get("graph") == "disk" and info.get("graph", {}).get("storage") != "disk":
+                return RustRunResult(False, None, "RTH-TRACE-002", "native host did not confirm disk graph")
+            if info.get("schema") != "reasonscript-trace-jsonl/2.0":
+                return RustRunResult(False, None, "RTH-TRACE-002",
+                                     "native host did not confirm extended trace output")
+        if trace_config and "output" in trace_config and "trace_file" not in payload.get("metadata", {}):
+            return RustRunResult(False, None, "RTH-TRACE-002",
+                                 "native host did not confirm external trace output")
         return RustRunResult(
             True, payload["calculation_results"], None, None, payload.get("metadata"), None, console_output
         )
@@ -157,3 +187,100 @@ def run_ir(
         diagnostic,
         console_output,
     )
+
+
+def inflate_trace_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Return an independent legacy view of native compact or legacy metadata."""
+    from copy import deepcopy
+
+    result = deepcopy(metadata)
+    storage = result.pop("trace_storage", None)
+    if storage is None:
+        return result
+    categories = ["loop_trace", "tensor_trace", "vision_trace", "reasoning_trace", "complex_trace"]
+    if (storage["schema"] != "reasonscript-trace-storage/1.0"
+            or storage["categories"] != categories):
+        raise ValueError("unsupported trace storage")
+
+    def resolve(index):
+        values = storage["values"]
+        if type(index) is not int or not 0 <= index < len(values):
+            raise ValueError("invalid trace value index")
+        return deepcopy(values[index])
+
+    events = result["reasoning_trace"]
+    previous = -1
+    for pos in storage["semantic_indices"]:
+        if type(pos) is not int or not previous < pos < len(events):
+            raise ValueError("invalid semantic event position")
+        previous = pos
+        events[pos]["evidence"] = resolve(events[pos]["evidence"])
+    for section in ("reason_structure_trace", "reason_unit_trace"):
+        for row in result[section]["evidence"]:
+            row["value"] = resolve(row["value"])
+    for unit in result["reason_unit_trace"]["reason_units"]:
+        if unit["output"] is not None:
+            unit["output"] = resolve(unit["output"])
+    result["trace"] = [deepcopy(event) for name in categories for event in result[name]]
+    return result
+
+
+_TRACE_EVENTS = ("loop_trace", "tensor_trace", "vision_trace", "reasoning_trace", "complex_trace")
+_REASON_RECORDS = (
+    "reason_structure_trace.reason_units", "reason_structure_trace.evidence",
+    "reason_structure_trace.execution_states", "reason_structure_trace.execution_bindings",
+    "reason_structure_trace.execution_relations", "reason_unit_trace.reason_units",
+    "reason_unit_trace.evidence", "reason_unit_trace.relations", "causal_bridge.observations",
+    "causal_trace.relations", "causal_trace.counterfactuals", "state_causality.transitions",
+    "state_causality.relations",
+)
+
+
+def iter_trace_file(path: Path, descriptor: dict[str, Any]):
+    """Yield external events in emission order. Exhaust the iterator to verify integrity."""
+    import hashlib
+
+    categories = _TRACE_EVENTS
+    if descriptor["schema"] == "reasonscript-trace-jsonl/2.0":
+        categories += _REASON_RECORDS
+    elif descriptor["schema"] != "reasonscript-trace-jsonl/1.0":
+        raise ValueError("unsupported trace file")
+    digest = hashlib.sha256()
+    count = size = 0
+    with path.open("rb") as stream:
+        for count, line in enumerate(stream, 1):
+            size += len(line)
+            digest.update(line)
+            record = json.loads(line)
+            if (not line.endswith(b"\n") or not isinstance(record, dict)
+                    or type(record.get("sequence")) is not int or record["sequence"] != count
+                    or record.get("category") not in categories
+                    or not isinstance(record.get("event"), dict)):
+                raise ValueError(f"invalid trace record at line {count}")
+            yield record
+    if (count, size, digest.hexdigest()) != (descriptor["events"], descriptor["bytes"], descriptor["sha256"]):
+        raise ValueError("trace file integrity mismatch")
+
+
+def restore_trace_file(path: Path, metadata: dict[str, Any]) -> dict[str, Any]:
+    """Materialize a legacy metadata view. Use iter_trace_file for bounded reads."""
+    restored = inflate_trace_metadata(metadata)
+    info = restored.pop("trace_file")
+    for row in iter_trace_file(path, info):
+        category = row["category"]
+        if category in _TRACE_EVENTS:
+            restored[category].append(row["event"])
+        else:
+            section, field = category.split(".")
+            restored[section][field].append(row["event"])
+    if info["schema"] == "reasonscript-trace-jsonl/2.0":
+        structure = restored["reason_structure_trace"]
+        units = structure["reason_units"]
+        if structure["mode"] in ("rus", "rus_with_state") and len(units) >= 2:
+            structure["reason_structures"] = [{
+                "id": "rus:reasoning:structure",
+                "unit_refs": [unit["id"] for unit in units],
+                "relation_refs": [],
+            }]
+    restored["trace"] = [event for key in _TRACE_EVENTS for event in restored[key]]
+    return restored

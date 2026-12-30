@@ -10,6 +10,7 @@
     "ok": {"type": "boolean"},
     "execution_mode": {"const": "rust"},
     "calculation_results": {"type": ["object", "null"]},
+    "console_output": {"type": "array"},
     "diagnostics": {
       "type": "array",
       "items": {
@@ -26,6 +27,55 @@
     },
     "metadata": {
       "type": "object",
+      "properties": {
+        "checkpoint": {
+          "type": "object",
+          "required": ["schema", "path", "steps", "bytes"],
+          "properties": {
+            "schema": {"enum": ["reasonscript-checkpoint/1.0", "reasonscript-checkpoint/2.0"]},
+            "frames": {"type": "integer", "minimum": 1},
+            "parent": {"type": "string", "minLength": 1},
+            "generation": {"type": "integer", "minimum": 0, "maximum": 32},
+            "path": {"type": "string", "minLength": 1},
+            "steps": {"type": "integer", "minimum": 0},
+            "bytes": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        },
+        "trace_file": {
+          "type": "object",
+          "required": ["schema", "path", "events", "bytes", "sha256"],
+          "properties": {
+            "schema": {"enum": ["reasonscript-trace-jsonl/1.0", "reasonscript-trace-jsonl/2.0"]},
+            "path": {"type": "string", "minLength": 1},
+            "events": {"type": "integer", "minimum": 0},
+            "bytes": {"type": "integer", "minimum": 0},
+            "graph": {
+              "type": "object",
+              "required": ["storage", "bytes", "cache_bytes"],
+              "properties": {
+                "storage": {"const": "disk"},
+                "bytes": {"type": "integer", "minimum": 0},
+                "cache_bytes": {"type": "integer", "minimum": 0}
+              },
+              "additionalProperties": false
+            },
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          },
+          "additionalProperties": false
+        },
+        "trace_storage": {
+          "type": "object",
+          "required": ["schema", "categories", "values", "semantic_indices"],
+          "properties": {
+            "schema": {"const": "reasonscript-trace-storage/1.0"},
+            "categories": {"const": ["loop_trace", "tensor_trace", "vision_trace", "reasoning_trace", "complex_trace"]},
+            "values": {"type": "array"},
+            "semantic_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+          },
+          "additionalProperties": false
+        }
+      },
       "required": ["host_profile", "trace", "tensor_metadata", "reason_object_metadata"]
     }
   },

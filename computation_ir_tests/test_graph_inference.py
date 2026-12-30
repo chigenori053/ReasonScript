@@ -206,3 +206,11 @@ def test_shared_evidence_id_does_not_scan_all_units(ir):
     r = infer(ir, units)
     assert r["admitted"] and r["status"] == "VERIFIED"
     assert r["proof_path"] == ["start", "goal"]
+
+
+def test_unknown_with_and_without_resource_exhaustion(ir):
+    inputs = request([], goal=0)
+    unknown = execute(ir, inputs)
+    assert unknown["status"] == "UNKNOWN" and not unknown["resource_limit"]
+    limited = execute(ir, dict(inputs, work_budget=1))
+    assert limited["resource_limit"] and not limited["admitted"]

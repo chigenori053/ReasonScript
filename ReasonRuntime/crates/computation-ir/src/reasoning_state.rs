@@ -281,6 +281,10 @@ pub struct RuntimeStateTransition {
 }
 
 impl RuntimeStateTransition {
+    pub(crate) fn managed_bytes(&self) -> u64 {
+        field_bytes(&self.before).saturating_add(field_bytes(&self.after))
+    }
+
     pub fn revision_after(&self) -> u64 {
         self.revision_before + 1
     }
@@ -507,7 +511,24 @@ impl Default for RuntimeReasoningState {
     }
 }
 
+fn field_bytes(fields: &[ReasonStateValue]) -> u64 {
+    fields.iter().fold(0u64, |sum, field| {
+        sum.saturating_add(match field {
+            ReasonStateValue::String(s) => s.len() as u64,
+            ReasonStateValue::Json(j) => crate::vm::managed_memory::encoded(j.as_ref()),
+            _ => 8,
+        })
+    })
+}
+
 impl RuntimeReasoningState {
+    pub(crate) fn managed_bytes(&self) -> u64 {
+        if self.mode == ReasoningStateMode::Off {
+            return 0;
+        }
+        field_bytes(&self.fields).saturating_add(field_bytes(&self.initial_fields))
+    }
+
     pub fn set_mode(&mut self, mode: ReasoningStateMode) {
         self.mode = mode;
     }

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reasonscript.dev/schemas/runtime_trace_record_v2.schema.json",
+  "title": "ReasonScript Trace JSON Lines Record 2.0",
+  "type": "object",
+  "required": ["sequence", "category", "event"],
+  "properties": {
+    "sequence": {"type": "integer", "minimum": 1},
+    "category": {"enum": [
+      "loop_trace", "tensor_trace", "vision_trace", "reasoning_trace", "complex_trace",
+      "reason_structure_trace.reason_units", "reason_structure_trace.evidence",
+      "reason_structure_trace.execution_states", "reason_structure_trace.execution_bindings",
+      "reason_structure_trace.execution_relations", "reason_unit_trace.reason_units",
+      "reason_unit_trace.evidence", "reason_unit_trace.relations", "causal_bridge.observations",
+      "causal_trace.relations", "causal_trace.counterfactuals",
+      "state_causality.transitions", "state_causality.relations"
+    ]},
+    "event": {"type": "object"}
+  },
+  "additionalProperties": false
+}

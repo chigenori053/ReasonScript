@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- Pause native VM calculations at any call depth with
+  `--checkpoint-output PATH --pause-after-steps N`. Resume a trusted
+  checkpoint with `--resume PATH`. The new `execute_checkpoint` operation
+  also supports a one-way pause signal on the native host pipe.
+  Version 2 preserves suspended expressions and recursive callers. Use
+  `--incremental` to share history and state blocks with a verified parent.
+  Compatible version 1 checkpoints remain readable.
+
+- Add opt-in disk-backed causal graphs for version 2 external traces.
+  Use `--trace-graph disk` with `--trace-scope all`. Dependency indexes
+  update as observations arrive. Set `--trace-max-graph-bytes` to cap
+  the request-local SQLite database. Memory mode remains the default.
+
+- Add opt-in version 2 JSON Lines traces for Reason Units, Evidence,
+  observations, state transitions, causal relations and counterfactuals.
+  Use `--trace-scope all` with `--trace-output`. Bound the complete file
+  with `--trace-max-file-bytes`. Python can verify or restore both versions.
+
+- Stream VM events to a new JSON Lines file with `--trace-output PATH`
+  and `--allow-write`, or native `context.trace.output`. Verify completed
+  files with the Python `iter_trace_file` reader. Inline output stays the default.
+
+- Retain sampled events once and share Evidence values within a native request.
+  Stream the existing trace format by default. Select `context.trace.format`
+  as `compact` for indexed output and use `inflate_trace_metadata` in Python
+  to restore the legacy view. Managed memory now accounts for shared storage.
+
+- Add cooperative VM cancellation via Rust tokens and resident control lines,
+  including `cancel` in `reason run --resident`. Set `max_execution_ms` or
+  `--max-execution-ms` for an optional per-invocation monotonic deadline.
+  Cancellation and deadline expiry report separate runtime diagnostics.
+
+- Execute function calls on an explicit VM stack. Add optional
+  `max_managed_bytes` for live VM storage, with peak byte and frame metrics.
+  Keep the public depth ceiling and the existing IR and runtime ABI.
+
+- Add optional request-wide VM instruction and success response byte limits
+  to native requests and project manifests. Reject invalid limits, including
+  call depths outside 1–128, before execution. Preserve existing IR and
+  runtime ABI versions and recognize console output in the result schema.
+
 ## [0.5.6.11] - 2026-12-28
 
 The standard macOS arm64 package keeps the existing frontend and CPU runtime.

@@ -154,6 +154,7 @@ impl StoredTensor {
 
 pub struct TensorStore {
     refs: HashMap<String, StoredTensor>,
+    managed_limit: Option<u64>,
     next_id: u64,
     pub autograd: Autograd,
     numeric_mode: NumericMode,
@@ -203,6 +204,7 @@ impl TensorStore {
         TensorStore {
             refs: HashMap::new(),
             next_id: 1,
+            managed_limit: None,
             autograd: Autograd::default(),
             numeric_mode: NumericMode::default(),
             policy: TensorPolicy::default(),
@@ -271,6 +273,21 @@ impl TensorStore {
     #[cfg(feature = "gpu")]
     pub fn handles_created(&self) -> u64 {
         self.next_id - 1
+    }
+
+    /// Recomputed by the VM before dispatch, excluding non-tensor storage.
+    pub fn set_managed_limit(&mut self, limit: Option<u64>) {
+        self.managed_limit = limit;
+    }
+
+    /// Logical tensor payloads, including handles retained by autograd.
+    pub fn managed_bytes(&self) -> u64 {
+        self.refs.values().fold(0u64, |sum, tensor| {
+            let bytes =
+                (product(&tensor.shape) as u64).saturating_mul(tensor.dtype.byte_width() as u64);
+            sum.saturating_add(bytes)
+                .saturating_add(24 + tensor.shape.len() as u64 * 8)
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -355,7 +372,22 @@ impl TensorStore {
 
     /// Check output policy before allocating an accelerator buffer.
     pub fn check_output_shape(&self, shape: &[usize], dtype: Dtype) -> Result<()> {
-        validate_shape(shape, dtype, &self.policy)
+        validate_shape(shape, dtype, &self.policy)?;
+        if let Some(limit) = self.managed_limit {
+            let bytes = (product(shape) as u64).saturating_mul(dtype.byte_width() as u64);
+            if self
+                .managed_bytes()
+                .saturating_add(bytes)
+                .saturating_add(24 + shape.len() as u64 * 8)
+                > limit
+            {
+                return Err(TensorCoreError::new(
+                    "RT-BUDGET-003",
+                    "Tensor exceeds remaining max_managed_bytes",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Result<&TensorData> {
@@ -389,7 +421,7 @@ impl TensorStore {
                 "maximum live Tensor count exceeded",
             ));
         }
-        validate_shape(&shape, dtype, &self.policy)?;
+        self.check_output_shape(&shape, dtype)?;
         if data.len() != product(&shape) {
             return Err(TensorCoreError::new(
                 "TSF-009",
@@ -576,7 +608,10 @@ fn validate_shape(shape: &[usize], dtype: Dtype, policy: &TensorPolicy) -> Resul
     {
         return Err(TensorCoreError::new("TSF-003", "invalid Tensor shape"));
     }
-    let size = product(shape);
+    let size = shape
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| TensorCoreError::new("TSF-003", "Tensor element count overflow"))?;
     if size > policy.max_elements
         || size.saturating_mul(dtype.byte_width()) > policy.max_tensor_bytes
     {

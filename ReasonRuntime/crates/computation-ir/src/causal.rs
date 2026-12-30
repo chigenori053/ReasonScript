@@ -1,3 +1,5 @@
+#[path = "disk_graph.rs"]
+pub(crate) mod disk_graph;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,22 +186,22 @@ pub fn evaluate(observations: &[CausalObservation], config: &CausalConfig) -> Ca
             }
             for source in producers.get(evidence.as_str()).into_iter().flatten() {
                 if *source != target.ru_id {
-                    candidates
+                    let candidate = candidates
                         .entry(((*source).to_owned(), target.ru_id.clone()))
-                        .or_default()
-                        .required
-                        .insert(evidence.clone());
+                        .or_default();
+                    candidate.required = true;
+                    candidate.evidence.insert(evidence.clone());
                 }
             }
         }
         for evidence in &target.blocked_by {
             for source in producers.get(evidence.as_str()).into_iter().flatten() {
                 if *source != target.ru_id {
-                    candidates
+                    let candidate = candidates
                         .entry(((*source).to_owned(), target.ru_id.clone()))
-                        .or_default()
-                        .blocked
-                        .insert(evidence.clone());
+                        .or_default();
+                    candidate.blocked = true;
+                    candidate.evidence.insert(evidence.clone());
                 }
             }
         }
@@ -217,92 +219,17 @@ pub fn evaluate(observations: &[CausalObservation], config: &CausalConfig) -> Ca
         relation_number += 1;
         let source = by_id[source_id.as_str()];
         let target = by_id[target_id.as_str()];
-        let conflict = !candidate.required.is_empty() && !candidate.blocked.is_empty();
-        let dependency = !candidate.required.is_empty();
-        metrics.causal_dependency_count += u64::from(dependency);
-        let mut necessity = None;
-        let mut counterfactual_ref = serde_json::Value::Null;
-        let mut counterfactual_success = target.success;
-        let mut budget_exhausted = false;
-
-        if config.mode.counterfactual() {
-            if metrics.counterfactual_run_count >= config.max_counterfactual_runs as u64 {
-                budget_exhausted = true;
-                if !diagnostics.contains(&"CAUSAL-BUDGET-001") {
-                    diagnostics.push("CAUSAL-BUDGET-001");
-                }
-            } else {
-                let counterfactual_started = Instant::now();
-                let suppressed: BTreeSet<&str> =
-                    source.produces.iter().map(String::as_str).collect();
-                counterfactual_success = succeeds_without(target, &suppressed, &producers);
-                let runtime_ns = counterfactual_started.elapsed().as_nanos() as u64;
-                metrics.counterfactual_run_count += 1;
-                metrics.counterfactual_runtime_ns += runtime_ns;
-                if counterfactual_success {
-                    metrics.counterfactual_success_count += 1;
-                } else {
-                    metrics.counterfactual_failure_count += 1;
-                }
-                necessity = dependency.then_some(target.success && !counterfactual_success);
-                let id = format!("counterfactual:{:08}", counterfactuals.len() + 1);
-                counterfactual_ref = serde_json::Value::String(id.clone());
-                counterfactuals.push(CounterfactualResult {
-                    id,
-                    source_ref: source_id.clone(),
-                    target_ref: target_id.clone(),
-                    suppressed_evidence_refs: source.produces.clone(),
-                    observed_success: target.success,
-                    counterfactual_success,
-                    runtime_ns,
-                });
-            }
-        }
-
-        let (kind, polarity, status) = if budget_exhausted {
-            ("DEPENDENCY", "POSITIVE", "INSUFFICIENT")
-        } else if conflict {
-            metrics.causal_conflict_count += 1;
-            ("DEPENDENCY", "POSITIVE", "CONFLICT")
-        } else if !candidate.blocked.is_empty() && !target.success && counterfactual_success {
-            metrics.causal_confirmed_count += 1;
-            ("PREVENTS", "NEGATIVE", "CONFIRMED")
-        } else if necessity == Some(true) {
-            metrics.causal_confirmed_count += 1;
-            ("CAUSES", "POSITIVE", "CONFIRMED")
-        } else if dependency && necessity == Some(false) {
-            metrics.causal_rejected_count += 1;
-            ("DEPENDENCY", "POSITIVE", "REJECTED")
-        } else if dependency {
-            ("DEPENDENCY", "POSITIVE", "SUPPORTED")
-        } else {
-            metrics.causal_rejected_count += 1;
-            ("TEMPORAL", "POSITIVE", "REJECTED")
-        };
-        let mut evidence_refs: Vec<_> = candidate
-            .required
-            .union(&candidate.blocked)
-            .cloned()
-            .collect();
-        evidence_refs.sort();
-        relations.push(CausalRelation {
-            id: format!("causal-relation:{relation_number:08}"),
-            source_ref: source_id.clone(),
-            target_ref: target_id.clone(),
-            relation_kind: kind,
-            evidence_refs: evidence_refs.clone(),
-            dependency: Some(dependency),
-            necessity,
-            sufficiency: None,
-            polarity,
-            modality: "ACTUAL",
-            status,
-            provenance: serde_json::json!({
-                "evidence_refs": evidence_refs,
-                "counterfactual_result_ref": counterfactual_ref,
-                "explanation_trace": explanation(source_id, target_id, kind, necessity),
-            }),
-        });
+        let (relation, probe) = evaluate_pair(
+            source,
+            target,
+            candidate,
+            config,
+            &mut metrics,
+            &mut diagnostics,
+            |key| producers.contains_key(key),
+        );
+        relations.push(relation);
+        counterfactuals.extend(probe);
     }
 
     add_temporal_only(observations, &mut relations, &mut relation_number);
@@ -342,17 +269,113 @@ pub fn evaluate(observations: &[CausalObservation], config: &CausalConfig) -> Ca
 
 #[derive(Default)]
 struct Candidate {
-    required: BTreeSet<String>,
-    blocked: BTreeSet<String>,
+    required: bool,
+    blocked: bool,
+    evidence: BTreeSet<String>,
+}
+
+// Both graph stores finalize pairs in lexical order. In particular, the
+// intervention budget and its IDs cannot depend on evidence arrival order.
+fn evaluate_pair(
+    source: &CausalObservation,
+    target: &CausalObservation,
+    candidate: &Candidate,
+    config: &CausalConfig,
+    metrics: &mut CausalMetrics,
+    diagnostics: &mut Vec<&'static str>,
+    available: impl Fn(&str) -> bool,
+) -> (CausalRelation, Option<CounterfactualResult>) {
+    let (source_id, target_id) = (&source.ru_id, &target.ru_id);
+    let mut counterfactual = None;
+    let conflict = candidate.required && candidate.blocked;
+    let dependency = candidate.required;
+    metrics.causal_dependency_count += u64::from(dependency);
+    let mut necessity = None;
+    let mut counterfactual_ref = serde_json::Value::Null;
+    let mut counterfactual_success = target.success;
+    let mut budget_exhausted = false;
+
+    if config.mode.counterfactual() {
+        if metrics.counterfactual_run_count >= config.max_counterfactual_runs as u64 {
+            budget_exhausted = true;
+            if !diagnostics.contains(&"CAUSAL-BUDGET-001") {
+                diagnostics.push("CAUSAL-BUDGET-001");
+            }
+        } else {
+            let counterfactual_started = Instant::now();
+            let suppressed: BTreeSet<&str> = source.produces.iter().map(String::as_str).collect();
+            counterfactual_success = succeeds_without(target, &suppressed, available);
+            let runtime_ns = counterfactual_started.elapsed().as_nanos() as u64;
+            metrics.counterfactual_run_count += 1;
+            metrics.counterfactual_runtime_ns += runtime_ns;
+            if counterfactual_success {
+                metrics.counterfactual_success_count += 1;
+            } else {
+                metrics.counterfactual_failure_count += 1;
+            }
+            necessity = dependency.then_some(target.success && !counterfactual_success);
+            let id = format!("counterfactual:{:08}", metrics.counterfactual_run_count);
+            counterfactual_ref = serde_json::Value::String(id.clone());
+            counterfactual = Some(CounterfactualResult {
+                id,
+                source_ref: source_id.clone(),
+                target_ref: target_id.clone(),
+                suppressed_evidence_refs: source.produces.clone(),
+                observed_success: target.success,
+                counterfactual_success,
+                runtime_ns,
+            });
+        }
+    }
+
+    let (kind, polarity, status) = if budget_exhausted {
+        ("DEPENDENCY", "POSITIVE", "INSUFFICIENT")
+    } else if conflict {
+        metrics.causal_conflict_count += 1;
+        ("DEPENDENCY", "POSITIVE", "CONFLICT")
+    } else if candidate.blocked && !target.success && counterfactual_success {
+        metrics.causal_confirmed_count += 1;
+        ("PREVENTS", "NEGATIVE", "CONFIRMED")
+    } else if necessity == Some(true) {
+        metrics.causal_confirmed_count += 1;
+        ("CAUSES", "POSITIVE", "CONFIRMED")
+    } else if dependency && necessity == Some(false) {
+        metrics.causal_rejected_count += 1;
+        ("DEPENDENCY", "POSITIVE", "REJECTED")
+    } else if dependency {
+        ("DEPENDENCY", "POSITIVE", "SUPPORTED")
+    } else {
+        metrics.causal_rejected_count += 1;
+        ("TEMPORAL", "POSITIVE", "REJECTED")
+    };
+    let evidence_refs: Vec<_> = candidate.evidence.iter().cloned().collect();
+    let relation = CausalRelation {
+        id: String::new(),
+        source_ref: source_id.clone(),
+        target_ref: target_id.clone(),
+        relation_kind: kind,
+        evidence_refs: evidence_refs.clone(),
+        dependency: Some(dependency),
+        necessity,
+        sufficiency: None,
+        polarity,
+        modality: "ACTUAL",
+        status,
+        provenance: serde_json::json!({
+            "evidence_refs": evidence_refs,
+            "counterfactual_result_ref": counterfactual_ref,
+            "explanation_trace": explanation(source_id, target_id, kind, necessity),
+        }),
+    };
+    (relation, counterfactual)
 }
 
 fn succeeds_without(
     target: &CausalObservation,
     suppressed: &BTreeSet<&str>,
-    producers: &BTreeMap<&str, Vec<&str>>,
+    produced: impl Fn(&str) -> bool,
 ) -> bool {
-    let available =
-        |evidence: &str| producers.contains_key(evidence) && !suppressed.contains(evidence);
+    let available = |evidence: &str| produced(evidence) && !suppressed.contains(evidence);
     target.requires.iter().all(|evidence| available(evidence))
         && target
             .requires_any
@@ -369,28 +392,61 @@ fn add_temporal_only(
     relations: &mut Vec<CausalRelation>,
     relation_number: &mut u64,
 ) {
+    let mut seen: BTreeSet<_> = relations
+        .iter()
+        .map(|r| (r.source_ref.as_str(), r.target_ref.as_str()))
+        .collect();
+    let mut temporal = Vec::new();
     for pair in observations.windows(2) {
-        if relations.iter().any(|relation| {
-            relation.source_ref == pair[0].ru_id && relation.target_ref == pair[1].ru_id
-        }) {
-            continue;
+        let key = (pair[0].ru_id.as_str(), pair[1].ru_id.as_str());
+        if seen.insert(key) {
+            *relation_number += 1;
+            temporal.push(temporal_relation(*relation_number, key.0, key.1));
         }
-        *relation_number += 1;
-        relations.push(CausalRelation {
-            id: format!("causal-relation:{relation_number:08}"),
-            source_ref: pair[0].ru_id.clone(),
-            target_ref: pair[1].ru_id.clone(),
-            relation_kind: "TEMPORAL",
-            evidence_refs: Vec::new(),
-            dependency: Some(false),
-            necessity: None,
-            sufficiency: None,
-            polarity: "POSITIVE",
-            modality: "ACTUAL",
-            status: "CANDIDATE",
-            provenance: serde_json::json!({"evidence_refs": [], "counterfactual_result_ref": null, "explanation_trace": ["source executed before target; no evidence dependency"]}),
-        });
     }
+    relations.extend(temporal);
+}
+
+fn temporal_relation(relation_number: u64, source: &str, target: &str) -> CausalRelation {
+    CausalRelation {
+        id: format!("causal-relation:{relation_number:08}"),
+        source_ref: source.to_owned(),
+        target_ref: target.to_owned(),
+        relation_kind: "TEMPORAL",
+        evidence_refs: Vec::new(),
+        dependency: Some(false),
+        necessity: None,
+        sufficiency: None,
+        polarity: "POSITIVE",
+        modality: "ACTUAL",
+        status: "CANDIDATE",
+        provenance: serde_json::json!({"evidence_refs": [], "counterfactual_result_ref": null, "explanation_trace": ["source executed before target; no evidence dependency"]}),
+    }
+}
+
+/// With ordered distinct IDs and no dependencies the final relation order
+/// is already known. No graph, provenance array or second sort is required.
+pub(crate) fn stream_temporal<E>(
+    observations: &[CausalObservation],
+    mut emit: impl FnMut(&CausalRelation) -> Result<(), E>,
+) -> Result<Option<CausalTrace>, E> {
+    let started = Instant::now();
+    if observations
+        .iter()
+        .any(|o| !o.requires.is_empty() || !o.requires_any.is_empty() || !o.blocked_by.is_empty())
+        || observations.windows(2).any(|p| p[0].ru_id >= p[1].ru_id)
+    {
+        return Ok(None);
+    }
+    let mut digest = RelationHash::new();
+    for (index, pair) in observations.windows(2).enumerate() {
+        let row = temporal_relation(index as u64 + 1, &pair[0].ru_id, &pair[1].ru_id);
+        digest.push(&row);
+        emit(&row)?;
+    }
+    let mut trace = empty_trace(started);
+    trace.hashes.insert("causal_relation_hash", digest.finish());
+    Ok(Some(trace))
 }
 
 fn add_transitive_relations(
@@ -444,21 +500,25 @@ fn add_transitive_relations(
             continue;
         }
         *relation_number += 1;
-        relations.push(CausalRelation {
-            id: format!("causal-relation:{relation_number:08}"),
-            source_ref: source,
-            target_ref: target,
-            relation_kind: "CAUSES",
-            evidence_refs: Vec::new(),
-            dependency: Some(true),
-            necessity: Some(true),
-            sufficiency: None,
-            polarity: "POSITIVE",
-            modality: "ACTUAL",
-            status: "CONFIRMED",
-            provenance: serde_json::json!({"evidence_refs": [], "counterfactual_result_ref": null, "indirect": true, "depth": depth}),
-        });
+        relations.push(indirect_relation(source, target, depth));
         metrics.causal_confirmed_count += 1;
+    }
+}
+
+fn indirect_relation(source: String, target: String, depth: usize) -> CausalRelation {
+    CausalRelation {
+        id: String::new(),
+        source_ref: source,
+        target_ref: target,
+        relation_kind: "CAUSES",
+        evidence_refs: Vec::new(),
+        dependency: Some(true),
+        necessity: Some(true),
+        sufficiency: None,
+        polarity: "POSITIVE",
+        modality: "ACTUAL",
+        status: "CONFIRMED",
+        provenance: serde_json::json!({"evidence_refs": [], "counterfactual_result_ref": null, "indirect": true, "depth": depth}),
     }
 }
 
@@ -476,25 +536,49 @@ fn explanation(source: &str, target: &str, kind: &str, necessity: Option<bool>) 
     trace
 }
 
+struct RelationHash {
+    digest: Sha256,
+    first: bool,
+}
+
+impl RelationHash {
+    fn new() -> Self {
+        Self {
+            digest: Sha256::new().chain_update(b"["),
+            first: true,
+        }
+    }
+    fn push(&mut self, row: &CausalRelation) {
+        self.fields(&(
+            &row.source_ref,
+            &row.target_ref,
+            row.relation_kind,
+            row.dependency,
+            row.necessity,
+            row.sufficiency,
+            row.status,
+        ));
+    }
+
+    fn fields(&mut self, values: &impl Serialize) {
+        if !self.first {
+            self.digest.update(b",");
+        }
+        self.first = false;
+        serde_json::to_writer(&mut self.digest, values)
+            .expect("causal hash fields are serializable");
+    }
+    fn finish(self) -> String {
+        format!("sha256:{:x}", self.digest.chain_update(b"]").finalize())
+    }
+}
+
 fn stable_hash(relations: &[CausalRelation]) -> String {
-    let values: Vec<_> = relations
-        .iter()
-        .map(|relation| {
-            serde_json::json!([
-                relation.source_ref,
-                relation.target_ref,
-                relation.relation_kind,
-                relation.dependency,
-                relation.necessity,
-                relation.sufficiency,
-                relation.status,
-            ])
-        })
-        .collect();
-    format!(
-        "sha256:{:x}",
-        Sha256::digest(serde_json::to_vec(&values).unwrap())
-    )
+    let mut hash = RelationHash::new();
+    for row in relations {
+        hash.push(row);
+    }
+    hash.finish()
 }
 
 fn empty_trace(started: Instant) -> CausalTrace {

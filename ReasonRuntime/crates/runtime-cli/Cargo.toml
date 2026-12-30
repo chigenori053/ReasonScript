@@ -10,6 +10,7 @@ name = "reason-runtime-host"
 path = "src/main.rs"
 
 [dependencies]
+serde = "1.0"
 reasonscript-computation-ir = { path = "../computation-ir" }
 # preserve_order: `calculation_results` must come back in execution
 # order (Phase 6's `scripts/reason_cli.py` takes the *last* calculation's

@@ -177,11 +177,12 @@ See [GPU setup and supported operations](../standard-library.md#experimental-gpu
 ./reason run program.rsn --json --trace=delta
 ./reason run program.rsn --json --trace=full
 ./reason run program.rsn --json --trace=sampled
+./reason run program.rsn --allow-write --trace-output run.jsonl --json
 ./reason run program.rsn --trace=delta --trace-checkpoint-interval 100 --trace-max-bytes 104857600
 ```
 
-`reason run` records no trace unless you pass `--trace`; bare `--trace` selects
-delta. Recording a trace can take far longer than the computation itself on
+Tracing is optional. Both bare `--trace` and `--trace-output PATH` select
+delta by default. Recording a trace can take far longer than the computation itself on
 loop-heavy programs, so enable it only when you need the journal. Delta records
 changed paths instead of complete before/after states for every iteration. Full mode retains
 the previous `previous_state` / `updated_state` loop-snapshot interface. Sampled
@@ -208,12 +209,71 @@ large unrelated Array. Hashes are deterministic state fingerprints, not
 authentication tokens.
 
 The default trace budget is 104,857,600 bytes across retained state, Tensor,
-Vision, and reasoning event payloads, measured as compact JSON. If exceeded,
+Vision, complex and reasoning event payloads, measured as compact JSON. If exceeded,
 recording stops with warning `TRACE-BUDGET-001` in `trace_diagnostics`; execution
 continues. Outer CLI/result envelopes may repeat those payloads and are not
 included in the budget. The native request accepts these settings in
 `context.trace` (`mode`, `checkpoint_interval`, `max_bytes`); an explicit mode
 takes precedence over the legacy `enabled` flag.
+
+### Stream a trace to disk
+
+Use `--trace-output run.jsonl --allow-write` for standalone VM calculations
+or a project run. Choose a **new** relative path under the source directory
+or project root. The parent directory must already exist. The write grant
+also applies to the program. Use trusted programs and directories. Combine
+the option with `--trace=full` or `--trace=sampled` as needed. Off mode
+and the standalone `--resident` CLI do not accept file tracing.
+
+During execution, follow complete lines in `run.jsonl.partial`. The last
+line may still be in progress. On native success the host publishes
+`run.jsonl` without overwriting an existing file. This requires hard links
+in the destination directory. A controlled failure removes the temporary
+file. A process kill or a filesystem failure can leave a partial file.
+Inspect it and choose a fresh name before retrying.
+
+The JSON response reports `runtime_result.trace_file` with the path,
+event count, file size in bytes and SHA-256 checksum. Event arrays are
+empty. Check `runtime_result.trace_diagnostics` for budget truncation.
+See the [file format and Python reader](../language-reference.md#external-trace-files).
+
+### Save reasoning and causal records
+
+```sh
+./reason run program.rsn --allow-write --trace-output reasoning.jsonl \
+  --trace-scope all --trace-max-file-bytes 268435456 --json
+```
+
+The default `--trace-scope events` keeps the version 1 file format.
+`--trace-scope all` selects version 2, enables `rus_with_state`, full
+executable units and full causal evaluation from native observations.
+It leaves the separate state causality projection at its default.
+The [native API](../language-reference.md#stream-reason-units-evidence-and-causal-analysis)
+offers independent projection settings.
+
+Expanded Evidence and relation records can make the file substantially
+larger. Use `--trace-max-file-bytes N` to bound disk output in either
+scope. Exceeding this limit fails the run and discards the partial file.
+`--trace-max-bytes` controls ordinary event recording independently.
+
+### Limit causal graph memory during long runs
+
+```sh
+./reason run program.rsn --allow-write --trace-output analysis.jsonl \
+  --trace-scope all --trace-graph disk --trace-max-graph-bytes 134217728 --json
+```
+
+`--trace-graph disk` uses a temporary SQLite graph for this run. It requires
+`--trace-scope all` and a new trace output path. Use a writable directory
+with space for both the database and the final trace. The default is
+`--trace-graph memory`. Disk mode trades additional I/O for lower memory
+usage on large graphs.
+
+`--trace-max-graph-bytes` limits the temporary database in 4 KiB pages.
+`--trace-max-file-bytes` limits the JSON Lines file. The response includes
+`runtime_result.trace_file.graph.bytes` for the temporary database size.
+See [disk-backed causal evaluation](../language-reference.md#disk-backed-causal-evaluation)
+for ordering, cleanup and remaining memory costs.
 
 Machine interfaces are defined by `schemas/state_delta_trace.schema.json`,
 `schemas/semantic_reasoning_event.schema.json`, and
@@ -452,8 +512,12 @@ platform = "0.2"               # platform version
 
 [runtime]
 backend = "RuntimeReal"        # "RuntimeReal" or "HybridRuntime"
-max_call_depth = 100           # optional positive integer recursion limit
+max_call_depth = 100           # optional 1..128; default 128
 max_loop_iterations = 100000   # optional positive integer; default 10000 block visits per call
+max_execution_ms = 5000       # optional five-second VM deadline
+max_managed_bytes = 67108864   # optional 64 MiB of live logical VM storage
+max_vm_instructions = 1000000  # optional total across calls and calculations
+max_output_bytes = 10485760    # optional compact native success response bytes
 max_input_elements = 5000000   # optional 1..10000000; default 100000 typed input nodes
 max_input_bytes = 536870912    # optional 1..1073741824; compact inputs JSON bytes
 
@@ -470,12 +534,107 @@ without requiring `src/main.rsn`. When `[source]` is present, `entry` is
 required, must remain inside the project root, is compiled first, and does
 not exclude sibling modules under `src/`.
 
+Use `reason run program.rsn --max-execution-ms 5000` for a standalone VM
+calculation, or `reason run --max-execution-ms 5000` for a project. A command
+line limit can shorten a project deadline. The smaller value applies.
+An expired deadline returns `RT-DEADLINE-001` at the next cooperative check.
+Compilation and response generation are outside the VM deadline. Allow extra
+time for those stages in the bridge watchdog. If the watchdog fires first,
+it terminates the process and reports `RTH-TIMEOUT-001`.
+
 Input limits apply to typed `--entry`/`--inputs` calls. The byte limit is checked
 following transport parsing, before VM input construction. It does not bound
 process RSS. The native bridge has an independent 30-second watchdog; set
 `REASONSCRIPT_RUNTIME_TIMEOUT` to a positive number of seconds for longer runs.
 See [large graph inference](../guides/large-inference.md) for indexed traversal
 and independent input, execution, and path budgets.
+
+#### Execution checkpoints
+
+For a long standalone calculation, choose a new path relative to the source
+directory. For a project, omit the source file and use the package root.
+The parent directory must exist. Use the same program, inputs, resource root,
+runtime, trace options and limits on every invocation.
+
+```sh
+./reason run program.rsn --allow-write --checkpoint-output first.ckpt --pause-after-steps 10000 --json
+./reason run program.rsn --allow-read --resume first.ckpt --allow-write --checkpoint-output second.ckpt --pause-after-steps 10000 --json
+./reason run program.rsn --allow-read --resume second.ckpt --json
+```
+
+Continue only when the CLI reports `status` equal to `paused` and
+`runtime_result.checkpoint` names the new file. Each slice counts VM
+instructions and terminators, including nested calls. The VM pauses before
+the next instruction or terminator at any call depth, including inside
+recursion. A single native operation can delay the pause. If execution finishes first, the normal result is returned and
+no file is created. An existing destination is never replaced.
+
+Each frame retains its own instruction cursor, locals, loop counters and
+trace state. The VM reconstructs pending expressions using the saved values
+of completed operands. Arguments evaluated before the pause do not run again.
+The checkpoint also preserves shared arrays and structs,
+completed calculations, loop visits, instruction charges, memory peaks,
+active deadline time, console events and trace state. Time spent suspended
+does not count toward the deadline. The VM checks filesystem permissions
+again on each invocation. Repeat any permissions needed by the remaining
+code. Console messages and the completed external trace are published on
+completion. For external traces, keep the same trace destination and grant
+write access throughout. Restoration streams recorded projection operations
+to rebuild Evidence, Reason Units and causal indexes. Disk use and restore
+time grow with recorded history. Checkpoint files are separate from trace
+file byte limits. Allow enough space for both during a run.
+
+**Incremental saves**
+
+Add `--incremental` to a command that resumes a parent and saves a new file.
+For example, replace the second command above with
+
+```sh
+./reason run program.rsn --allow-read --resume first.ckpt --allow-write \
+  --incremental --checkpoint-output second.ckpt --pause-after-steps 10000 --json
+```
+
+The child stores new projection records and references unchanged state
+blocks in the parent. Small or heavily changed states can be cheaper to
+store in full. The child still requires the parent. Keep the complete chain
+under the same relative paths. The VM verifies every file and parent digest
+before executing instructions. Resume the newest file with `--resume` alone.
+
+Standalone saves have generation zero. At generation 32, omit `--incremental`
+on the next save to create a new standalone file. Verify that the new save
+succeeded before retiring ancestors. Other branches may still need them.
+Incremental saves reduce repeated writes. Restore work includes reading all
+ancestors and rebuilding the projection. The VM still serializes current
+state to find changes. Serialization buffers and the parent block index
+require additional process memory outside the logical VM budget.
+
+Resume only files you trust. They contain private execution data in clear
+text. A SHA-256 checksum detects accidental changes and provides no sender
+authentication. Keep external inputs stable. File writes already performed
+remain visible. Resuming the same checkpoint twice can repeat effects that
+follow that checkpoint. This mechanism requires an orderly pause. Forced
+process termination does not save a new checkpoint.
+
+The VM rejects Reason Object bindings and cannot suspend live tensor handles,
+cyclic values or values nested beyond 256 levels. Invalid requests, mismatched
+programs, unsupported state and corruption report `RT-CHECKPOINT-001`.
+Checkpoint I/O errors report `RT-CHECKPOINT-002`. Cancellation and deadline
+expiry remain terminal and publish no checkpoint.
+
+For native integrations use operation `execute_checkpoint` and
+`context.checkpoint` with `output` and positive `after_steps`, or `resume`,
+or both. Set `incremental` to `true` with both paths for a dependent save.
+Python accepts the same dictionary through `run_ir(checkpoint=...)`.
+A paused host response has `ok=true`, `calculation_results=null` and
+`metadata.checkpoint` with schema, path, cumulative steps, bytes, active
+`frames` (including the root), `generation` and optional `parent`. New saves
+use `reasonscript-checkpoint/2.0`. The runtime can read compatible version 1
+root checkpoints. Use a version 2 reader for new files.
+On a private native `--serve` pipe, omit `after_steps` and send a single
+line like `{"schema":"reasonscript-runtime-pause/1.0","request_id":"run-1"}`
+for the active request with an output path. The original execution returns
+one reply. Python clients can call `Worker.pause()`. The interactive
+`reason run --resident` command does not accept checkpoint options.
 
 #### Diagnostic Policy:
 - Truly unknown sections outside known tables (`package`, `project`, `source`, `artifacts`, `compiler`, `runtime`, `dependencies`, `capabilities`) emit `UserWarning: Unknown sections in reason.toml: <sections>`.
@@ -632,6 +791,29 @@ printf 'run\nrun\nquit\n' | ./reason run benchmarks/gpu_cnn.rsn --device gpu --r
 
 Each `run` reads the source again and prints one JSON line. Check `ok`
 before reading `runtime_result`. The worker exits on `quit` or EOF.
+To stop the most recent run, send `cancel` on its own line before sending
+another command. The run's reply carries `RT-CANCEL-001` if the signal was
+observed. The signal has no separate reply. A late or repeated signal has no
+effect on a later run. `--max-execution-ms` applies separately to each run.
+
+Python clients can call `Worker.cancel()` from another thread while an exchange
+is active. A true return means the signal was sent. Read the exchange result
+to confirm interruption.
+
+Direct `reason-runtime-host --serve` clients should use one in-flight execution
+at a time and a fresh request ID per execution. To cancel request `job-42`,
+write and flush this single [control line](../../schemas/runtime_cancel.schema.json)
+on the same pipe before submitting the next execution.
+
+```json
+{"schema":"reasonscript-runtime-cancel/1.0","request_id":"job-42"}
+```
+
+A mismatched ID or malformed cancellation envelope is ignored. The original
+execution still produces exactly one response. See
+[execution control](../language-reference.md#cooperative-cancellation-and-execution-deadlines)
+for checkpoint and side-effect semantics.
+
 Each run starts a fresh VM. The worker retains the GPU, pipelines and
 graph recipes between requests outside profiling. Inspect
 `runtime_result.runtime_metrics.gpu.resident_reuse`. Permissions apply to every run.

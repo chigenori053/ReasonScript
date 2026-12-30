@@ -39,10 +39,15 @@ def execute_rust_program(
     backend: str = "RuntimeReal",
     include_trace: bool = False,
     max_call_depth: int | None = None,
+    checkpoint: dict | None = None,
     trace_config: dict[str, Any] | None = None,
     max_loop_iterations: int | None = None,
     max_input_elements: int | None = None,
     max_input_bytes: int | None = None,
+    max_execution_ms: int | None = None,
+    max_managed_bytes: int | None = None,
+    max_vm_instructions: int | None = None,
+    max_output_bytes: int | None = None,
 ) -> dict[str, Any]:
     from frontend.computation_ir import LoweringError
     from frontend.computation_ir.compilation import compile_ir
@@ -63,10 +68,15 @@ def execute_rust_program(
         backend=backend,
         include_trace=include_trace,
         max_call_depth=max_call_depth,
+        **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         trace_config=trace_config,
         max_loop_iterations=max_loop_iterations,
         max_input_elements=max_input_elements,
         max_input_bytes=max_input_bytes,
+        max_execution_ms=max_execution_ms,
+        max_managed_bytes=max_managed_bytes,
+        max_vm_instructions=max_vm_instructions,
+        max_output_bytes=max_output_bytes,
     )
 
 
@@ -79,10 +89,15 @@ def execute_rust_ir(
     backend: str = "RuntimeReal",
     include_trace: bool = False,
     max_call_depth: int | None = None,
+    checkpoint: dict | None = None,
     trace_config: dict[str, Any] | None = None,
     max_loop_iterations: int | None = None,
     max_input_elements: int | None = None,
     max_input_bytes: int | None = None,
+    max_execution_ms: int | None = None,
+    max_managed_bytes: int | None = None,
+    max_vm_instructions: int | None = None,
+    max_output_bytes: int | None = None,
     entry: str | None = None,
     inputs: dict[str, Any] | None = None,
     worker: Any = None,
@@ -106,6 +121,9 @@ def execute_rust_ir(
     # Trace is observational.  An operation without a trace adapter must not
     # turn an otherwise executable calculation into a runtime failure.
     trace_unsupported = rust_trace_unsupported_operations(ir_document) if include_trace else ()
+    if trace_unsupported and trace_config and "output" in trace_config:
+        raise RustDispatchError("trace_unsupported", "RTH-TRACE-001",
+                                "cannot save a trace for: " + ", ".join(trace_unsupported))
     trace_enabled = include_trace and not trace_unsupported
     # Phase 4 ("制御された再帰"): `None` leaves `max_call_depth` out of the
     # request entirely, so the Rust host falls back to its own
@@ -119,9 +137,16 @@ def execute_rust_ir(
             ("max_loop_iterations", max_loop_iterations),
             ("max_input_elements", max_input_elements),
             ("max_input_bytes", max_input_bytes),
+            ("max_execution_ms", max_execution_ms),
+            ("max_managed_bytes", max_managed_bytes),
+            ("max_vm_instructions", max_vm_instructions),
+            ("max_output_bytes", max_output_bytes),
         )
         if value is not None
     }
+    extended = trace_config is not None and trace_config.get("scope") == "all"
+    reasoning = dict(reason_units="rus_with_state", executable_reason_units="full",
+                     causal_observation_source="native", causal_evaluation="full") if extended else {}
     try:
         outcome = run_ir(
             ir_document,
@@ -132,6 +157,8 @@ def execute_rust_ir(
             filesystem_write=filesystem_write,
             backend=backend,
             trace_enabled=trace_enabled,
+            **reasoning,
+            **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             **({"trace_config": trace_config} if trace_config is not None and not trace_unsupported else {}),
             limits=limits,
             **({"entry": entry, "inputs": inputs} if entry is not None or inputs is not None else {}),
@@ -156,6 +183,9 @@ def execute_rust_ir(
             outcome.error_message or "native runtime execution failed",
             diagnostic=outcome.diagnostic,
         )
+    if "checkpoint" in outcome.metadata:
+        return {"schema_version": "reasonscript-integrated-runtime/0.1", "status": "paused",
+                "checkpoint": outcome.metadata["checkpoint"]}
     calculations = outcome.calculation_results or {}
     result_value = next(reversed(calculations.values()), None) if calculations else None
     result = {
@@ -179,6 +209,13 @@ def execute_rust_ir(
         }] if trace_unsupported else []),
     }
 
+    if "trace_file" in outcome.metadata:
+        result["trace_file"] = outcome.metadata["trace_file"]
+    if extended:
+        for section in ("reason_structure_trace", "reason_unit_trace", "causal_bridge",
+                        "causal_trace", "state_causality", "reasoning_state"):
+            result[section] = outcome.metadata[section]
+        result.setdefault("complex_trace", [])
     if outcome.metadata.get("complex_trace"):
         result["complex_trace"] = outcome.metadata["complex_trace"]
     return result

@@ -96,6 +96,14 @@ pub struct StateCausality {
 }
 
 impl StateCausality {
+    pub(crate) fn managed_bytes(&self) -> u64 {
+        self.transitions
+            .iter()
+            .fold(self.relations.len() as u64 * 16, |n, transition| {
+                n.saturating_add(transition.managed_bytes())
+            })
+    }
+
     pub fn set_mode(&mut self, mode: StateCausalityMode) {
         self.mode = mode;
     }

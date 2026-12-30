@@ -64,6 +64,20 @@ fn family(function_id: &str) -> &'static str {
 }
 
 pub fn call(function_id: &str, args: Vec<Value>, context: &FoundationContext<'_>) -> VResult {
+    call_controlled(
+        function_id,
+        args,
+        context,
+        &crate::vm::ExecutionControl::default(),
+    )
+}
+
+pub(crate) fn call_controlled(
+    function_id: &str,
+    args: Vec<Value>,
+    context: &FoundationContext<'_>,
+    control: &crate::vm::ExecutionControl,
+) -> VResult {
     if function_id.starts_with("complex.") {
         return crate::complex_dispatch::call(function_id, args);
     }
@@ -89,9 +103,9 @@ pub fn call(function_id: &str, args: Vec<Value>, context: &FoundationContext<'_>
         ));
     }
     match function_id.split_once('.').map(|(namespace, _)| namespace) {
-        Some("graph") => crate::graph_dispatch::summarize(&args),
+        Some("graph") => crate::graph_dispatch::summarize_controlled(&args, control),
         Some("math") => call_math(function_id, &args),
-        Some("sequence") => sequence_range(&args, context.max_sequence_elements),
+        Some("sequence") => sequence_range(&args, context.max_sequence_elements, control),
         Some("serialize") => serialize_json(&args[0]).map(|text| Value::String(Rc::from(text))),
         _ => write_text(&args, context),
     }
@@ -223,7 +237,7 @@ fn sequence_limit_error(limit: usize) -> RuntimeError {
     )
 }
 
-fn sequence_range(args: &[Value], limit: usize) -> VResult {
+fn sequence_range(args: &[Value], limit: usize, control: &crate::vm::ExecutionControl) -> VResult {
     for (value, position) in args.iter().zip(["start", "end", "step"]) {
         if as_f64(value).is_none() {
             return Err(RuntimeError::new(
@@ -236,19 +250,25 @@ fn sequence_range(args: &[Value], limit: usize) -> VResult {
         }
     }
     if let (Value::Int(start), Value::Int(end), Value::Int(step)) = (&args[0], &args[1], &args[2]) {
-        return int_range(*start, *end, *step, limit);
+        return int_range(*start, *end, *step, limit, control);
     }
     let start = as_f64(&args[0]).unwrap_or_default();
     let end = as_f64(&args[1]).unwrap_or_default();
     let step = as_f64(&args[2]).unwrap_or_default();
-    float_range(start, end, step, limit)
+    float_range(start, end, step, limit, control)
 }
 
 fn zero_step() -> RuntimeError {
     RuntimeError::new("SEQ-004", "sequence.range step must not be zero")
 }
 
-fn int_range(start: i64, end: i64, step: i64, limit: usize) -> VResult {
+fn int_range(
+    start: i64,
+    end: i64,
+    step: i64,
+    limit: usize,
+    control: &crate::vm::ExecutionControl,
+) -> VResult {
     if step == 0 {
         return Err(zero_step());
     }
@@ -263,13 +283,23 @@ fn int_range(start: i64, end: i64, step: i64, limit: usize) -> VResult {
     if count > limit as i128 {
         return Err(sequence_limit_error(limit));
     }
-    let items = (0..count)
-        .map(|index| Value::Int((start + step * index) as i64))
-        .collect();
+    let mut items = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        if index % 256 == 0 {
+            control.check()?;
+        }
+        items.push(Value::Int((start + step * index) as i64));
+    }
     Ok(Value::Array(Rc::new(RefCell::new(items))))
 }
 
-fn float_range(start: f64, end: f64, step: f64, limit: usize) -> VResult {
+fn float_range(
+    start: f64,
+    end: f64,
+    step: f64,
+    limit: usize,
+    control: &crate::vm::ExecutionControl,
+) -> VResult {
     if step == 0.0 {
         return Err(zero_step());
     }
@@ -309,6 +339,9 @@ fn float_range(start: f64, end: f64, step: f64, limit: usize) -> VResult {
     }
     let mut items = Vec::with_capacity(count);
     for index in 0..count {
+        if index % 256 == 0 {
+            control.check()?;
+        }
         items.push(Value::Float(finite("sequence.range", value(index as f64))?));
     }
     Ok(Value::Array(Rc::new(RefCell::new(items))))

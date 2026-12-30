@@ -77,10 +77,7 @@ pub fn project(
         .enumerate()
         .map(|(index, observation)| (observation.ru_id.clone(), index))
         .collect();
-    let evidence_ids: BTreeSet<_> = evidence
-        .iter()
-        .filter_map(|item| item["id"].as_str().map(str::to_owned))
-        .collect();
+    let evidence_ids: BTreeSet<_> = evidence.iter().map(|item| item.id.clone()).collect();
     let mut producers = BTreeMap::new();
     let mut linked_evidence = BTreeSet::new();
     let mut metrics = CausalBridgeMetrics {
@@ -216,10 +213,9 @@ pub fn external(observations: Vec<CausalObservation>) -> CausalBridgeProjection 
 }
 
 fn observation_hash(observations: &[CausalObservation]) -> String {
-    format!(
-        "sha256:{:x}",
-        Sha256::digest(serde_json::to_vec(observations).unwrap())
-    )
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, observations).expect("causal observations are serializable");
+    format!("sha256:{:x}", digest.finalize())
 }
 
 fn ratio(numerator: usize, denominator: usize) -> f64 {

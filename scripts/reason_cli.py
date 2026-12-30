@@ -15,6 +15,7 @@ from scripts.reason_artifacts import stable_json, write_cli_artifacts
 from toolchain.artifacts import validate_artifact_directory
 from frontend.diagnostics import render_diagnostics
 from toolchain.manifest import Manifest, ManifestError
+from toolchain.cli_args import execution_ms
 from toolchain.workspace_cmd import run as run_workspace_command
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -68,10 +69,20 @@ def _build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--trace", nargs="?", const="delta", choices=["off", "delta", "full", "sampled"], default=None)
             sub.add_argument("--trace-checkpoint-interval", type=int)
             sub.add_argument("--trace-max-bytes", type=int)
+            sub.add_argument("--checkpoint-output")
+            sub.add_argument("--pause-after-steps", type=int)
+            sub.add_argument("--resume")
+            sub.add_argument("--incremental", action="store_true")
+            sub.add_argument("--trace-output")
+            sub.add_argument("--trace-scope", choices=["events", "all"])
+            sub.add_argument("--trace-max-file-bytes", type=int)
+            sub.add_argument("--trace-graph", choices=["memory", "disk"])
+            sub.add_argument("--trace-max-graph-bytes", type=int)
             sub.add_argument("--allow-read", action="store_true")
             sub.add_argument("--allow-write", action="store_true")
             sub.add_argument("--result-output")
             sub.add_argument("--resident", action="store_true")
+            sub.add_argument("--max-execution-ms", type=execution_ms)
             sub.add_argument("--runtime-only", action="store_true", help="omit IDE views for standalone calculations")
         sub.set_defaults(handler={
             "check": cmd_check,
@@ -168,15 +179,43 @@ def cmd_run(args: argparse.Namespace) -> int:
         return serve(args)
     # Tracing is opt-in: recording dominates run time on loop-heavy programs.
     # Bare --trace selects delta.
-    trace_config = {"mode": args.trace or "off"}
-    for name in ("checkpoint_interval", "max_bytes"):
+    checkpoint = {}
+    if getattr(args, "checkpoint_output", None):
+        checkpoint.update(output=args.checkpoint_output, after_steps=args.pause_after_steps)
+    if getattr(args, "resume", None):
+        checkpoint["resume"] = args.resume
+    if getattr(args, "incremental", False):
+        checkpoint["incremental"] = True
+    for key in ("output", "resume"):
+        if key in checkpoint:
+            target = (Path(args.file).resolve().parent / checkpoint[key]).resolve()
+            if any(name and Path(name).resolve() == target for name in (args.out, args.result_output)):
+                raise CliFileSystemError("checkpoint and result paths must be distinct")
+    output = getattr(args, "trace_output", None)
+    trace_config = {"mode": args.trace or ("delta" if output else "off")}
+    if output:
+        target = (Path(args.file).resolve().parent / output).resolve()
+        if any(name and Path(name).resolve() in (target, Path(str(target) + ".partial"))
+               for name in (args.out, args.result_output)):
+            raise CliFileSystemError("trace and result output paths must be distinct")
+        trace_config["output"] = output
+    if getattr(args, "trace_scope", None):
+        trace_config["scope"] = args.trace_scope
+    if getattr(args, "trace_graph", None):
+        trace_config["graph"] = args.trace_graph
+    for name in ("checkpoint_interval", "max_bytes", "max_file_bytes", "max_graph_bytes"):
         value = getattr(args, f"trace_{name}", None)
         if value is not None:
             if value < 0:
                 raise CliFileSystemError(f"--trace-{name.replace('_', '-')} must be nonnegative")
             trace_config[name] = value
-    result = _run_result(Path(args.file), args.compiler_mode, include_trace=trace_config["mode"] != "off", allow_read=args.allow_read, allow_write=args.allow_write, trace_config=trace_config, runtime_only=getattr(args, "runtime_only", False))
-    if args.result_output and result.get("ok"):
+    result = _run_result(Path(args.file), args.compiler_mode, include_trace=trace_config["mode"] != "off", allow_read=args.allow_read, allow_write=args.allow_write, trace_config=trace_config, checkpoint=checkpoint or None, runtime_only=getattr(args, "runtime_only", False), max_execution_ms=getattr(args, "max_execution_ms", None))
+    paused = result.get("runtime_result", {}).get("status") == "paused"
+    if checkpoint and result.get("ok") and not result.get("runtime_result"):
+        raise CliFileSystemError("checkpoints require a native calculation")
+    if output and not paused and result.get("ok") and "trace_file" not in result.get("runtime_result", {}):
+        raise CliFileSystemError("--trace-output requires a native calculation")
+    if args.result_output and not paused and result.get("ok"):
         runtime_result = result.get("runtime_result")
         if not isinstance(runtime_result, dict) or "result" not in runtime_result:
             raise CliFileSystemError(
@@ -195,7 +234,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         for event in result.get("console_output", []):
             stream = sys.stderr if event.get("stream") == "stderr" else sys.stdout
             print(event.get("message", ""), file=stream)
-        _print_run(result)
+        if paused:
+            print("Paused at", result["runtime_result"]["checkpoint"]["path"])
+        else:
+            _print_run(result)
     return 0 if result["ok"] else 1
 
 
@@ -421,7 +463,7 @@ def _analyze_result(path: Path, compiler_mode: str) -> dict[str, Any]:
     }
 
 
-def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_read: bool = False, allow_write: bool = False, trace_config: dict[str, Any] | None = None, runtime_only: bool = False) -> dict[str, Any]:
+def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_read: bool = False, allow_write: bool = False, trace_config: dict[str, Any] | None = None, checkpoint: dict | None = None, runtime_only: bool = False, max_execution_ms: int | None = None) -> dict[str, Any]:
     ir = None
     if runtime_only:
         from toolchain.calculation_cache import compile_calculation
@@ -478,11 +520,16 @@ def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_re
                 allow_read,
                 allow_write,
                 include_trace=include_trace,
+                **({"max_execution_ms": max_execution_ms} if max_execution_ms is not None else {}),
+                **({"checkpoint": checkpoint} if checkpoint else {}),
                 **({"trace_config": trace_config} if trace_config is not None else {}),
             )
             result["runtime_result"] = runtime_result
             result["console_output"] = runtime_result.get("console_output", [])
             result["execution_mode"] = "integrated-rust"
+            if runtime_result.get("status") == "paused":
+                result.update(goal_reached=False, runtime_output=[], status="paused")
+                return result
             result["runtime_output"] = [runtime_result["result"]]
             result["goal_reached"] = True
             if not runtime_only:

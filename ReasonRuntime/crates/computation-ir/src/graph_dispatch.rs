@@ -16,12 +16,20 @@ struct Edge {
     active: bool,
     negative: bool,
 }
-struct Budget {
+struct Budget<'a> {
+    control: &'a crate::vm::ExecutionControl,
+    stopped: Option<RuntimeError>,
     used: i64,
     limit: i64,
 }
-impl Budget {
+impl Budget<'_> {
     fn tick(&mut self) -> Result<(), ()> {
+        if self.used % 256 == 0 {
+            if let Err(error) = self.control.check() {
+                self.stopped = Some(error);
+                return Err(());
+            }
+        }
         if self.used >= self.limit {
             return Err(());
         }
@@ -156,6 +164,13 @@ fn reach(
 }
 
 pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
+    summarize_controlled(args, &crate::vm::ExecutionControl::default())
+}
+
+pub(crate) fn summarize_controlled(
+    args: &[Value],
+    control: &crate::vm::ExecutionControl,
+) -> Result<Value, RuntimeError> {
     if args.len() != 7 {
         return Err(RuntimeError::new(
             "GRAPH-002",
@@ -175,13 +190,21 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
             "depth must be positive and work_budget in 1..=100000000",
         ));
     }
-    let mut budget = Budget { used: 0, limit };
-    let limited = |b: &Budget| result("UNKNOWN", false, true, vec![], vec![], b.used);
+    let mut budget = Budget {
+        used: 0,
+        limit,
+        control,
+        stopped: None,
+    };
+    let limited = |b: Budget| match b.stopped {
+        Some(error) => Err(error),
+        None => Ok(result("UNKNOWN", false, true, vec![], vec![], b.used)),
+    };
     let mut has_start = false;
     let mut has_goal = false;
     for entity in entities.iter() {
         if budget.tick().is_err() {
-            return Ok(limited(&budget));
+            return limited(budget);
         }
         let id = int(entity)?;
         has_start |= id == start;
@@ -193,7 +216,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
     let mut bindings = HashSet::new();
     for binding in trusted.iter() {
         if budget.tick().is_err() {
-            return Ok(limited(&budget));
+            return limited(budget);
         }
         let f = fields(binding)?;
         bindings.insert(key(&f, text(get(&f, "evidence_id")?)?)?);
@@ -204,7 +227,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
     let mut backward: HashMap<i64, Vec<usize>> = HashMap::new();
     for unit in units.iter() {
         if budget.tick().is_err() {
-            return Ok(limited(&budget));
+            return limited(budget);
         }
         let f = fields(unit)?;
         let id = text(get(&f, "unit_id")?)?;
@@ -216,7 +239,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
         let provenance = array(get(&f, "provenance")?)?;
         for item in provenance.iter() {
             if budget.tick().is_err() {
-                return Ok(limited(&budget));
+                return limited(budget);
             }
             text(item)?;
         }
@@ -231,7 +254,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
         }
         for item in evidence.iter() {
             if budget.tick().is_err() {
-                return Ok(limited(&budget));
+                return limited(budget);
             }
             let evidence_id = text(item)?;
             if status.as_ref() == "VERIFIED" {
@@ -241,7 +264,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
         let negative_evidence = array(get(&f, "negative_evidence")?)?;
         for item in negative_evidence.iter() {
             if budget.tick().is_err() {
-                return Ok(limited(&budget));
+                return limited(budget);
             }
             text(item)?;
         }
@@ -284,7 +307,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
         &mut budget,
     ) {
         Ok(x) => x,
-        Err(()) => return Ok(limited(&budget)),
+        Err(()) => return limited(budget),
     };
     let to = match reach(
         &edges,
@@ -297,7 +320,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
         &mut budget,
     ) {
         Ok(x) => x,
-        Err(()) => return Ok(limited(&budget)),
+        Err(()) => return limited(budget),
     };
     let verified = match reach(
         &edges,
@@ -310,14 +333,14 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
         &mut budget,
     ) {
         Ok(x) => x,
-        Err(()) => return Ok(limited(&budget)),
+        Err(()) => return limited(budget),
     };
     let mut any = false;
     let mut negative = false;
     let mut dependencies = vec![];
     for edge in &edges {
         if budget.tick().is_err() {
-            return Ok(limited(&budget));
+            return limited(budget);
         }
         negative |= edge.negative;
         if edge.active {
@@ -340,7 +363,7 @@ pub fn summarize(args: &[Value]) -> Result<Value, RuntimeError> {
         let mut node = edges[last].source;
         while node != start {
             if budget.tick().is_err() {
-                return Ok(limited(&budget));
+                return limited(budget);
             }
             let i = verified.parent[&node];
             proof.push(edges[i].id.clone());

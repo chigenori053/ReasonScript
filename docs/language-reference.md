@@ -441,13 +441,19 @@ Diagnostics carry stable families such as parser, type, Tensor (`TSF`),
 autograd (`AD`), optimizer (`OPT`), and runtime (`RT`) codes. Use JSON output in
 tools and agents instead of parsing human-formatted text.
 
-Execution is deterministic for the same source, inputs, capabilities, and
-runtime configuration. Array and struct assignments preserve reference/alias
+With external cancellation and elapsed-time limits disabled, execution is
+deterministic for the same source, inputs, capabilities and runtime configuration. Array and struct assignments preserve reference/alias
 semantics. Tensor values are opaque handles; convert them explicitly with
 `tensor.scalar` or `tensor.to_array` when a plain result is needed.
 
-`reason run` records a native trace only when `--trace` is given; bare
-`--trace` selects delta mode. Loop boundaries flush changed paths and
+To suspend a native calculation and continue it in a fresh process, use
+[execution checkpoints](reference/cli.md#execution-checkpoints). The VM
+can pause at an instruction boundary in any active function. All frames,
+shared values, completed operands and prior calculation results survive a
+resume. Incremental checkpoints depend on their parent files. Periodic trace snapshots alone cannot resume execution.
+
+Use `--trace` or `--trace-output` to record a native trace with `reason run`.
+Bare `--trace` selects delta mode. Loop boundaries flush changed paths and
 incremental state hashes; checkpoints periodically retain a full visible state.
 Changes between loops and after the final loop are included in the journal.
 `reason run --trace=full` selects the earlier loop-snapshot format. Semantic
@@ -473,6 +479,268 @@ unit, Evidence, and `PRODUCES` relation payloads in `reason_unit_trace`.
 Candidate adoption and predicate verification are separate semantic units;
 ordinary VM instructions are not. Explicit `reasoning.event` calls are adapted
 to synthetic executable units without changing their existing behavior.
+
+### Native trace storage
+
+The default `context.trace.format` is `legacy`. The host streams the combined
+trace and category arrays from the same events. Identical JSON payloads share
+one request-local entry. Each Evidence occurrence keeps its own ID, kind,
+subject, source unit and links. Hashes use expanded values.
+
+Use `"trace": {"enabled": true, "format": "compact"}` to avoid transmitting
+duplicate events and values. In Python, pass `trace_config={"format": "compact"}`
+to `run_ir` and call
+`frontend.computation_ir.rust_bridge.inflate_trace_metadata(result.metadata)`
+before using legacy trace readers or exporting standalone structural traces.
+
+In compact responses, `metadata.trace` is empty. Concatenate the arrays named
+by `metadata.trace_storage.categories` in order to reconstruct it. Storage
+version `reasonscript-trace-storage/1.0` uses zero-based indices into
+`trace_storage.values` in these fields only:
+
+- `reasoning_trace[i].evidence` for positions in `trace_storage.semantic_indices`
+- `evidence[].value` in both `reason_structure_trace` and `reason_unit_trace`
+- Non-null `reason_unit_trace.reason_units[].output`
+
+Resolve these fields before concatenation. Indices are local to one response.
+The trace byte limit uses expanded event sizes in both formats. The output
+limit uses the selected wire format. Managed memory charges shared payloads
+once along with their indices, so peak managed bytes and admission near a
+memory limit can change. Small or unique payloads may cost more to index.
+
+### External trace files
+
+Set `context.trace` to `{"enabled": true, "mode": "delta", "output": "run.jsonl"}`
+and grant `context.capabilities.filesystem_write`. Use a new slash-separated
+path under `context.resource_root`. The host rejects absolute paths, empty,
+`.` or `..` components and parent directories resolving outside the root.
+Missing permission gives `TRACE-PERM-001`, invalid paths give `TRACE-PATH-001`
+and file errors including name conflicts give `TRACE-IO-001`. An explicit
+file request fails if saving fails.
+
+The default event scope returns a `metadata.trace_file` descriptor with schema
+`reasonscript-trace-jsonl/1.0`. Each UTF-8 line ends with LF and follows the
+[record schema](../schemas/runtime_trace_record.schema.json). The one-based
+`sequence` is emission order. The `category` names the former event array.
+Each `event` contains expanded values even with compact response encoding.
+Filter by category to recover each original array. Sampled mode holds back
+up to 100 loop events until their selection is final. Other categories can
+therefore appear before a pending sample. The combined legacy trace groups
+categories in loop, tensor, vision, reasoning and complex order.
+
+With `scope: "events"`, only these five event arrays move to disk. Separately enabled Reason Units,
+Evidence records, state and causal projections remain in the response.
+The VM releases emitted events. Sample buffers and active state still count
+towards managed memory. Trace admission uses the same logical payload budget
+as inline mode. Exhaustion publishes a prefix with `TRACE-BUDGET-001`.
+The file includes extra JSON framing outside that budget. The response
+limit covers the descriptor and excludes the file. Execution errors,
+cancellation, deadline expiry and response size rejection prevent publication.
+
+Read one record at a time in Python and finish iteration to check sequence,
+length, count and checksum. The checksum includes line delimiters.
+
+```python
+from frontend.computation_ir.rust_bridge import iter_trace_file, run_ir
+
+result = run_ir(ir, cwd=root, filesystem_write=True, trace_enabled=True,
+                trace_config={"output": "run.jsonl"})
+if result.ok:
+    for row in iter_trace_file(root / "run.jsonl", result.metadata["trace_file"]):
+        print(row["sequence"], row["category"])
+```
+
+#### Stream Reason Units, Evidence and causal analysis
+
+Set `context.trace.scope` to `"all"` with `output` to store all enabled
+projections in one file. Native callers select the projections independently.
+For example, this Python request records structural and executable units and
+evaluates native dependencies and counterfactuals.
+
+```python
+result = run_ir(
+    ir, cwd=root, filesystem_write=True, trace_enabled=True,
+    trace_config={"scope": "all", "output": "reasoning.jsonl",
+                  "max_file_bytes": 268435456},
+    reason_units="rus_with_state", executable_reason_units="full",
+    causal_observation_source="native", causal_evaluation="full",
+)
+```
+
+The descriptor uses `reasonscript-trace-jsonl/2.0`. The
+[version 2 record schema](../schemas/runtime_trace_record_v2.schema.json)
+adds categories named after arrays in the metadata. For example,
+`reason_unit_trace.evidence` holds executable Evidence and
+`causal_trace.relations` holds evaluated relations. Each row contains its
+expanded values. References use the original IDs across batches.
+The response retains summaries, hashes and diagnostics. The on-disk row
+count includes every category.
+
+Use `iter_trace_file` to read either version incrementally. For small files,
+`restore_trace_file(root / "reasoning.jsonl", result.metadata)` from the same
+Python module reconstructs the inline view in memory. The reader groups
+events by category, restores the original ordering within each array and
+derives RUS unit references from structural unit IDs.
+
+The VM releases completed units and Evidence after resolving local links.
+It keeps active units, the sampling window and rolling hash state.
+Native evaluation and merging can retain observations. State causality
+keeps transition data and reference IDs. Dependency graphs, counterfactual
+results and state projections can require memory proportional to graph
+size until final ordering and ID assignment. Ordered observations without
+dependencies can emit temporal relations directly when no state relations
+need merging. To record native observations without keeping a graph,
+select `causal_observation_source="native"` and `causal_evaluation="off"`.
+
+`trace.max_bytes` still governs the five event categories. Its warning
+does not truncate reasoning or causal projections. Set the optional
+`trace.max_file_bytes` to cap the complete UTF-8 file including framing
+and line feeds. An exact fit succeeds. On overflow, `TRACE-BUDGET-002`
+fails the request and discards the staged file. A file cap zeroes
+counterfactual row timings for deterministic sizing. File publication
+also requires the final response to fit `max_output_bytes`.
+
+#### Disk-backed causal evaluation
+
+The default `context.trace.graph` is `"memory"`. Select `"disk"` with
+`scope: "all"` and a new output path to move causal indexing and evaluation
+to a temporary SQLite database. The native host builds SQLite from bundled
+sources. The program needs the existing filesystem write capability.
+External, native and merged observation sources use the same graph option.
+
+```python
+result = run_ir(
+    ir, cwd=root, filesystem_write=True, trace_enabled=True,
+    trace_config={"scope": "all", "output": "analysis.jsonl",
+                  "graph": "disk", "max_graph_bytes": 134217728},
+    executable_reason_units="full", causal_observation_source="native",
+    causal_evaluation="full", max_causal_depth=8, max_counterfactual_runs=64,
+)
+```
+
+Each completed native batch updates the evidence producer and consumer
+indexes. A late producer resolves waiting requirements and can change a
+temporal pair into a dependency or conflict. External observations enter
+in request order after native execution. Merge keeps the first observation
+for a given ID and reports conflicts. Updates are scoped to a single request.
+
+The host evaluates counterfactuals in sorted source and target order after
+all evidence is available. It traverses confirmed direct causes up to the
+configured depth and assigns final relation IDs after ordering. It writes
+observations, interventions and relations to the version 2 file. Emission
+order across categories can differ between stores. Use the category order
+and the logical hashes to compare results. Timing metrics can vary.
+
+The database is private to the request and lives beside the staged output.
+`metadata.trace_file.graph` reports `storage`, logical database `bytes` and
+`cache_bytes`. The latter reserves 256 KiB against `max_managed_bytes`.
+The SQLite page cache target is independent of the graph size. Memory can
+still grow with request JSON, individual observations, evidence for one
+pair, the current traversal path and enabled state causality. SQLite
+allocator overhead is outside the managed byte count.
+
+Set `trace.max_graph_bytes` to limit database pages in disk mode.
+The host rounds down to whole 4,096-byte pages including the database
+schema and indexes. The limit is separate from `trace.max_file_bytes`
+and excludes filesystem overhead. Database capacity exhaustion reports
+`CAUSAL-STORAGE-002`. Other graph storage errors report `CAUSAL-STORAGE-001`.
+The temporary database is discarded on success, cancellation, deadline
+expiry or a handled error. A forced process exit can leave a
+`.reason-graph-*` directory. Only the published JSON Lines file is intended
+for later reading. Use `iter_trace_file` to keep reads incremental.
+
+### Execution budgets
+
+Set these optional positive integers under `[runtime]` in a project or in
+`context.limits` of a native request. Invalid request settings fail with
+`RTH-PROTO-004` before execution.
+
+| Setting | Default | Maximum | When exceeded |
+| --- | --- | --- | --- |
+| `max_call_depth` | 128 | 128 | `RT-CALL-003` |
+| `max_loop_iterations` | 10,000 visits per block per call | 2^63 − 1 | `RT-LOOP-001` |
+| `max_execution_ms` | unset | 2^63 − 1 | `RT-DEADLINE-001` |
+| `max_managed_bytes` | unset | 2^63 − 1 | `RT-BUDGET-003` |
+| `max_vm_instructions` | unset | 2^63 − 1 | `RT-BUDGET-001` |
+| `max_output_bytes` | unset | 2^63 − 1 | `RT-BUDGET-002` |
+
+The VM keeps suspended function calls on a heap-backed stack. The depth
+limit counts calls below the root calculation or input entry. A caller resumes
+after its callee returns, preserving argument order and in-flight operands.
+
+Set `max_managed_bytes` to limit **live logical VM storage** across all
+calculations in the request. Successful metered responses report
+`runtime_metrics.peak_managed_bytes` and `peak_call_frames` (including the
+root). For example, `max_managed_bytes = 67108864` sets a 64 MiB budget.
+An exact fit succeeds. Storage stops counting when it leaves the live set.
+A retained result or suspended caller keeps its values live.
+
+- Each frame costs 256 bytes plus 8 per block visit counter. Each local,
+  argument, temporary root, retained result or collection slot costs 32.
+- Shared VM containers and strings count once by identity, with a 24-byte
+  header, UTF-8 text and field names, and slots for elements or fields.
+  Tensor storage uses element count times dtype width plus 24 bytes and
+  8 per dimension, including tensors retained by autograd.
+- Trace, console, reasoning records and object data contribute logical
+  payload sizes. JSON records use compact serialized bytes. Distinct
+  recorded snapshots each count even if they describe the same value.
+
+Checks run on frame entry, expression results and instruction boundaries.
+Typed input admission checks minimum slot costs. Range creation and Tensor
+shape checks also use the remaining budget before allocating large outputs.
+Live-set scans add overhead. The limit excludes transport JSON, compiled IR,
+allocator overhead, transient native kernel scratch space, device caches and
+response serialization. Some operations construct a value before its size
+can be checked. Keep external process and device memory limits in place.
+
+The VM charges one unit before each executed IR instruction and each block
+terminator (including branches, jumps, returns and results). All calculations,
+calls and loops share one budget per request. An exact fit succeeds. The
+`runtime_metrics.vm_instructions_charged` field appears on successful metered
+runs. The existing `vm_instruction_count` excludes terminators. Counts depend
+on the compiled IR. Metered runs disable GPU loop batching to check each step.
+Tensor kernels and graph traversal retain their own resource limits.
+
+The output cap covers compact UTF-8 JSON for the entire successful native
+response, including metadata and both trace representations, excluding the
+line delimiter. With this cap, host timing counters are zeroed and optional
+timing profiles and ratios are suppressed to keep size checks reproducible.
+The check occurs after execution and before writing the response. Error
+envelopes are exempt. These budgets do not roll back earlier side effects or cap
+process memory. Budget failures return null calculation results. A graph
+summary can separately report `UNKNOWN` with its `resource_limit` flag.
+
+`context.trace.max_bytes` limits recorded event bytes. Exhaustion produces
+`TRACE-BUDGET-001` and stops recording while computation continues.
+
+### Cooperative cancellation and execution deadlines
+
+`max_execution_ms` starts a monotonic elapsed-time budget at the start of
+each VM invocation. It includes typed input admission and all calculations,
+nested calls and loops. Compilation, transport, host setup and response
+construction are outside the interval. The first check at or beyond the
+deadline returns `RT-DEADLINE-001`. Use an instruction budget for repeatable
+work limits. The amount of work completed within a time limit varies by host.
+
+An explicit cancellation returns `RT-CANCEL-001`. When both signals are
+observed at a checkpoint, cancellation takes priority. The VM checks at
+frame, instruction, terminator and expression boundaries, periodically in
+typed input decoding, sequence generation and graph traversal, and before
+returning a successful execution. A running native kernel, GPU batch or
+blocking I/O operation may finish before the VM can stop. Enabling a deadline
+disables compiled GPU loop batching. A stop cannot undo earlier side effects.
+
+Both stop conditions produce a failed runtime envelope with null calculation
+results. Neither is a graph `UNKNOWN` or a successful partial inference.
+The resident worker can accept the next request. A signal arriving after
+the final execution check may leave a successful result intact.
+
+Rust callers can clone a `CancellationToken::default()`, pass one handle
+to `vm.configure_execution_control(Some(token), Some(Duration::from_secs(2)))`
+and call `cancel()` on the other from another thread. Either option can be
+`None`. Each invocation restarts its timer. Replace the token before another
+run because cancellation is permanent for that token. See the
+[resident protocol](reference/cli.md#repeated-calculations) for external control.
 
 ## Compatibility and known limits
 

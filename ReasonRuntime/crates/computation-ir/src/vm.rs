@@ -9,13 +9,28 @@
 //! Vision and Reason Object calls are dispatched in-process to their Rust
 //! libraries; no per-operation subprocess bridge remains on this path.
 
+#[path = "checkpoint.rs"]
+pub(crate) mod checkpoint;
+#[path = "managed_memory.rs"]
+pub(crate) mod managed_memory;
+#[path = "trace_file.rs"]
+pub mod trace_file;
+#[path = "trace_response.rs"]
+mod trace_response;
 #[cfg(feature = "gpu")]
 #[path = "training_loop.rs"]
 mod training_loop;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use crate::causal_bridge::{
     project as project_causal, CausalBridgeProjection, CausalObservationSource,
@@ -138,7 +153,106 @@ impl<'a> PreparedFunction<'a> {
     }
 }
 
+/// One-way signal. Give each execution its own token. The sender can live
+/// on a different thread; VM state never leaves the executor thread.
+#[derive(Clone, Default)]
+pub struct CancellationToken(Arc<AtomicBool>, Arc<AtomicBool>);
+
+impl CancellationToken {
+    pub fn request_pause(&self) {
+        self.1.store(true, Ordering::Relaxed);
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ExecutionControl {
+    token: Option<CancellationToken>,
+    timeout: Option<Duration>,
+    started: Cell<Option<Instant>>,
+    elapsed: Cell<Duration>,
+}
+
+impl ExecutionControl {
+    #[inline]
+    pub(crate) fn check(&self) -> Result<(), RuntimeError> {
+        if self
+            .token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(RuntimeError::new("RT-CANCEL-001", "execution cancelled"));
+        }
+        if let (Some(start), Some(timeout)) = (self.started.get(), self.timeout) {
+            // Compare elapsed durations: adding a large timeout to Instant can overflow.
+            if start.elapsed().saturating_add(self.elapsed.get()) >= timeout {
+                return Err(RuntimeError::new(
+                    "RT-DEADLINE-001",
+                    format!("max_execution_ms reached ({} ms)", timeout.as_millis()),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One budget per top-level invocation. Terminators are executable even
+/// in empty blocks, so they must be metered separately from legacy metrics.
+#[derive(Default)]
+struct ExecutionBudget {
+    control: ExecutionControl,
+    limit: Option<u64>,
+    used: Cell<u64>,
+    checkpointing: bool,
+    memory_limit: Option<u64>,
+    peak: Cell<u64>,
+    peak_frames: Cell<usize>,
+    frame_bytes: Cell<u64>,
+}
+
+impl ExecutionBudget {
+    fn begin(&self) -> Result<(), RuntimeError> {
+        self.control
+            .started
+            .set(self.control.timeout.map(|_| Instant::now()));
+        debug_assert_eq!(self.frame_bytes.get(), 0);
+        self.used.set(0);
+        self.peak.set(0);
+        self.peak_frames.set(0);
+        self.control.check()
+    }
+
+    #[inline]
+    fn charge(&self) -> Result<(), RuntimeError> {
+        self.control.check()?;
+        if let Some(limit) = self.limit {
+            let used = self.used.get();
+            if used >= limit {
+                return Err(RuntimeError::new(
+                    "RT-BUDGET-001",
+                    format!("max_vm_instructions exhausted after {used} instructions"),
+                ));
+            }
+            self.used.set(used + 1);
+        } else if self.checkpointing {
+            self.used.set(self.used.get() + 1);
+        }
+        Ok(())
+    }
+}
+
 pub struct Vm<'a> {
+    budget: ExecutionBudget,
+    checkpoint: RefCell<Option<checkpoint::Session>>,
+    // Only the top continuation runs. These slots hand off one call or return.
+    pending_call: RefCell<Option<(usize, Env)>>,
+    returned: RefCell<Option<Result<Outcome, RuntimeError>>>,
     functions: Vec<PreparedFunction<'a>>,
     function_ids: HashMap<&'a str, usize>,
     /// `fn.<name>` ids keyed by `<name>`, so a call site resolves its
@@ -158,11 +272,12 @@ pub struct Vm<'a> {
     trace_enabled: bool,
     trace_config: TraceConfig,
     trace_states: RefCell<Vec<Option<TraceState>>>,
+    trace_file: RefCell<Option<trace_file::TraceFile>>,
     trace_bytes: Cell<usize>,
     trace_suppressed: Cell<bool>,
     trace_event_id: Cell<u64>,
     trace_frame_id: Cell<u64>,
-    sampled_tail: RefCell<VecDeque<(serde_json::Value, usize)>>,
+    sampled_tail: RefCell<VecDeque<Option<Sample>>>,
     semantic_events: bool,
     semantic_steps: Cell<u64>,
     vm_instruction_count: Cell<u64>,
@@ -175,6 +290,8 @@ pub struct Vm<'a> {
     complex_trace: RefCell<Vec<serde_json::Value>>,
     vision_trace: RefCell<Vec<serde_json::Value>>,
     reasoning_trace: RefCell<Vec<serde_json::Value>>,
+    semantic_indices: RefCell<Vec<usize>>,
+    shared_trace_bytes: Cell<usize>,
     console_events: RefCell<Vec<crate::console_dispatch::ConsoleEvent>>,
     resource_root: PathBuf,
     filesystem_read: bool,
@@ -192,10 +309,11 @@ type Env = Rc<RefCell<Frame>>;
 struct FrameGuard<'a, 'v> {
     vm: &'a Vm<'v>,
     traced: bool,
+    frame_bytes: u64,
 }
 
 impl<'a, 'v> FrameGuard<'a, 'v> {
-    fn new(vm: &'a Vm<'v>, env: &Env, traceable: bool) -> Self {
+    fn new(vm: &'a Vm<'v>, env: &Env, traceable: bool, blocks: usize) -> Self {
         vm.active_frames.borrow_mut().push(env.clone());
         let traced = matches!(vm.trace_config.mode, TraceMode::Delta | TraceMode::Sampled)
             && !vm.trace_suppressed.get();
@@ -208,13 +326,31 @@ impl<'a, 'v> FrameGuard<'a, 'v> {
         } else if traced {
             vm.trace_states.borrow_mut().push(None);
         }
-        FrameGuard { vm, traced }
+        let frame_bytes = 256 + 8 * blocks as u64;
+        vm.budget
+            .frame_bytes
+            .set(vm.budget.frame_bytes.get() + frame_bytes);
+        vm.budget.peak_frames.set(
+            vm.budget
+                .peak_frames
+                .get()
+                .max(vm.active_frames.borrow().len()),
+        );
+        FrameGuard {
+            vm,
+            traced,
+            frame_bytes,
+        }
     }
 }
 
 impl<'a, 'v> Drop for FrameGuard<'a, 'v> {
     fn drop(&mut self) {
         self.vm.active_frames.borrow_mut().pop();
+        self.vm
+            .budget
+            .frame_bytes
+            .set(self.vm.budget.frame_bytes.get() - self.frame_bytes);
         if self.traced {
             self.vm.trace_states.borrow_mut().pop();
         }
@@ -240,6 +376,13 @@ impl<'a, 'v> Drop for TempRootGuard<'a, 'v> {
             .borrow_mut()
             .truncate(self.initial_len);
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Sample {
+    event: serde_json::Value,
+    bytes: usize,
+    permanent: bool,
 }
 
 impl<'a> Vm<'a> {
@@ -318,7 +461,11 @@ impl<'a> Vm<'a> {
             function_ids,
             callable_functions,
             max_loop_iterations,
-            max_call_depth,
+            budget: ExecutionBudget::default(),
+            checkpoint: RefCell::default(),
+            pending_call: RefCell::new(None),
+            returned: RefCell::new(None),
+            max_call_depth: max_call_depth.min(DEFAULT_MAX_CALL_DEPTH),
             max_sequence_elements: crate::foundation_dispatch::DEFAULT_MAX_SEQUENCE_ELEMENTS,
             max_artifact_text_bytes: crate::foundation_dispatch::DEFAULT_MAX_ARTIFACT_TEXT_BYTES,
             #[cfg(feature = "gpu")]
@@ -342,6 +489,7 @@ impl<'a> Vm<'a> {
                 ..TraceConfig::default()
             },
             trace_states: RefCell::new(Vec::new()),
+            trace_file: RefCell::default(),
             trace_bytes: Cell::new(0),
             trace_suppressed: Cell::new(false),
             trace_event_id: Cell::new(0),
@@ -359,6 +507,8 @@ impl<'a> Vm<'a> {
             complex_trace: RefCell::new(Vec::new()),
             vision_trace: RefCell::new(Vec::new()),
             reasoning_trace: RefCell::new(Vec::new()),
+            semantic_indices: RefCell::default(),
+            shared_trace_bytes: Cell::default(),
             console_events: RefCell::new(Vec::new()),
             resource_root,
             filesystem_read,
@@ -377,12 +527,36 @@ impl<'a> Vm<'a> {
                 self.sampled_tail
                     .borrow()
                     .iter()
-                    .map(|(event, _)| event.clone()),
+                    .flatten()
+                    .map(|sample| sample.event.clone()),
             );
             result.sort_by_key(|event| event["event_id"].as_u64().unwrap_or(0));
-            result.dedup_by_key(|event| event["event_id"].as_u64().unwrap_or(0));
         }
         result
+    }
+
+    /// Time starts at each top-level entry, including typed input admission.
+    /// A cancelled token stays cancelled until replaced.
+    pub fn configure_execution_control(
+        &mut self,
+        token: Option<CancellationToken>,
+        timeout: Option<Duration>,
+    ) {
+        self.budget.control = ExecutionControl {
+            token,
+            timeout,
+            started: Cell::new(None),
+            elapsed: Cell::default(),
+        };
+    }
+
+    pub fn configure_memory_budget(&mut self, maximum: Option<u64>) {
+        self.budget.memory_limit = maximum;
+        self.tensors.get_mut().set_managed_limit(maximum);
+    }
+
+    pub fn configure_instruction_budget(&mut self, maximum: Option<u64>) {
+        self.budget.limit = maximum;
     }
 
     pub fn configure_trace(&mut self, config: TraceConfig, semantic_events: bool) {
@@ -404,7 +578,16 @@ impl<'a> Vm<'a> {
     }
 
     pub fn configure_reason_units(&mut self, mode: ReasonUnitMode) {
-        *self.reason_structure.borrow_mut() = ReasonStructure::new(mode);
+        let structure = self.reason_structure.get_mut();
+        // Reconfiguration drops obsolete unit payloads. Existing semantic
+        // events survive and must reference the replacement pool.
+        let mut next = ReasonStructure::new(mode);
+        let events = self.reasoning_trace.get_mut();
+        for &i in self.semantic_indices.get_mut().iter() {
+            let id = events[i]["evidence"].as_u64().unwrap() as usize;
+            events[i]["evidence"] = next.pool.intern(&structure.pool.values[id]).into();
+        }
+        *structure = next;
     }
 
     pub fn configure_executable_reason_units(&mut self, mode: ExecutableMode) {
@@ -465,6 +648,13 @@ impl<'a> Vm<'a> {
             "vm_instruction_count": self.vm_instruction_count.get(),
             "branch_count": self.branch_count.get(),
         });
+        if self.budget.memory_limit.is_some() {
+            metrics["peak_managed_bytes"] = self.budget.peak.get().into();
+            metrics["peak_call_frames"] = self.budget.peak_frames.get().into();
+        }
+        if self.budget.limit.is_some() {
+            metrics["vm_instructions_charged"] = self.budget.used.get().into();
+        }
         if let (Some(target), Some(extra)) = (
             metrics.as_object_mut(),
             self.reason_structure
@@ -565,6 +755,7 @@ impl<'a> Vm<'a> {
         self.reason_structure
             .borrow_mut()
             .record(event_type, &subject, &evidence);
+        self.flush_reasoning()?;
         if !self.semantic_events {
             return Ok(Value::Int(0));
         }
@@ -573,7 +764,7 @@ impl<'a> Vm<'a> {
         if !self.trace_enabled || self.trace_suppressed.get() {
             return Ok(Value::Int(step as i64));
         }
-        let event = serde_json::json!({
+        let mut event = serde_json::json!({
             "event_id": format!("reason-event-{step}"),
             "reasoning_step_id": step,
             "event_type": event_type,
@@ -584,34 +775,61 @@ impl<'a> Vm<'a> {
             "affected_entities": affected,
             "metadata": metadata,
         });
-        if self.reserve_trace(&event).is_some() {
-            self.reasoning_trace.borrow_mut().push(event);
+        if self.retain_inline("reasoning_trace", &event)? {
+            // Admission uses the expanded event. Retain only its pool index.
+            let id = self.intern_semantic(&evidence);
+            self.shared_trace_bytes
+                .set(self.shared_trace_bytes.get() + managed_memory::encoded(&evidence) as usize);
+            event["evidence"] = id.into();
+            let mut events = self.reasoning_trace.borrow_mut();
+            self.semantic_indices.borrow_mut().push(events.len());
+            events.push(event);
         }
         Ok(Value::Int(step as i64))
     }
 
-    fn retain_state_event(&self, event: serde_json::Value) {
-        if self.trace_config.mode == TraceMode::Sampled {
-            let id = event["event_id"].as_u64().unwrap_or(0);
-            let selected = id <= 100 || id % 100 == 0;
-            let mut tail = self.sampled_tail.borrow_mut();
-            if tail.len() == 100 {
-                if let Some((_, size)) = tail.pop_front() {
-                    self.trace_bytes
-                        .set(self.trace_bytes.get().saturating_sub(size));
-                }
+    fn retain_state_event(&self, event: serde_json::Value) -> Result<(), RuntimeError> {
+        if self.trace_config.mode != TraceMode::Sampled {
+            if self.retain_inline("loop_trace", &event)? {
+                self.loop_trace.borrow_mut().push(event);
             }
-            if let Some(size) = self.reserve_trace(&event) {
-                if selected {
-                    tail.push_back((event.clone(), 0));
-                    self.loop_trace.borrow_mut().push(event);
-                } else {
-                    tail.push_back((event, size));
-                }
-            }
-        } else if self.reserve_trace(&event).is_some() {
-            self.loop_trace.borrow_mut().push(event);
+            return Ok(());
         }
+
+        let mut tail = self.sampled_tail.borrow_mut();
+        if tail.len() == 100 {
+            if let Some(old) = tail.pop_front().flatten() {
+                if old.permanent {
+                    // Earlier tail decisions are now final. Emit this permanent
+                    // sample before any later loop event, even on suppression.
+                    self.budget.control.check()?;
+                    self.trace_file
+                        .borrow_mut()
+                        .as_mut()
+                        .expect("pending file sample")
+                        .append("loop_trace", &old.event, old.bytes)?;
+                } else {
+                    self.trace_bytes.set(self.trace_bytes.get() - old.bytes);
+                }
+            }
+        }
+        let id = event["event_id"].as_u64().unwrap_or(0);
+        let permanent = id <= 100 || id % 100 == 0;
+        if permanent && (id <= 100 || self.trace_file.borrow().is_none()) {
+            if self.retain_inline("loop_trace", &event)? {
+                self.loop_trace.borrow_mut().push(event);
+            }
+            if !self.trace_suppressed.get() {
+                tail.push_back(None);
+            }
+        } else if let Some(bytes) = self.reserve_trace(&event) {
+            tail.push_back(Some(Sample {
+                event,
+                bytes,
+                permanent,
+            }));
+        }
+        Ok(())
     }
 
     fn finish_trace(&self) -> Result<(), RuntimeError> {
@@ -632,7 +850,7 @@ impl<'a> Vm<'a> {
                     event["checkpoint"] = state.checkpoint();
                 }
                 drop(states);
-                self.retain_state_event(event);
+                self.retain_state_event(event)?;
             }
         }
         Ok(())
@@ -720,7 +938,13 @@ impl<'a> Vm<'a> {
     }
 
     pub fn reasoning_trace(&self) -> Vec<serde_json::Value> {
-        self.reasoning_trace.borrow().clone()
+        let mut events = self.reasoning_trace.borrow().clone();
+        let structure = self.reason_structure.borrow();
+        for &i in self.semantic_indices.borrow().iter() {
+            let id = events[i]["evidence"].as_u64().unwrap() as usize;
+            events[i]["evidence"] = structure.pool.values[id].clone();
+        }
+        events
     }
 
     pub fn console_events(&self) -> Vec<crate::console_dispatch::ConsoleEvent> {
@@ -737,10 +961,16 @@ impl<'a> Vm<'a> {
         &self,
         program: &Program,
     ) -> Result<Vec<(String, Value)>, RuntimeError> {
+        self.budget.begin()?;
         self.initialize_objects(program)?;
-        let mut calculations: Vec<(String, Value)> = Vec::new();
-        self.active_calculations.borrow_mut().clear();
-        for calculation_id in &program.calculations {
+        let (start, mut calculations) = self.restore_checkpoint()?;
+        *self.active_calculations.borrow_mut() =
+            calculations.iter().map(|(_, v)| v.clone()).collect();
+        for (index, calculation_id) in program.calculations.iter().enumerate().skip(start) {
+            if let Some(c) = self.checkpoint.borrow_mut().as_mut() {
+                c.index = index;
+            }
+            self.budget.control.check()?;
             let function = self
                 .function_ids
                 .get(calculation_id.as_str())
@@ -763,9 +993,12 @@ impl<'a> Vm<'a> {
                 frame.insert(name, value.clone());
             }
             let env = Rc::new(RefCell::new(frame));
-            match self.run_function(function, &env, 0)? {
+            match self.run_function(function, env)? {
                 Outcome::Result(value) => {
                     self.active_calculations.borrow_mut().push(value.clone());
+                    if let Some(c) = self.checkpoint.borrow_mut().as_mut() {
+                        c.names.push(calculation_id.clone());
+                    }
                     calculations.push((calculation_id.clone(), value));
                 }
                 Outcome::NoValue => {}
@@ -781,6 +1014,7 @@ impl<'a> Vm<'a> {
             // subsequent calculations.  The VM owns one fresh TensorStore per
             // program run, so defer collection until that store is dropped.
         }
+        self.budget.control.check()?;
         Ok(calculations)
     }
 
@@ -806,7 +1040,17 @@ impl<'a> Vm<'a> {
         inputs: &serde_json::Value,
         limits: crate::input_abi::InputLimits,
     ) -> Result<Vec<(String, Value)>, RuntimeError> {
-        let (id, values) = crate::input_abi::arguments_with_limits(program, entry, inputs, limits)?;
+        self.budget.begin()?;
+        self.active_calculations.borrow_mut().clear();
+        let (id, values) = crate::input_abi::arguments_with_budget(
+            program,
+            entry,
+            inputs,
+            limits,
+            self.budget.memory_limit,
+            &self.budget.control,
+        )?;
+        self.budget.control.check()?;
         let function = self
             .function_ids
             .get(id.as_str())
@@ -822,6 +1066,7 @@ impl<'a> Vm<'a> {
             ));
         }
         self.initialize_objects(program)?;
+        self.restore_checkpoint()?;
         let mut frame = Frame::new(function.layout.clone());
         for (name, value) in values {
             frame.insert(&name, value);
@@ -834,7 +1079,7 @@ impl<'a> Vm<'a> {
             frame.insert(name, value.clone());
         }
         let env = Rc::new(RefCell::new(frame));
-        match self.run_function(function, &env, 0)? {
+        match self.run_function(function, env)? {
             Outcome::Return(value) | Outcome::Result(value) => Ok(vec![(id, value)]),
             Outcome::NoValue => Err(RuntimeError::new(
                 "RT-CALL-004",
@@ -902,30 +1147,74 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    /// Roots an in-flight value for Tensor collection. Only values that can
-    /// reach a Tensor handle are kept: `collect_tensor_ids` ignores every
-    /// other variant, so rooting scalars would only cost a clone and drop.
+    /// Keep in-flight operands alive across calls. Without a memory budget
+    /// only potential Tensor roots need tracking.
     fn push_temporary_root(&self, value: &Value) {
-        if matches!(
-            value,
-            Value::Tensor(_)
-                | Value::Array(_)
-                | Value::ArrayBuilder(_)
-                | Value::Struct(_)
-                | Value::Optional(Some(_))
-        ) {
+        if self.budget.memory_limit.is_some()
+            || matches!(
+                value,
+                Value::Tensor(_)
+                    | Value::Array(_)
+                    | Value::ArrayBuilder(_)
+                    | Value::Struct(_)
+                    | Value::Optional(Some(_))
+            )
+        {
             self.temporary_roots.borrow_mut().push(value.clone());
         }
     }
 
+    /// The only scheduler for user calls. Each pinned continuation owns its
+    /// PC, visit counters, locals, in-flight expressions and cleanup guards.
+    /// A caller never polls its child, including during error propagation.
     fn run_function(
         &self,
+        entry: &PreparedFunction<'a>,
+        env: Env,
+    ) -> Result<Outcome, RuntimeError> {
+        let mut stack = vec![Box::pin(self.run_frame(entry, env, 0))];
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            let top = stack.last_mut().expect("root frame");
+            match top.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    let (index, env) = self.pending_call.take().expect("only calls suspend");
+                    let depth = stack.len() as u32;
+                    stack.push(Box::pin(self.run_frame(&self.functions[index], env, depth)));
+                }
+                Poll::Ready(result) => {
+                    stack.pop();
+                    if self.budget.checkpointing {
+                        self.discard_frames(stack.len());
+                    }
+                    if stack.is_empty() {
+                        if result.is_ok() {
+                            self.budget.control.check()?;
+                        }
+                        return result;
+                    }
+                    self.returned.replace(Some(result));
+                }
+            }
+        }
+    }
+
+    async fn run_frame(
+        &self,
         prepared: &PreparedFunction<'a>,
-        env: &Env,
+        owned_env: Env,
         call_depth: u32,
     ) -> Result<Outcome, RuntimeError> {
+        self.budget.control.check()?;
+        let env = &owned_env;
         let function = prepared.function;
-        let _frame_guard = FrameGuard::new(self, env, prepared.traceable);
+        let position = if self.budget.checkpointing {
+            self.restore_frame(prepared, env)?
+        } else {
+            None
+        };
+        let _frame_guard = FrameGuard::new(self, env, prepared.traceable, function.blocks.len());
+        self.check_memory(None)?;
         let loop_limit_exceeded = || {
             RuntimeError::new(
                 "RT-LOOP-001",
@@ -943,10 +1232,26 @@ impl<'a> Vm<'a> {
             return Err(unknown_block(&function.entry_block));
         };
         let mut visits = vec![0_u64; function.blocks.len()];
+        let mut cursor = None;
+        if let Some(pos) = position {
+            current = pos.block;
+            visits = pos.visits;
+            cursor = Some(pos.instruction);
+            self.trace_frame_id.set(pos.frame_id);
+            if let Some(state) = self.trace_states.borrow_mut().last_mut() {
+                if let (Some(new), Some(mut saved)) = (state.as_mut(), pos.trace) {
+                    saved.restore_aliases(new);
+                    *new = saved;
+                }
+            }
+        }
         #[cfg(feature = "gpu")]
         let mut next_segment = None;
         loop {
-            visits[current] += 1;
+            self.budget.control.check()?;
+            if cursor.is_none() {
+                visits[current] += 1;
+            }
             if visits[current] > self.max_loop_iterations {
                 return Err(loop_limit_exceeded());
             }
@@ -954,6 +1259,10 @@ impl<'a> Vm<'a> {
             let successors = &prepared.successors[current];
             #[cfg(feature = "gpu")]
             let mut compiled = if (visits[current] == 1 || next_segment == Some(current))
+                && !self.budget.checkpointing
+                && self.budget.limit.is_none()
+                && self.budget.memory_limit.is_none()
+                && self.budget.control.timeout.is_none()
                 && !self.trace_enabled
                 && self.gpu.as_ref().is_some_and(|s| s.can_compile())
             {
@@ -971,20 +1280,31 @@ impl<'a> Vm<'a> {
                     std::mem::take(&mut plan.offsets),
                 )?;
             }
-            for instruction in &block.instructions {
-                self.vm_instruction_count
-                    .set(self.vm_instruction_count.get() + 1);
+            for (ip, instruction) in block
+                .instructions
+                .iter()
+                .enumerate()
+                .skip(cursor.take().unwrap_or_default())
+            {
+                let continuing =
+                    self.budget.checkpointing && self.pause_at(current, ip, &visits)?;
+                if !continuing {
+                    self.budget.charge()?;
+                    self.vm_instruction_count
+                        .set(self.vm_instruction_count.get() + 1);
+                }
                 #[cfg(feature = "gpu")]
                 if let Some(gpu) = &self.gpu {
                     gpu.begin(instruction)?;
                 }
-                if let Err(error) = self.execute_instruction(instruction, env, call_depth) {
+                if let Err(error) = self.execute_instruction(instruction, env, call_depth).await {
                     #[cfg(feature = "gpu")]
                     if let Some(gpu) = &self.gpu {
                         gpu.flush()?;
                     }
                     return Err(error);
                 }
+                self.check_memory(None)?;
                 // The recognizer has proved these locals cannot escape or
                 // carry values to the next iteration. Drop their VM roots
                 // before allocating moments and alternate parameter banks.
@@ -1038,6 +1358,11 @@ impl<'a> Vm<'a> {
                     _ => gpu.flush()?,
                 }
             }
+            let continuing = self.budget.checkpointing
+                && self.pause_at(current, block.instructions.len(), &visits)?;
+            if !continuing {
+                self.budget.charge()?;
+            }
             match &block.terminator {
                 Terminator::Jump { target } => {
                     current = successors[0].ok_or_else(|| unknown_block(target))?;
@@ -1047,8 +1372,10 @@ impl<'a> Vm<'a> {
                     then,
                     else_target,
                 } => {
-                    self.branch_count.set(self.branch_count.get() + 1);
-                    let condition_value = self.eval_expr(condition, env, call_depth)?;
+                    if !continuing {
+                        self.branch_count.set(self.branch_count.get() + 1);
+                    }
+                    let condition_value = self.eval_expr(condition, env, call_depth).await?;
                     let taken = match condition_value {
                         Value::Bool(value) => value,
                         other => {
@@ -1066,13 +1393,15 @@ impl<'a> Vm<'a> {
                     current = successor.ok_or_else(|| unknown_block(target))?;
                 }
                 Terminator::Result { value } => {
-                    let value = self.eval_expr(value, env, call_depth)?;
+                    let value = self.eval_expr(value, env, call_depth).await?;
                     self.finish_trace()?;
+                    self.check_memory(Some(&value))?;
                     return Ok(Outcome::Result(value));
                 }
                 Terminator::Return { value } => {
-                    let value = self.eval_expr(value, env, call_depth)?;
+                    let value = self.eval_expr(value, env, call_depth).await?;
                     self.finish_trace()?;
+                    self.check_memory(Some(&value))?;
                     return Ok(Outcome::Return(value));
                 }
                 Terminator::Trap { code, message } => {
@@ -1082,7 +1411,9 @@ impl<'a> Vm<'a> {
                     return Err(RuntimeError::new(code, message.clone()));
                 }
                 Terminator::Match { subject, arms } => {
-                    let subject_value = self.eval_expr(subject, env, call_depth)?;
+                    let _guard = TempRootGuard::new(self);
+                    let subject_value = self.eval_expr(subject, env, call_depth).await?;
+                    self.push_temporary_root(&subject_value);
                     let mut matched_arm: Option<usize> = None;
                     for (arm_index, arm) in arms.iter().enumerate() {
                         let Some(bindings) = match_pattern(&arm.pattern, &subject_value) else {
@@ -1101,7 +1432,14 @@ impl<'a> Vm<'a> {
                         let guard_ok = match &arm.guard {
                             None => true,
                             Some(guard_expr) => {
-                                match self.eval_expr(guard_expr, env, call_depth)? {
+                                if self.budget.checkpointing {
+                                    self.shadow_bindings(call_depth, previous.clone());
+                                }
+                                let guard = self.eval_expr(guard_expr, env, call_depth).await?;
+                                if self.budget.checkpointing {
+                                    self.shadow_bindings(call_depth, vec![]);
+                                }
+                                match guard {
                                     Value::Bool(value) => value,
                                     other => {
                                         return Err(RuntimeError::new(
@@ -1186,7 +1524,7 @@ impl<'a> Vm<'a> {
         self.tensors.borrow_mut().collect_frame(&mut roots);
     }
 
-    fn execute_instruction(
+    async fn execute_instruction(
         &self,
         instruction: &Instruction,
         env: &Env,
@@ -1258,7 +1596,7 @@ impl<'a> Vm<'a> {
                         "previous_state": previous_state, "updated_state": trace_env(&env.borrow()),
                         "break_triggered": break_triggered, "continue_triggered": continue_triggered,
                     });
-                    if self.reserve_trace(&event).is_some() {
+                    if self.retain_inline("loop_trace", &event)? {
                         self.loop_trace.borrow_mut().push(event);
                     }
                 } else {
@@ -1282,7 +1620,7 @@ impl<'a> Vm<'a> {
                         event["checkpoint"] = state.checkpoint();
                     }
                     drop(states);
-                    self.retain_state_event(event);
+                    self.retain_state_event(event)?;
                 }
                 Ok(())
             }
@@ -1291,14 +1629,14 @@ impl<'a> Vm<'a> {
                 expr,
                 target_slot,
             } => {
-                let value = self.eval_expr(expr, env, call_depth)?;
+                let value = self.eval_expr(expr, env, call_depth).await?;
                 let slot = target_slot.get();
                 self.trace_assign(target, env.borrow().get_slot(slot, target), &value);
                 env.borrow_mut().set_slot(slot, target, value);
                 Ok(())
             }
             Instruction::Expr { expr } => {
-                self.eval_expr(expr, env, call_depth)?;
+                self.eval_expr(expr, env, call_depth).await?;
                 Ok(())
             }
             Instruction::IndexAssign {
@@ -1307,11 +1645,11 @@ impl<'a> Vm<'a> {
                 expr,
             } => {
                 let _guard = TempRootGuard::new(self);
-                let collection_value = self.eval_expr(collection, env, call_depth)?;
+                let collection_value = self.eval_expr(collection, env, call_depth).await?;
                 self.push_temporary_root(&collection_value);
-                let index_value = self.eval_expr(index, env, call_depth)?;
+                let index_value = self.eval_expr(index, env, call_depth).await?;
                 self.push_temporary_root(&index_value);
-                let new_value = self.eval_expr(expr, env, call_depth)?;
+                let new_value = self.eval_expr(expr, env, call_depth).await?;
                 match &collection_value {
                     Value::Array(items) => {
                         let index_int = match index_value {
@@ -1350,9 +1688,9 @@ impl<'a> Vm<'a> {
                 expr,
             } => {
                 let _guard = TempRootGuard::new(self);
-                let owner = self.eval_expr(object, env, call_depth)?;
+                let owner = self.eval_expr(object, env, call_depth).await?;
                 self.push_temporary_root(&owner);
-                let new_value = self.eval_expr(expr, env, call_depth)?;
+                let new_value = self.eval_expr(expr, env, call_depth).await?;
                 match &owner {
                     Value::Struct(struct_value) => {
                         if !struct_value.fields.borrow().contains_key(member) {
@@ -1382,7 +1720,7 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn eval_arguments(
+    async fn eval_arguments(
         &self,
         arguments: &[Expr],
         env: &Env,
@@ -1390,25 +1728,34 @@ impl<'a> Vm<'a> {
     ) -> Result<Vec<Value>, RuntimeError> {
         let mut values = Vec::with_capacity(arguments.len());
         for argument in arguments {
-            let value = self.eval_expr(argument, env, call_depth)?;
+            let value = self.eval_expr(argument, env, call_depth).await?;
             self.push_temporary_root(&value);
             values.push(value);
         }
+        self.budget.control.check()?;
         Ok(values)
     }
 
-    fn eval_expr(&self, expr: &Expr, env: &Env, call_depth: u32) -> Result<Value, RuntimeError> {
-        self.eval_expr_inner(expr, env, call_depth)
-            .map_err(|error| error.with_source_location(expr.source_span()))
-    }
-
-    fn eval_expr_inner(
+    async fn eval_expr(
         &self,
         expr: &Expr,
         env: &Env,
         call_depth: u32,
     ) -> Result<Value, RuntimeError> {
-        match expr {
+        self.budget.control.check()?;
+        // During reconstruction, completed operands are returned directly.
+        // Open ancestors rebuild their temporary roots in evaluation order.
+        let mark = if self.budget.checkpointing {
+            let (mark, completed) = self.enter_expression(call_depth);
+            if let Some(value) = completed {
+                return Ok(value);
+            }
+            mark
+        } else {
+            None
+        };
+        // Leaf expressions need no continuation allocation.
+        let result = match expr {
             Expr::Const { kind, value, .. } => const_value(kind, value),
             Expr::Local { name, slot, .. } => env
                 .borrow()
@@ -1417,11 +1764,33 @@ impl<'a> Vm<'a> {
                 .ok_or_else(|| {
                     RuntimeError::new("RT-NAME-001", format!("unknown runtime name: {name}"))
                 }),
+            _ => Box::pin(self.eval_expr_inner(expr, env, call_depth)).await,
+        };
+        result
+            .and_then(|value| {
+                self.budget.control.check()?;
+                self.check_memory(Some(&value))?;
+                if let Some(mark) = mark {
+                    self.complete_expression(call_depth, mark, &value);
+                }
+                Ok(value)
+            })
+            .map_err(|error| error.with_source_location(expr.source_span()))
+    }
+
+    async fn eval_expr_inner(
+        &self,
+        expr: &Expr,
+        env: &Env,
+        call_depth: u32,
+    ) -> Result<Value, RuntimeError> {
+        match expr {
+            Expr::Const { .. } | Expr::Local { .. } => unreachable!("handled by eval_expr"),
             Expr::Array { elements, .. } => {
                 let _guard = TempRootGuard::new(self);
                 let mut items = Vec::with_capacity(elements.len());
                 for element in elements {
-                    let val = self.eval_expr(element, env, call_depth)?;
+                    let val = self.eval_expr(element, env, call_depth).await?;
                     self.push_temporary_root(&val);
                     items.push(val);
                 }
@@ -1433,7 +1802,7 @@ impl<'a> Vm<'a> {
                 let _guard = TempRootGuard::new(self);
                 let mut evaluated = HashMap::new();
                 for (name, field_expr) in fields {
-                    let val = self.eval_expr(field_expr, env, call_depth)?;
+                    let val = self.eval_expr(field_expr, env, call_depth).await?;
                     self.push_temporary_root(&val);
                     evaluated.insert(name.clone(), val);
                 }
@@ -1445,7 +1814,7 @@ impl<'a> Vm<'a> {
             Expr::Unary {
                 operator, operand, ..
             } => {
-                let value = self.eval_expr(operand, env, call_depth)?;
+                let value = self.eval_expr(operand, env, call_depth).await?;
                 match (operator.as_str(), value) {
                     ("Negate", Value::Int(v)) => v.checked_neg().map(Value::Int).ok_or_else(|| {
                         RuntimeError::new(
@@ -1468,9 +1837,9 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let left_value = self.eval_expr(left, env, call_depth)?;
+                let left_value = self.eval_expr(left, env, call_depth).await?;
                 self.push_temporary_root(&left_value);
-                let right_value = self.eval_expr(right, env, call_depth)?;
+                let right_value = self.eval_expr(right, env, call_depth).await?;
                 eval_binary(operator, left_value, right_value)
             }
             Expr::Comparison {
@@ -1480,9 +1849,9 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let left_value = self.eval_expr(left, env, call_depth)?;
+                let left_value = self.eval_expr(left, env, call_depth).await?;
                 self.push_temporary_root(&left_value);
-                let right_value = self.eval_expr(right, env, call_depth)?;
+                let right_value = self.eval_expr(right, env, call_depth).await?;
                 eval_comparison(operator, left_value, right_value)
             }
             Expr::Logical {
@@ -1491,7 +1860,7 @@ impl<'a> Vm<'a> {
                 right,
                 ..
             } => {
-                let left_value = as_bool(self.eval_expr(left, env, call_depth)?)?;
+                let left_value = as_bool(self.eval_expr(left, env, call_depth).await?)?;
                 if operator == "And" {
                     if !left_value {
                         return Ok(Value::Bool(false));
@@ -1499,20 +1868,20 @@ impl<'a> Vm<'a> {
                 } else if left_value {
                     return Ok(Value::Bool(true));
                 }
-                let right_value = as_bool(self.eval_expr(right, env, call_depth)?)?;
+                let right_value = as_bool(self.eval_expr(right, env, call_depth).await?)?;
                 Ok(Value::Bool(right_value))
             }
             Expr::Index {
                 collection, index, ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let collection_value = self.eval_expr(collection, env, call_depth)?;
+                let collection_value = self.eval_expr(collection, env, call_depth).await?;
                 self.push_temporary_root(&collection_value);
-                let index_value = self.eval_expr(index, env, call_depth)?;
+                let index_value = self.eval_expr(index, env, call_depth).await?;
                 index_value_lookup(collection_value, index_value)
             }
             Expr::Member { object, member, .. } => {
-                let owner = self.eval_expr(object, env, call_depth)?;
+                let owner = self.eval_expr(object, env, call_depth).await?;
                 member_lookup(owner, member)
             }
             Expr::CallTensor {
@@ -1521,11 +1890,12 @@ impl<'a> Vm<'a> {
                 source_span,
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 #[cfg(feature = "gpu")]
                 if let Some(gpu) = &self.gpu {
                     gpu.set_span(source_span.as_ref());
                 }
+                self.prepare_tensor_budget();
                 let result = crate::tensor_dispatch::dispatch(
                     function_id,
                     values.clone(),
@@ -1534,9 +1904,9 @@ impl<'a> Vm<'a> {
                     self.gpu.as_ref(),
                 )
                 .map_err(|error| error.with_source_location(source_span.as_ref()))?;
+                self.check_memory(Some(&result))?;
                 if self.trace_enabled && !self.trace_suppressed.get() {
-                    let mut trace = self.tensor_trace.borrow_mut();
-                    let ordinal = trace.len() + 1;
+                    let ordinal = self.next_tensor();
                     let inputs: Vec<_> = values
                         .iter()
                         .map(|value| tensor_trace_value(value, &self.tensors.borrow()))
@@ -1554,8 +1924,8 @@ impl<'a> Vm<'a> {
                         "lowered_operations": [function_id],
                         "source_ref": source_span,
                     });
-                    if self.reserve_trace(&event).is_some() {
-                        trace.push(event);
+                    if self.retain_inline("tensor_trace", &event)? {
+                        self.tensor_trace.borrow_mut().push(event);
                     }
                 }
                 Ok(result)
@@ -1566,7 +1936,7 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 let (result, trace) = crate::vision_dispatch::call(
                     function_id,
                     &values,
@@ -1574,7 +1944,7 @@ impl<'a> Vm<'a> {
                     self.filesystem_read,
                     self.filesystem_write,
                 )?;
-                if self.reserve_trace(&trace).is_some() {
+                if self.retain_inline("vision_trace", &trace)? {
                     self.vision_trace.borrow_mut().push(trace);
                 }
                 Ok(result)
@@ -1585,7 +1955,7 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 let result = crate::ruo_dispatch::call(function_id, values.clone())?;
                 for value in &values {
                     if matches!(value, Value::ReasonObject(_) | Value::ReasonTransaction(_)) {
@@ -1605,8 +1975,9 @@ impl<'a> Vm<'a> {
                 source_span,
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
-                crate::optimizer_dispatch::dispatch(
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
+                self.prepare_tensor_budget();
+                let result = crate::optimizer_dispatch::dispatch(
                     function_id,
                     values,
                     &self.tensors,
@@ -1621,7 +1992,9 @@ impl<'a> Vm<'a> {
                         format!("{} (while executing {function_id})", error.message),
                     )
                     .with_source_location(source_span.as_ref())
-                })
+                })?;
+                self.check_memory(Some(&result))?;
+                Ok(result)
             }
             Expr::CallReasoning {
                 function_id,
@@ -1631,14 +2004,14 @@ impl<'a> Vm<'a> {
                 let expression = arguments
                     .first()
                     .ok_or_else(|| RuntimeError::new("RV-5", "RuntimeCallArgumentCountMismatch"))?;
-                let argument = self.eval_expr(expression, env, call_depth)?;
+                let argument = self.eval_expr(expression, env, call_depth).await?;
                 let outcome = reasonscript_reasoning_core::execute(
                     function_id,
                     &to_json(&argument),
                     &self.backend,
                 )
                 .map_err(|error| RuntimeError::new(&error.code, error.message))?;
-                if self.reserve_trace(&outcome.trace).is_some() {
+                if self.retain_inline("reasoning_trace", &outcome.trace)? {
                     self.reasoning_trace.borrow_mut().push(outcome.trace);
                 }
                 Ok(Value::Json(Rc::new(outcome.value)))
@@ -1649,7 +2022,7 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 crate::relation_dispatch::call(function_id, values)
             }
             Expr::RelationFilter {
@@ -1660,7 +2033,9 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 validate_predicate(predicate)?;
-                let source = self.eval_expr(source, env, call_depth)?;
+                let _guard = TempRootGuard::new(self);
+                let source = self.eval_expr(source, env, call_depth).await?;
+                self.push_temporary_root(&source);
                 let Value::Array(rows) = source else {
                     return Err(RuntimeError::new(
                         "REL-004",
@@ -1668,11 +2043,13 @@ impl<'a> Vm<'a> {
                     ));
                 };
                 let scoped = Rc::new(RefCell::new(env.borrow().clone()));
-                let rows = rows.borrow();
-                let mut kept = Vec::with_capacity(rows.len());
+                let row_count = rows.borrow().len();
+                let mut kept = Vec::with_capacity(row_count);
                 let mut removed = Vec::new();
                 let mut accepted_count = 0_u64;
-                for (index, row) in rows.iter().enumerate() {
+                for index in 0..row_count {
+                    let current = rows.borrow()[index].clone();
+                    let row = &current;
                     if !matches!(row, Value::Struct(_)) {
                         return Err(RuntimeError::new(
                             "REL-004",
@@ -1741,7 +2118,15 @@ impl<'a> Vm<'a> {
                         .set_slot(binding_slot.get(), binding, row.clone());
                     self.relation_rows_scanned
                         .set(self.relation_rows_scanned.get() + 1);
-                    match self.eval_expr(predicate, &scoped, call_depth)? {
+                    // Validated predicates cannot call a function or suspend.
+                    if self.budget.checkpointing {
+                        self.record_operands(call_depth, false);
+                    }
+                    let accepted = self.eval_expr(predicate, &scoped, call_depth).await?;
+                    if self.budget.checkpointing {
+                        self.record_operands(call_depth, true);
+                    }
+                    match accepted {
                         Value::Bool(true) => {
                             kept.push(row.clone());
                             self.reason_structure
@@ -1786,6 +2171,7 @@ impl<'a> Vm<'a> {
                             ))
                         }
                     }
+                    self.flush_reasoning()?;
                 }
                 if accepted_count > 0 && self.reason_structure.borrow().reasoning_state_enabled() {
                     let goal = self.reason_structure.borrow_mut().begin_executable(
@@ -1826,10 +2212,11 @@ impl<'a> Vm<'a> {
                         .map_err(|code| {
                             RuntimeError::new(code, "invalid Reason Unit lifecycle transition")
                         })?;
+                    self.flush_reasoning()?;
                 }
                 if !removed.is_empty() {
                     self.semantic_event("CANDIDATE_PRUNED", serde_json::json!(binding), serde_json::Value::Null,
-                        serde_json::json!(removed), serde_json::json!({"before_count": rows.len(), "after_count": kept.len(), "removed_count": removed.len()}), ReasonUnitSource::Runtime)?;
+                        serde_json::json!(removed), serde_json::json!({"before_count": row_count, "after_count": kept.len(), "removed_count": removed.len()}), ReasonUnitSource::Runtime)?;
                 }
                 Ok(Value::Array(Rc::new(RefCell::new(kept))))
             }
@@ -1845,7 +2232,7 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let owner = self.eval_expr(builder, env, call_depth)?;
+                let owner = self.eval_expr(builder, env, call_depth).await?;
                 self.push_temporary_root(&owner);
                 let Value::ArrayBuilder(builder) = &owner else {
                     return Err(RuntimeError::new(
@@ -1861,7 +2248,7 @@ impl<'a> Vm<'a> {
                 }
                 match (method.as_str(), arguments.as_slice()) {
                     ("append", [item]) => {
-                        let value = self.eval_expr(item, env, call_depth)?.deep_clone();
+                        let value = self.eval_expr(item, env, call_depth).await?.deep_clone();
                         // Evaluating the item can finish an alias of this builder.
                         let length = builder
                             .borrow()
@@ -1919,7 +2306,7 @@ impl<'a> Vm<'a> {
                     ));
                 }
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 let Value::String(event_type) = &values[0] else {
                     return Err(RuntimeError::new(
                         "REASON-EVENT-001",
@@ -1939,9 +2326,9 @@ impl<'a> Vm<'a> {
                 collection, item, ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let collection_value = self.eval_expr(collection, env, call_depth)?;
+                let collection_value = self.eval_expr(collection, env, call_depth).await?;
                 self.push_temporary_root(&collection_value);
-                let item_value = self.eval_expr(item, env, call_depth)?;
+                let item_value = self.eval_expr(item, env, call_depth).await?;
                 match collection_value {
                     Value::Array(items) => {
                         let mut new_items = items.borrow().clone();
@@ -1961,9 +2348,9 @@ impl<'a> Vm<'a> {
                 collection, item, ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let collection_value = self.eval_expr(collection, env, call_depth)?;
+                let collection_value = self.eval_expr(collection, env, call_depth).await?;
                 self.push_temporary_root(&collection_value);
-                let item_value = self.eval_expr(item, env, call_depth)?;
+                let item_value = self.eval_expr(item, env, call_depth).await?;
                 match collection_value {
                     Value::Array(items) => {
                         let mut new_items = items.borrow().clone();
@@ -1981,9 +2368,9 @@ impl<'a> Vm<'a> {
             }
             Expr::CallArrayConcat { left, right, .. } => {
                 let _guard = TempRootGuard::new(self);
-                let left_value = self.eval_expr(left, env, call_depth)?;
+                let left_value = self.eval_expr(left, env, call_depth).await?;
                 self.push_temporary_root(&left_value);
-                let right_value = self.eval_expr(right, env, call_depth)?;
+                let right_value = self.eval_expr(right, env, call_depth).await?;
                 match (left_value, right_value) {
                     (Value::Array(left_items), Value::Array(right_items)) => {
                         let mut new_items = left_items.borrow().clone();
@@ -2006,7 +2393,7 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 crate::string_dispatch::call(function_id, values)
             }
             Expr::CallFoundation {
@@ -2015,24 +2402,40 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 let context = crate::foundation_dispatch::FoundationContext {
                     resource_root: &self.resource_root,
                     filesystem_write: self.filesystem_write,
-                    max_sequence_elements: self.max_sequence_elements,
+                    max_sequence_elements: self.sequence_limit(),
                     max_artifact_bytes: self.max_artifact_text_bytes,
                 };
-                let result = crate::foundation_dispatch::call(function_id, values, &context)?;
+                let result = crate::foundation_dispatch::call_controlled(
+                    function_id,
+                    values,
+                    &context,
+                    &self.budget.control,
+                )
+                .map_err(|error| match self.budget.memory_limit {
+                    Some(limit)
+                        if error.code == "SEQ-005"
+                            && context.max_sequence_elements < self.max_sequence_elements =>
+                    {
+                        managed_memory::exceeded(limit)
+                    }
+                    _ => error,
+                })?;
+                if function_id == "sequence.range" {
+                    self.check_memory(Some(&result))?;
+                }
                 if self.trace_enabled
                     && !self.trace_suppressed.get()
                     && function_id.starts_with("complex.")
                 {
-                    let mut trace = self.complex_trace.borrow_mut();
-                    let sequence = trace.len() + 1;
+                    let sequence = self.next_complex();
                     let event = serde_json::json!({"sequence": sequence, "operation": function_id,
                         "result": crate::foundation_dispatch::serialize_json(&result)?});
-                    if self.reserve_trace(&event).is_some() {
-                        trace.push(event);
+                    if self.retain_inline("complex_trace", &event)? {
+                        self.complex_trace.borrow_mut().push(event);
                     }
                 }
                 Ok(result)
@@ -2043,16 +2446,16 @@ impl<'a> Vm<'a> {
                 ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let values = self.eval_arguments(arguments, env, call_depth)?;
+                let values = self.eval_arguments(arguments, env, call_depth).await?;
                 crate::console_dispatch::dispatch(function_id, &values, &self.console_events)
             }
             Expr::CallCast { name, argument, .. } => {
-                let value = self.eval_expr(argument, env, call_depth)?;
+                let value = self.eval_expr(argument, env, call_depth).await?;
                 crate::numeric::cast(name, value)
             }
             Expr::CallFunction {
                 name, arguments, ..
-            } => self.call_function(name, arguments, env, call_depth),
+            } => self.call_function(name, arguments, env, call_depth).await,
             Expr::EnumValue {
                 enum_name,
                 variant_name,
@@ -2062,11 +2465,14 @@ impl<'a> Vm<'a> {
                 variant_name: Rc::from(variant_name.as_str()),
             }),
             Expr::OptionalSome { value, .. } => {
-                let inner = self.eval_expr(value, env, call_depth)?;
+                let inner = self.eval_expr(value, env, call_depth).await?;
                 Ok(Value::Optional(Some(Box::new(inner))))
             }
             Expr::OptionalNone { .. } => Ok(Value::Optional(None)),
-            Expr::Assert { condition, .. } => match self.eval_expr(condition, env, call_depth)? {
+            Expr::Assert { condition, .. } => match self
+                .eval_expr(condition, env, call_depth)
+                .await?
+            {
                 Value::Bool(true) => Ok(Value::Null),
                 Value::Bool(false) => Err(RuntimeError::new("TEST-ASSERT-001", "assertion failed")),
                 other => Err(RuntimeError::new(
@@ -2078,9 +2484,9 @@ impl<'a> Vm<'a> {
                 actual, expected, ..
             } => {
                 let _guard = TempRootGuard::new(self);
-                let actual_value = self.eval_expr(actual, env, call_depth)?;
+                let actual_value = self.eval_expr(actual, env, call_depth).await?;
                 self.push_temporary_root(&actual_value);
-                let expected_value = self.eval_expr(expected, env, call_depth)?;
+                let expected_value = self.eval_expr(expected, env, call_depth).await?;
                 if actual_value == expected_value {
                     Ok(Value::Null)
                 } else {
@@ -2093,20 +2499,17 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn call_function(
+    async fn call_function(
         &self,
         name: &str,
         argument_exprs: &[Expr],
         env: &Env,
         call_depth: u32,
     ) -> Result<Value, RuntimeError> {
-        let prepared = self
-            .callable_functions
-            .get(name)
-            .map(|&position| &self.functions[position])
-            .ok_or_else(|| {
-                RuntimeError::new("RT-CALL-001", format!("unknown runtime function: {name}"))
-            })?;
+        let &index = self.callable_functions.get(name).ok_or_else(|| {
+            RuntimeError::new("RT-CALL-001", format!("unknown runtime function: {name}"))
+        })?;
+        let prepared = &self.functions[index];
         let function = prepared.function;
         if argument_exprs.len() != function.parameters.len() {
             return Err(RuntimeError::new(
@@ -2121,7 +2524,7 @@ impl<'a> Vm<'a> {
             ));
         }
         let _args_guard = TempRootGuard::new(self);
-        let arguments = self.eval_arguments(argument_exprs, env, call_depth)?;
+        let arguments = self.eval_arguments(argument_exprs, env, call_depth).await?;
         let mut frame = Frame::new(prepared.layout.clone());
         for (name, value) in self
             .reason_objects
@@ -2140,7 +2543,12 @@ impl<'a> Vm<'a> {
             frame.set_slot(slot, name, argument);
         }
         let local_env = Rc::new(RefCell::new(frame));
-        let outcome = self.run_function(prepared, &local_env, call_depth + 1)?;
+        self.pending_call.replace(Some((index, local_env)));
+        let outcome = poll_fn(|_| match self.returned.take() {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        })
+        .await?;
         match outcome {
             Outcome::Return(value) => {
                 self.push_temporary_root(&value);
@@ -2164,7 +2572,7 @@ struct ByteCounter(usize);
 
 impl std::io::Write for ByteCounter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
+        self.0 = self.0.saturating_add(bytes.len());
         Ok(bytes.len())
     }
 
@@ -2617,6 +3025,59 @@ mod tests {
     use crate::ir::decode;
 
     #[test]
+    fn sampled_tail_and_semantic_events_hold_one_copy() {
+        use serde_json::json;
+        let program =
+            decode(r#"{"schema":"reason-computation-ir/0.2","calculations":[],"functions":[]}"#)
+                .unwrap();
+        let mut vm = Vm::new(&program);
+        vm.configure_trace(
+            TraceConfig {
+                mode: TraceMode::Sampled,
+                ..Default::default()
+            },
+            true,
+        );
+        for i in 1..=350 {
+            vm.retain_state_event(json!({"event_id": i})).unwrap();
+        }
+        let retained =
+            vm.loop_trace.borrow().len() + vm.sampled_tail.borrow().iter().flatten().count();
+        assert_eq!(retained, 201);
+        let events = vm.loop_trace();
+        assert_eq!(events.len(), retained);
+        assert_eq!(
+            vm.trace_bytes.get(),
+            events.iter().map(managed_memory::encoded).sum::<u64>() as usize
+        );
+        vm.configure_reason_units(ReasonUnitMode::RusWithState);
+        vm.configure_executable_reason_units(ExecutableMode::Full);
+        let evidence = json!({"data": "x".repeat(4096)});
+        for i in 0..3 {
+            vm.semantic_event(
+                "HYPOTHESIS_VERIFIED",
+                json!(i),
+                evidence.clone(),
+                json!([]),
+                json!({}),
+                ReasonUnitSource::LegacyReasoningEvent,
+            )
+            .unwrap();
+        }
+        assert_eq!(vm.reason_structure.borrow().pool.values.len(), 1);
+        assert!(vm
+            .reasoning_trace
+            .borrow()
+            .iter()
+            .all(|e| e["evidence"] == 0));
+        vm.configure_reason_units(ReasonUnitMode::Off);
+        assert!(vm
+            .reasoning_trace()
+            .iter()
+            .all(|e| e["evidence"] == evidence));
+    }
+
+    #[test]
     fn json_member_preserves_unsigned_integer_for_serialization() {
         let object = Value::Json(Rc::new(serde_json::json!({"value": u64::MAX})));
         let member = member_lookup(object, "value").unwrap();
@@ -2641,27 +3102,9 @@ mod tests {
         vm.run_calculations(&program)
     }
 
-    /// Like `run`, but executes on a thread with an explicit, large
-    /// stack, and returns JSON instead of `Value` -- needed only for the
-    /// deep-recursion tests below. `Value` holds `Rc`, which isn't
-    /// `Send`, so results can't cross a `thread::spawn`/`.join()`
-    /// boundary directly; converting to `serde_json::Value` (fully
-    /// owned, no `Rc`) inside the worker thread before it returns
-    /// sidesteps that.
-    ///
-    /// This exists because `cargo test`'s own per-test thread stack is
-    /// markedly smaller than a real process's main thread (how
-    /// `reason-runtime-host` is actually invoked, where the OS default
-    /// already comfortably covers `max_call_depth`'s 128-level default)
-    /// -- without it, `unbounded_recursion_stops_at_max_call_depth_with_rt_call_003`
-    /// below stack-overflows and aborts the whole test binary before the
-    /// depth check ever fires, instead of exercising it. `runtime-cli`'s
-    /// `main` defends against the same underlying risk in production the
-    /// same way (see its `run_main` wrapper) -- the depth check is only
-    /// the *actual*, deterministic limit if the executing thread has
-    /// enough native stack to reach it without overflowing first.
-    fn run_json_on_large_stack(source: &str) -> Result<serde_json::Value, String> {
-        const STACK_SIZE: usize = 64 * 1024 * 1024;
+    // A small fixed native stack must cover even the maximum VM depth.
+    fn run_json_on_small_stack(source: &str) -> Result<serde_json::Value, String> {
+        const STACK_SIZE: usize = 1024 * 1024;
         let source = source.to_string();
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
@@ -3376,7 +3819,7 @@ mod tests {
                 }
             ]
         }"#;
-        let result = run_json_on_large_stack(ir).expect("no runtime error");
+        let result = run_json_on_small_stack(ir).expect("no runtime error");
         assert_eq!(result["Answer"], serde_json::json!(120));
     }
 
@@ -3424,7 +3867,127 @@ mod tests {
                 }
             ]
         }"#;
-        let error_code = run_json_on_large_stack(ir).expect_err("must fail");
+        let error_code = run_json_on_small_stack(ir).expect_err("must fail");
         assert_eq!(error_code, "RT-CALL-003");
+        // Exercise the scheduler far beyond the public protocol ceiling.
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let program = decode(ir).unwrap();
+                let mut vm = Vm::new(&program);
+                vm.max_call_depth = 4096;
+                let err = vm.run_calculations(&program).unwrap_err();
+                assert_eq!(err.code, "RT-CALL-003");
+                assert_eq!(vm.budget.peak_frames.get(), 4097);
+                assert!(vm.active_frames.borrow().is_empty());
+                assert!(vm.temporary_roots.borrow().is_empty());
+                assert_eq!(vm.budget.frame_bytes.get(), 0);
+                vm.configure_instruction_budget(Some(3));
+                assert_eq!(
+                    vm.run_calculations(&program).unwrap_err().code,
+                    "RT-BUDGET-001"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn stop_precedence_and_fresh_execution() {
+        let program = decode(
+            r#"{
+            "schema":"reason-computation-ir/0.2", "calculations":["Answer"],
+            "functions":[{"id":"Answer","parameters":[],"entry_block":"entry",
+              "blocks":[{"id":"entry","instructions":[],"terminator":{"kind":"result",
+                "value":{"op":"const","kind":"int","value":42}}}]}]
+        }"#,
+        )
+        .unwrap();
+        let mut vm = Vm::new(&program);
+        let token = CancellationToken::default();
+        vm.configure_execution_control(Some(token.clone()), Some(Duration::ZERO));
+        std::thread::spawn(move || token.cancel()).join().unwrap();
+        assert_eq!(
+            vm.run_calculations(&program).unwrap_err().code,
+            "RT-CANCEL-001"
+        );
+        vm.configure_execution_control(None, Some(Duration::ZERO));
+        assert_eq!(
+            vm.run_calculations(&program).unwrap_err().code,
+            "RT-DEADLINE-001"
+        );
+        vm.configure_execution_control(None, Some(Duration::from_secs(10)));
+        vm.budget
+            .control
+            .started
+            .set(Some(Instant::now() - Duration::from_secs(20)));
+        assert_eq!(
+            vm.budget.control.check().unwrap_err().code,
+            "RT-DEADLINE-001"
+        );
+        assert_eq!(vm.run_calculations(&program).unwrap()[0].1, Value::Int(42));
+    }
+
+    #[test]
+    fn deadline_unwinds_suspended_callers_and_trace_state() {
+        let program = decode(r#"{
+            "schema":"reason-computation-ir/0.2","calculations":["Answer"],
+            "functions":[
+              {"id":"fn.Spin","parameters":[],"entry_block":"loop",
+               "blocks":[{"id":"loop","instructions":[],"terminator":{"kind":"jump","target":"loop"}}]},
+              {"id":"Answer","parameters":[],"entry_block":"entry",
+               "blocks":[{"id":"entry","instructions":[],"terminator":{"kind":"result",
+                 "value":{"op":"binary","operator":"Add","left":{"op":"const","kind":"int","value":1},
+                 "right":{"op":"call_function","name":"Spin","arguments":[]}}}}]}]
+        }"#).unwrap();
+        let mut vm = Vm::new(&program);
+        vm.max_loop_iterations = u64::MAX;
+        vm.configure_memory_budget(Some(100_000));
+        vm.configure_trace(TraceConfig::default(), true);
+        vm.configure_execution_control(None, Some(Duration::from_millis(25)));
+        assert_eq!(
+            vm.run_calculations(&program).unwrap_err().code,
+            "RT-DEADLINE-001"
+        );
+        assert_eq!(vm.budget.peak_frames.get(), 2);
+        assert_eq!(vm.budget.frame_bytes.get(), 0);
+        assert!(vm.active_frames.borrow().is_empty());
+        assert!(vm.temporary_roots.borrow().is_empty());
+        assert!(vm.trace_states.borrow().is_empty());
+        assert!(vm.pending_call.borrow().is_none());
+        assert!(vm.returned.borrow().is_none());
+        vm.configure_execution_control(None, None);
+        vm.configure_instruction_budget(Some(10));
+        assert_eq!(
+            vm.run_calculations(&program).unwrap_err().code,
+            "RT-BUDGET-001"
+        );
+    }
+
+    #[test]
+    fn stopped_graph_does_not_report_unknown() {
+        let token = CancellationToken::default();
+        token.cancel();
+        let control = ExecutionControl {
+            token: Some(token),
+            ..Default::default()
+        };
+        let array = |items| Value::Array(Rc::new(RefCell::new(items)));
+        let args = [
+            array(vec![]),
+            array(vec![]),
+            array(vec![Value::Int(1)]),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(1),
+        ];
+        assert_eq!(
+            crate::graph_dispatch::summarize_controlled(&args, &control)
+                .unwrap_err()
+                .code,
+            "RT-CANCEL-001"
+        );
     }
 }

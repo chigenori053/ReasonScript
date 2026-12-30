@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reasonscript.dev/schemas/runtime_trace_record.schema.json",
+  "title": "ReasonScript Trace JSON Lines Record 1.0",
+  "type": "object",
+  "required": ["sequence", "category", "event"],
+  "properties": {
+    "sequence": {"type": "integer", "minimum": 1},
+    "category": {"enum": ["loop_trace", "tensor_trace", "vision_trace", "reasoning_trace", "complex_trace"]},
+    "event": {"type": "object"}
+  },
+  "additionalProperties": false
+}

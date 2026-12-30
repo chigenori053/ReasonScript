@@ -106,14 +106,16 @@ fn pointer(path: &[String]) -> String {
         .collect()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct LoopFrame {
     iteration: i64,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct TraceState {
     state: BTreeMap<String, Json>,
     digest: [u8; 32],
+    #[serde(skip)]
     aliases: HashMap<Identity, BTreeSet<Path>>,
     loops: HashMap<String, Vec<LoopFrame>>,
     previous_hash: Option<String>,
@@ -123,6 +125,14 @@ pub struct TraceState {
 }
 
 impl TraceState {
+    pub(crate) fn restore_aliases(&mut self, new: &mut Self) {
+        self.aliases = std::mem::take(&mut new.aliases);
+    }
+    pub(crate) fn managed_bytes(&self) -> u64 {
+        use crate::vm::managed_memory::encoded;
+        encoded(&self.state).saturating_add(encoded(&self.changes))
+    }
+
     pub fn new<'v>(env: impl IntoIterator<Item = (&'v str, &'v Value)>) -> Self {
         let mut result = Self::default();
         for (name, value) in env {

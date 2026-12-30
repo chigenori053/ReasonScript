@@ -6,8 +6,11 @@ license = "Apache-2.0"
 description = "reason-computation-ir/0.1 decoder and basic-block VM (Phase 3 primitives, Phase 4 Tensor forward)."
 
 [dependencies]
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+tempfile = "3"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Checkpointed JSON evidence and trace hashes must survive a round trip.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 ryu = "1.0"
 num-rational = "0.4"

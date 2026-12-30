@@ -1,3 +1,7 @@
+#[path = "reason_journal.rs"]
+mod reason_journal;
+use serde::Serialize;
+use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::{self, Write};
@@ -27,13 +31,13 @@ impl ExecutableMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ReasonUnitSource {
     Runtime,
     LegacyReasoningEvent,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ExecutableKind {
     Hypothesis,
     Verification,
@@ -42,7 +46,7 @@ pub enum ExecutableKind {
     TerminationCheck,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TerminalStatus {
     Verified,
     Rejected,
@@ -372,7 +376,7 @@ pub(crate) struct ExecutableReasonUnit {
     pub(crate) source: ReasonUnitSource,
     subject: serde_json::Value,
     input: serde_json::Value,
-    output: serde_json::Value,
+    output: Option<usize>,
     evidence_refs: Vec<String>,
     status: &'static str,
     pub(crate) terminal_status: Option<TerminalStatus>,
@@ -418,17 +422,83 @@ impl ReasonUnitMode {
     }
 }
 
+/// Indices are assigned in first-use order. Compare wire bytes on a digest
+/// match so key ordering, signed zero and hash collisions cannot merge values.
+#[derive(Default)]
+pub(crate) struct EvidencePool {
+    pub(crate) values: Vec<Json>,
+    by_digest: std::collections::HashMap<[u8; 32], Vec<usize>>,
+    bytes: u64,
+}
+
+impl EvidencePool {
+    pub(crate) fn intern(&mut self, value: &Json) -> usize {
+        let wire = serde_json::to_vec(value).unwrap();
+        let bucket = self
+            .by_digest
+            .entry(Sha256::digest(&wire).into())
+            .or_default();
+        for &id in bucket.iter() {
+            if serde_json::to_vec(&self.values[id]).unwrap() == wire {
+                return id;
+            }
+        }
+        let id = self.values.len();
+        bucket.push(id);
+        self.values.push(value.clone());
+        // Digest, index and deterministic slot cost, plus one encoded payload.
+        self.bytes = self.bytes.saturating_add(72 + wire.len() as u64);
+        id
+    }
+
+    pub(crate) fn view(&self, index: usize, compact: bool) -> Payload<'_> {
+        if compact {
+            Payload::Index(index)
+        } else {
+            Payload::Value(&self.values[index])
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum Payload<'a> {
+    Index(usize),
+    Value(&'a Json),
+}
+
+#[derive(Serialize)]
+pub(crate) struct Evidence {
+    pub(crate) id: String,
+    kind: String,
+    subject: Json,
+    value: usize,
+    source_ru: String,
+}
+
+#[derive(Serialize)]
+struct EvidenceView<'a> {
+    id: &'a str,
+    kind: &'a str,
+    subject: &'a Json,
+    value: Payload<'a>,
+    source_ru: &'a str,
+}
+
 #[derive(Default)]
 pub struct ReasonStructure {
+    pub(crate) history: crate::vm::checkpoint::History,
+    journal: Option<Box<reason_journal::Journal>>,
+    pub(crate) pool: EvidencePool,
     mode: ReasonUnitMode,
     units: Vec<serde_json::Value>,
     execution_states: Vec<serde_json::Value>,
     execution_bindings: Vec<serde_json::Value>,
-    evidence: Vec<serde_json::Value>,
+    evidence: Vec<Evidence>,
     execution_relations: Vec<serde_json::Value>,
     executable_mode: ExecutableMode,
     executable_units: Vec<ExecutableReasonUnit>,
-    executable_evidence: Vec<serde_json::Value>,
+    executable_evidence: Vec<Evidence>,
     executable_relations: Vec<serde_json::Value>,
     executable_sequence: Vec<serde_json::Value>,
     executable_lifecycle: Vec<serde_json::Value>,
@@ -535,11 +605,7 @@ impl ReasonStructure {
 
     pub(crate) fn executable_causal_parts(
         &self,
-    ) -> (
-        &[ExecutableReasonUnit],
-        &[serde_json::Value],
-        &[serde_json::Value],
-    ) {
+    ) -> (&[ExecutableReasonUnit], &[Evidence], &[serde_json::Value]) {
         (
             &self.executable_units,
             &self.executable_evidence,
@@ -557,11 +623,10 @@ impl ReasonStructure {
     }
 
     pub(crate) fn evidence_ref_for_ru(&self, ru_ref: &str) -> Option<String> {
-        self.executable_evidence.iter().rev().find_map(|evidence| {
-            (evidence["source_ru"].as_str() == Some(ru_ref))
-                .then(|| evidence["id"].as_str().map(str::to_owned))
-                .flatten()
-        })
+        self.executable_evidence
+            .iter()
+            .rev()
+            .find_map(|evidence| (evidence.source_ru == ru_ref).then(|| evidence.id.clone()))
     }
 
     pub(crate) fn record_reason_relation(
@@ -570,6 +635,13 @@ impl ReasonStructure {
         source_ref: &str,
         target_ref: &str,
     ) -> Result<(), &'static str> {
+        self.history.push(|| {
+            crate::vm::checkpoint::Action::Relation(
+                kind.into(),
+                source_ref.into(),
+                target_ref.into(),
+            )
+        });
         const KINDS: &[&str] = &[
             "PRODUCES", "REQUIRES", "ENABLES", "PREVENTS", "DERIVES", "VERIFIES", "REJECTS",
             "UPDATES",
@@ -585,7 +657,7 @@ impl ReasonStructure {
             return Ok(());
         }
         self.executable_relations.push(serde_json::json!({
-            "id": format!("relation:ru:{:08}", self.executable_relations.len() + 1),
+            "id": format!("relation:ru:{:08}", self.executable_metrics[17] + 1),
             "kind": kind,
             "source_ref": source_ref,
             "target_ref": target_ref,
@@ -605,6 +677,15 @@ impl ReasonStructure {
         if self.executable_mode == ExecutableMode::Off {
             return None;
         }
+        self.history.push(|| {
+            crate::vm::checkpoint::Action::Begin(
+                kind,
+                source,
+                operation.into(),
+                subject.clone(),
+                input.clone(),
+            )
+        });
         let sequence = self.executable_metrics[0] + 1;
         self.executable_metrics[0] += 1; // created
         self.executable_metrics[1] += 1; // activated
@@ -647,7 +728,7 @@ impl ReasonStructure {
             source,
             subject,
             input,
-            output: serde_json::Value::Null,
+            output: None,
             evidence_refs: Vec::new(),
             status: "ACTIVE",
             terminal_status: None,
@@ -660,7 +741,7 @@ impl ReasonStructure {
             .push(serde_json::json!([id, "ACTIVE", 1]));
         self.executable_units.push(unit);
         self.state_causality
-            .link_next_ru(RuRef(self.executable_units.len() as u32 - 1), kind);
+            .link_next_ru(RuRef(sequence as u32 - 1), kind);
         Some(ExecutableHandle::Full(self.executable_units.len() - 1))
     }
 
@@ -673,6 +754,14 @@ impl ReasonStructure {
         evidence_value: serde_json::Value,
     ) -> Result<(), &'static str> {
         let Some(handle) = handle else { return Ok(()) };
+        self.history.push(|| {
+            crate::vm::checkpoint::Action::Finish(
+                terminal,
+                output.clone(),
+                evidence_kind.map(String::from),
+                evidence_value.clone(),
+            )
+        });
         if let ExecutableHandle::Count {
             sequence,
             kind,
@@ -721,7 +810,7 @@ impl ReasonStructure {
             self.executable_metrics[7] += 1;
             return Err("RU-LIFECYCLE-001");
         }
-        unit.output = output;
+        unit.output = Some(self.pool.intern(&output));
         unit.terminal_status = Some(terminal);
         unit.status = "COMPLETED";
         unit.lifecycle_revision += 1;
@@ -744,22 +833,22 @@ impl ReasonStructure {
         }
         let mut evidence_ref = None;
         if let Some(kind) = evidence_kind {
-            let evidence_id = format!("evidence:ru:{:08}", self.executable_evidence.len() + 1);
+            let evidence_id = format!("evidence:ru:{:08}", self.executable_metrics[15] + 1);
             unit.evidence_refs.push(evidence_id.clone());
-            self.executable_evidence.push(serde_json::json!({
-                "id": evidence_id,
-                "kind": kind,
-                "subject": unit.subject,
-                "value": evidence_value,
-                "source_ru": unit.id,
-            }));
+            self.executable_evidence.push(Evidence {
+                id: evidence_id.clone(),
+                kind: kind.into(),
+                subject: unit.subject.clone(),
+                value: self.pool.intern(&evidence_value),
+                source_ru: unit.id.clone(),
+            });
             self.executable_relations.push(serde_json::json!({
-                "id": format!("relation:ru:{:08}", self.executable_relations.len() + 1),
+                "id": format!("relation:ru:{:08}", self.executable_metrics[17] + 1),
                 "kind": "PRODUCES",
                 "source_ref": unit.id,
                 "target_ref": evidence_id,
             }));
-            evidence_ref = Some(EvidenceRef(self.executable_evidence.len() as u32 - 1));
+            evidence_ref = Some(EvidenceRef(self.executable_metrics[15] as u32));
         }
         self.executable_sequence.push(serde_json::json!([
             unit.semantic_signature,
@@ -775,7 +864,14 @@ impl ReasonStructure {
                 &unit.subject,
             ) {
                 Ok(Some(effect)) => {
-                    self.apply_state_effect(RuRef(index as u32), effect, evidence_ref);
+                    self.apply_state_effect(
+                        RuRef(
+                            index as u32
+                                + self.journal.as_ref().map_or(0, |j| j.ru_ids.len() as u32),
+                        ),
+                        effect,
+                        evidence_ref,
+                    );
                 }
                 Ok(None) => {}
                 Err(code) => self.reasoning_state.diagnose(code),
@@ -817,26 +913,79 @@ impl ReasonStructure {
         self.finish_executable(handle, terminal, evidence.clone(), evidence_kind, evidence)
     }
 
-    pub fn executable_trace(&self) -> serde_json::Value {
+    fn evidence_views<'a>(&'a self, rows: &'a [Evidence], compact: bool) -> Vec<EvidenceView<'a>> {
+        rows.iter()
+            .map(|e| EvidenceView {
+                id: &e.id,
+                kind: &e.kind,
+                subject: &e.subject,
+                value: self.pool.view(e.value, compact),
+                source_ru: &e.source_ru,
+            })
+            .collect()
+    }
+
+    pub fn executable_trace(&self) -> Json {
+        serde_json::to_value(self.executable_view(false)).unwrap()
+    }
+
+    pub(crate) fn executable_view(&self, compact: bool) -> impl Serialize + '_ {
         let full = self.executable_mode == ExecutableMode::Full;
         let sequence_hash = if full {
-            hash(&self.executable_sequence)
+            self.journal
+                .as_ref()
+                .map_or_else(|| hash(&self.executable_sequence), |j| j.sequence.finish())
         } else {
             self.executable_sequence_hash.finish()
         };
         let lifecycle_hash = if full {
-            hash(&self.executable_lifecycle)
+            self.journal.as_ref().map_or_else(
+                || hash(&self.executable_lifecycle),
+                |j| j.lifecycle.finish(),
+            )
         } else {
             self.executable_lifecycle_hash.finish()
         };
-        serde_json::json!({
-            "mode": match self.executable_mode { ExecutableMode::Off => "off", ExecutableMode::Count => "count", ExecutableMode::Full => "full" },
-            "reason_units": if full { self.executable_units.iter().map(executable_json).collect::<Vec<_>>() } else { Vec::new() },
-            "evidence": if full { self.executable_evidence.clone() } else { Vec::new() },
-            "relations": if full { self.executable_relations.clone() } else { Vec::new() },
-            "ru_sequence_hash": sequence_hash,
-            "ru_lifecycle_hash": lifecycle_hash,
-        })
+        #[derive(Serialize)]
+        struct Trace<'a> {
+            mode: &'static str,
+            reason_units: Vec<UnitView<'a>>,
+            evidence: Vec<EvidenceView<'a>>,
+            relations: &'a [Json],
+            ru_sequence_hash: String,
+            ru_lifecycle_hash: String,
+        }
+        Trace {
+            mode: match self.executable_mode {
+                ExecutableMode::Off => "off",
+                ExecutableMode::Count => "count",
+                ExecutableMode::Full => "full",
+            },
+            reason_units: if full {
+                self.unit_views(compact)
+            } else {
+                vec![]
+            },
+            evidence: if full {
+                self.evidence_views(&self.executable_evidence, compact)
+            } else {
+                vec![]
+            },
+            relations: if full {
+                &self.executable_relations
+            } else {
+                &[]
+            },
+            ru_sequence_hash: sequence_hash,
+            ru_lifecycle_hash: lifecycle_hash,
+        }
+    }
+
+    fn unit_views(&self, compact: bool) -> Vec<UnitView<'_>> {
+        self.executable_units
+            .iter()
+            .map(|unit| unit_view(unit, &self.pool, compact))
+            .collect()
     }
 
     pub fn record(
@@ -848,7 +997,15 @@ impl ReasonStructure {
         if self.mode == ReasonUnitMode::Off {
             return;
         }
-        let sequence = self.units.len() + 1;
+        self.history.push(|| {
+            crate::vm::checkpoint::Action::Record(
+                event_type.into(),
+                subject.clone(),
+                evidence_value.clone(),
+            )
+        });
+        let sequence =
+            self.units.len() + 1 + self.journal.as_ref().map_or(0, |j| j.units.items as usize);
         let ru_id = format!("ru:reasoning-event:{sequence:08}");
         let (kind, status) = classify(event_type);
         self.units.push(serde_json::json!({
@@ -857,13 +1014,13 @@ impl ReasonStructure {
             "content": {"subject": subject, "event_type": event_type},
         }));
         let evidence_id = format!("evidence:reasoning:{sequence:08}");
-        self.evidence.push(serde_json::json!({
-            "id": evidence_id,
-            "kind": evidence_kind(event_type),
-            "subject": subject,
-            "value": evidence_value,
-            "source_ru": ru_id,
-        }));
+        self.evidence.push(Evidence {
+            id: evidence_id.clone(),
+            kind: evidence_kind(event_type).into(),
+            subject: subject.clone(),
+            value: self.pool.intern(evidence_value),
+            source_ru: ru_id.clone(),
+        });
         let relation_id = format!("execution-relation:reasoning:{sequence:08}");
         self.execution_relations.push(serde_json::json!({
             "id": relation_id,
@@ -873,7 +1030,7 @@ impl ReasonStructure {
         }));
 
         if self.mode.has_execution_states() {
-            let revision = self.execution_states.len();
+            let revision = sequence - 1;
             self.execution_states.push(serde_json::json!({
                 "id": format!("state:reasoning@rev{revision}"),
                 "revision": revision,
@@ -917,41 +1074,91 @@ impl ReasonStructure {
         reasonscript_native_reasonunit_runtime::rcp::RCPPayload::from_runtime_trace(&self.trace())
     }
 
-    pub fn trace(&self) -> serde_json::Value {
+    pub fn trace(&self) -> Json {
+        serde_json::to_value(self.structure_view(false)).unwrap()
+    }
+
+    pub(crate) fn structure_view(&self, compact: bool) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct Trace<'a> {
+            schema: &'static str,
+            mode: &'a str,
+            reason_units: &'a [Json],
+            reason_structures: Vec<Json>,
+            spatial_objects: [Json; 0],
+            relations: [Json; 0],
+            evidence: Vec<EvidenceView<'a>>,
+            execution_states: &'a [Json],
+            execution_bindings: &'a [Json],
+            execution_relations: &'a [Json],
+            hashes: Json,
+        }
         let structures = self.structures();
-        serde_json::json!({
-            "schema": reasonscript_native_reasonunit_runtime::structure::TRACE_SCHEMA,
-            "mode": self.mode.as_str(),
-            "reason_units": self.units,
-            "reason_structures": structures,
-            "spatial_objects": [],
-            "relations": [],
-            "evidence": self.evidence,
-            "execution_states": self.execution_states,
-            "execution_bindings": self.execution_bindings,
-            "execution_relations": self.execution_relations,
-            "hashes": {
-                "ru_sequence_hash": ru_hash(&self.units),
-                "reason_structure_hash": hash(&structures),
-                "spatial_object_hash": hash(&[]),
-                "execution_state_sequence_hash": state_hash(&self.execution_states),
-                "execution_binding_sequence_hash": hash(&self.execution_bindings),
-                "hypothesis_sequence_hash": hypothesis_hash(&self.units, &self.evidence),
+        Trace {
+            schema: reasonscript_native_reasonunit_runtime::structure::TRACE_SCHEMA,
+            mode: self.mode.as_str(),
+            reason_units: &self.units,
+            spatial_objects: [],
+            relations: [],
+            evidence: self.evidence_views(&self.evidence, compact),
+            execution_states: &self.execution_states,
+            execution_bindings: &self.execution_bindings,
+            execution_relations: &self.execution_relations,
+            hashes: if let Some(j) = &self.journal {
+                j.hashes(self.mode)
+            } else {
+                serde_json::json!({
+                    "ru_sequence_hash": ru_hash(&self.units),
+                    "reason_structure_hash": hash(&structures),
+                    "spatial_object_hash": hash(&[]),
+                    "execution_state_sequence_hash": state_hash(&self.execution_states),
+                    "execution_binding_sequence_hash": hash(&self.execution_bindings),
+                    "hypothesis_sequence_hash": hypothesis_hash(&self.units, &self.evidence, &self.pool),
+                })
+            },
+            reason_structures: structures,
+        }
+    }
+
+    pub(crate) fn managed_bytes(&self) -> u64 {
+        use crate::vm::managed_memory::encoded;
+        let mut bytes = self
+            .pool
+            .bytes
+            .saturating_add(self.journal.as_ref().map_or(0, |j| j.live_bytes));
+        for rows in [&self.evidence, &self.executable_evidence] {
+            if !rows.is_empty() {
+                bytes = bytes.saturating_add(encoded(rows));
             }
-        })
+        }
+        for rows in [
+            &self.units,
+            &self.execution_states,
+            &self.execution_bindings,
+            &self.execution_relations,
+            &self.executable_relations,
+            &self.executable_sequence,
+            &self.executable_lifecycle,
+        ] {
+            if !rows.is_empty() {
+                bytes = bytes.saturating_add(encoded(rows));
+            }
+        }
+        for unit in &self.executable_units {
+            bytes = bytes.saturating_add(encoded(&unit_view(unit, &self.pool, true)));
+        }
+        bytes
+            .saturating_add(self.state_causality.managed_bytes())
+            .saturating_add(self.reasoning_state.managed_bytes())
     }
 
     pub fn metrics(&self, vm_instruction_count: u64) -> serde_json::Value {
         // Deterministic managed-allocation proxy: VM value slots plus retained
         // ReasonStructure payload. This is intentionally allocator-independent
         // so Model G/H runs remain comparable across platforms and allocators.
-        let executable_bytes = serialized_len(
-            &self
-                .executable_units
-                .iter()
-                .map(executable_json)
-                .collect::<Vec<_>>(),
-        ) + serialized_len(&self.executable_evidence)
+        let unit_bytes = serialized_len(&self.unit_views(false));
+        let executable_bytes = unit_bytes
+            + serialized_len(&self.evidence_views(&self.executable_evidence, false))
             + serialized_len(&self.executable_relations)
             + serialized_len(&self.executable_sequence)
             + serialized_len(&self.executable_lifecycle);
@@ -1005,7 +1212,7 @@ impl ReasonStructure {
             "ru_sequence_hash": ru_hash(&self.units),
             "execution_state_sequence_hash": state_hash(&self.execution_states),
             "execution_binding_sequence_hash": hash(&self.execution_bindings),
-            "hypothesis_sequence_hash": hypothesis_hash(&self.units, &self.evidence),
+            "hypothesis_sequence_hash": hypothesis_hash(&self.units, &self.evidence, &self.pool),
             "allocation_count": managed_allocation_count,
             "allocated_bytes": managed_base_bytes + executable_bytes as u64,
             "peak_live_bytes": managed_base_bytes + executable_bytes as u64,
@@ -1048,7 +1255,7 @@ impl ReasonStructure {
                 "ru_canonical_value_visits": self.executable_metrics[18],
                 "ru_canonical_cache_hits": self.executable_metrics[19],
                 "ru_serializer_fallback_count": self.executable_metrics[20],
-                "ru_serialized_bytes": if self.executable_mode == ExecutableMode::Full { serialized_len(&self.executable_units.iter().map(executable_json).collect::<Vec<_>>()) } else { 0 },
+                "ru_serialized_bytes": if self.executable_mode == ExecutableMode::Full { unit_bytes } else { 0 },
                 "ruvmr": if self.executable_metrics[2] == 0 { serde_json::Value::Null } else { serde_json::json!(vm_instruction_count as f64 / self.executable_metrics[2] as f64) },
                 "ru_sequence_hash": sequence_hash,
                 "ru_lifecycle_hash": lifecycle_hash,
@@ -1058,19 +1265,31 @@ impl ReasonStructure {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
         }
+        if let Some(j) = &self.journal {
+            j.metrics(
+                &mut metrics,
+                self.mode,
+                self.executable_mode,
+                vm_instruction_count,
+            );
+        }
         metrics
     }
 }
 
 impl RefResolver for ReasonStructure {
     fn ru_id(&self, ru: RuRef) -> &str {
+        if let Some(j) = &self.journal {
+            return &j.ru_ids[ru.0 as usize];
+        }
         &self.executable_units[ru.0 as usize].id
     }
 
     fn evidence_id(&self, evidence: EvidenceRef) -> &str {
-        self.executable_evidence[evidence.0 as usize]["id"]
-            .as_str()
-            .unwrap_or_default()
+        if let Some(j) = &self.journal {
+            return &j.evidence_ids[evidence.0 as usize];
+        }
+        &self.executable_evidence[evidence.0 as usize].id
     }
 }
 
@@ -1166,21 +1385,41 @@ fn executable_event(event_type: &str) -> (ExecutableKind, TerminalStatus, Option
     }
 }
 
-fn executable_json(unit: &ExecutableReasonUnit) -> serde_json::Value {
-    serde_json::json!({
-        "id": unit.id,
-        "semantic_signature": unit.semantic_signature,
-        "kind": executable_kind(unit.kind),
-        "source": executable_source(unit.source),
-        "subject": unit.subject,
-        "input": unit.input,
-        "output": unit.output,
-        "evidence_refs": unit.evidence_refs,
-        "status": unit.status,
-        "terminal_status": unit.terminal_status.map(terminal_status),
-        "lifecycle_revision": unit.lifecycle_revision,
-        "lifecycle": unit.lifecycle,
-    })
+#[derive(Serialize)]
+struct UnitView<'a> {
+    id: &'a str,
+    semantic_signature: &'a str,
+    kind: &'static str,
+    source: &'static str,
+    subject: &'a Json,
+    input: &'a Json,
+    output: Option<Payload<'a>>,
+    evidence_refs: &'a [String],
+    status: &'static str,
+    terminal_status: Option<&'static str>,
+    lifecycle_revision: u64,
+    lifecycle: &'a [&'static str],
+}
+
+fn unit_view<'a>(
+    unit: &'a ExecutableReasonUnit,
+    pool: &'a EvidencePool,
+    compact: bool,
+) -> UnitView<'a> {
+    UnitView {
+        id: &unit.id,
+        semantic_signature: &unit.semantic_signature,
+        kind: executable_kind(unit.kind),
+        source: executable_source(unit.source),
+        subject: &unit.subject,
+        input: &unit.input,
+        output: unit.output.map(|id| pool.view(id, compact)),
+        evidence_refs: &unit.evidence_refs,
+        status: unit.status,
+        terminal_status: unit.terminal_status.map(terminal_status),
+        lifecycle_revision: unit.lifecycle_revision,
+        lifecycle: &unit.lifecycle,
+    }
 }
 
 fn canonical(value: &serde_json::Value) -> String {
@@ -1243,8 +1482,8 @@ fn hash(values: &[serde_json::Value]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-fn serialized_len(values: &[serde_json::Value]) -> usize {
-    serde_json::to_vec(values).map_or(0, |value| value.len())
+fn serialized_len<T: Serialize>(values: &[T]) -> usize {
+    crate::vm::managed_memory::encoded(values) as usize
 }
 
 fn ru_hash(units: &[serde_json::Value]) -> String {
@@ -1265,26 +1504,48 @@ fn state_hash(states: &[serde_json::Value]) -> String {
     hash(&tuples)
 }
 
-fn hypothesis_hash(units: &[serde_json::Value], evidence: &[serde_json::Value]) -> String {
+fn hypothesis_hash(units: &[Json], evidence: &[Evidence], pool: &EvidencePool) -> String {
     let tuples: Vec<_> = units
         .iter()
         .zip(evidence)
         .filter(|(unit, _)| matches!(unit["kind"].as_str(), Some("HYPOTHESIS" | "VERIFICATION")))
         .map(|(unit, evidence)| {
-            serde_json::json!([
-                unit["content"]["event_type"],
-                unit["content"]["subject"],
-                evidence["value"]
-            ])
+            [
+                &unit["content"]["event_type"],
+                &unit["content"]["subject"],
+                &pool.values[evidence.value],
+            ]
         })
         .collect();
-    hash(&tuples)
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &tuples).unwrap();
+    format!("sha256:{:x}", digest.finalize())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::reasoning_state::{ReasonStateField, ReasonStateValue};
+
+    #[test]
+    fn pool_preserves_wire_identity_and_checks_digest_matches() {
+        use serde_json::json;
+        let mut pool = EvidencePool::default();
+        for (id, value) in [json!(0), json!(0.0), json!(-0.0), json!("0"), json!(null)]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(pool.intern(value), id);
+            assert_eq!(pool.intern(value), id);
+        }
+        let other = json!("distinct");
+        pool.by_digest.insert(
+            Sha256::digest(serde_json::to_vec(&other).unwrap()).into(),
+            vec![0],
+        );
+        assert_eq!(pool.intern(&other), 5);
+        assert_eq!(pool.intern(&other), 5);
+    }
 
     #[test]
     fn structural_modes_separate_state_and_never_invent_spatial_objects() {

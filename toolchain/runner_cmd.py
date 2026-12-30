@@ -173,6 +173,10 @@ def _collect_package(
                 max_loop_iterations=manifest.max_loop_iterations,
                 max_input_elements=manifest.max_input_elements,
                 max_input_bytes=manifest.max_input_bytes,
+                max_execution_ms=manifest.max_execution_ms,
+                max_managed_bytes=manifest.max_managed_bytes,
+                max_vm_instructions=manifest.max_vm_instructions,
+                max_output_bytes=manifest.max_output_bytes,
             )
         except RustDispatchError as error:
             if error.reason in _INFRASTRUCTURE_REASONS:

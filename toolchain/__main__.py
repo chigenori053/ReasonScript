@@ -102,6 +102,60 @@ def _dispatch(args: list[str]) -> int:
         from toolchain.migrate_extensions_cmd import run
         return run(args[2:], Path.cwd())
 
+    if command == "run":
+        choices = {"--trace-scope": ("events", "all"), "--trace-graph": ("memory", "disk")}
+        trace_options = (*choices, "--trace-max-file-bytes", "--trace-max-graph-bytes")
+        ck_flags = ("--checkpoint-output", "--pause-after-steps", "--resume")
+        split_options = (*ck_flags, *trace_options, "--max-execution-ms", "--trace-output")
+        args = [part for arg in args for part in (
+            arg.split("=", 1) if arg.partition("=")[0] in split_options else [arg]
+        )]
+        if "--incremental" in args and (args.count("--incremental") != 1 or
+                                        "--resume" not in args or "--checkpoint-output" not in args):
+            print("--incremental requires --resume and --checkpoint-output", file=sys.stderr)
+            return 2
+        for flag in ck_flags:
+            if flag in args:
+                value = _option_arg(args, flag) or ""
+                if args.count(flag) != 1 or not value or value.startswith("-") or "--resident" in args:
+                    print(f"{flag} requires one value and non-resident execution", file=sys.stderr)
+                    return 2
+        if "--pause-after-steps" in args or "--checkpoint-output" in args:
+            steps = _option_arg(args, "--pause-after-steps") or ""
+            if not ("--checkpoint-output" in args and steps.isascii() and steps.isdecimal()
+                    and len(steps) <= 20 and 0 < int(steps) < 2**64):
+                print("--checkpoint-output requires --pause-after-steps N (positive integer)", file=sys.stderr)
+                return 2
+        for flag in trace_options:
+            if flag in args:
+                value = _option_arg(args, flag) or ""
+                valid = value in choices[flag] if flag in choices else (
+                    value.isascii() and value.isdecimal() and len(value) <= 20 and int(value) < 2**64)
+                if args.count(flag) != 1 or not valid or "--trace-output" not in args:
+                    print(f"{flag} requires one valid value and --trace-output", file=sys.stderr)
+                    return 2
+        disk = _option_arg(args, "--trace-graph") == "disk"
+        if disk and _option_arg(args, "--trace-scope") != "all":
+            print("--trace-graph disk requires --trace-scope all", file=sys.stderr)
+            return 2
+        if "--trace-max-graph-bytes" in args and not disk:
+            print("--trace-max-graph-bytes requires --trace-graph disk", file=sys.stderr)
+            return 2
+        if "--trace-output" in args:
+            destination = _option_arg(args, "--trace-output")
+            if args.count("--trace-output") != 1 or not destination or destination.startswith("-"):
+                print("--trace-output requires one relative path", file=sys.stderr)
+                return 2
+        if "--max-execution-ms" in args:
+            from toolchain.cli_args import execution_ms
+            try:
+                if args.count("--max-execution-ms") > 1:
+                    raise ValueError("duplicate --max-execution-ms")
+                execution_ms(_option_arg(args, "--max-execution-ms") or "")
+            except ValueError as error:
+                print(error, file=sys.stderr)
+                return 2
+
     project_root = Path.cwd()
     package = _package_arg(args[1:])
 
@@ -112,6 +166,15 @@ def _dispatch(args: list[str]) -> int:
             entry = _option_arg(args[1:], "--entry")
             route, root = source_route(project_root / source, entry=entry)
             if route == "graph":
+                if any(flag in args for flag in ck_flags):
+                    print("checkpoints require VM execution", file=sys.stderr)
+                    return 2
+                if "--trace-output" in args:
+                    print("--trace-output applies only to VM execution", file=sys.stderr)
+                    return 2
+                if "--max-execution-ms" in args:
+                    print("--max-execution-ms applies only to VM execution", file=sys.stderr)
+                    return 2
                 from toolchain.reason_object_graph_cmd import run
                 options = args[1:]
                 options.remove(source)
@@ -363,13 +426,22 @@ def _command_usage(command: str) -> None:
         print("  <entry>            Run a specific calculation or module entry in project mode")
         print()
         print("Options:")
-        print("  --resident         read run, reset or quit on stdin for a standalone calculation")
+        print("  --resident         read run, cancel, reset or quit on stdin for a standalone calculation")
+        print("  --checkpoint-output PATH --pause-after-steps N  Pause at a VM boundary (--allow-write)")
+        print("  --incremental      Save changes relative to --resume (retain all ancestors)")
+        print("  --resume PATH      Resume a trusted checkpoint (--allow-read)")
+        print("  --max-execution-ms <n>  Limit VM execution time in milliseconds")
         print("  --runtime-only     omit IDE views for standalone calculations")
         print("  --device <mode>    cpu, auto or gpu (auto and gpu default to native-fast)")
         print("  --entry <entry>    Specify calculation entry point (e.g. Main or Module::Calc)")
         print("  --package <pkg>    Target a specific workspace package")
         print("  --trace[=MODE]     Record a trace: off (default), delta, full, or sampled;")
         print("                     bare --trace selects delta")
+        print("  --trace-output PATH  Stream VM events to a new JSON Lines file (--allow-write)")
+        print("  --trace-scope all    Also record Reason Units, Evidence and native causal analysis")
+        print("  --trace-max-file-bytes N  Limit the entire JSON Lines file")
+        print("  --trace-graph disk   Use a temporary causal graph with --trace-scope all")
+        print("  --trace-max-graph-bytes N  Limit the temporary graph database")
         print("  --allow-read       Grant read permissions to runtime resource root")
         print("  --allow-write      Grant write permissions to runtime resource root")
         print("  --json             Emit execution results and traces in machine-readable JSON")
@@ -432,9 +504,16 @@ def _command_usage(command: str) -> None:
 
 def _trace_config(args: list[str]) -> dict:
     # Tracing is opt-in; bare --trace selects delta.
-    mode = "delta" if "--trace" in args else "off"
+    output = _option_arg(args, "--trace-output")
+    mode = "delta" if "--trace" in args or output else "off"
     config = {"mode": next((arg.split("=", 1)[1] for arg in args if arg.startswith("--trace=")), mode)}
-    for name in ("checkpoint_interval", "max_bytes"):
+    if output:
+        config["output"] = output
+    if scope := _option_arg(args, "--trace-scope"):
+        config["scope"] = scope
+    if graph := _option_arg(args, "--trace-graph"):
+        config["graph"] = graph
+    for name in ("checkpoint_interval", "max_bytes", "max_file_bytes", "max_graph_bytes"):
         value = _option_arg(args, f"--trace-{name.replace('_', '-')}")
         if value is not None:
             config[name] = int(value)
@@ -443,7 +522,9 @@ def _trace_config(args: list[str]) -> dict:
 
 _SOURCE_OPTIONS = {
     "--compiler-mode", "--diagnostic-format", "--entry", "--inputs", "--out",
-    "--package", "--result-output", "--trace-checkpoint-interval", "--trace-max-bytes",
+    "--checkpoint-output", "--pause-after-steps", "--resume",
+    "--package", "--result-output", "--max-execution-ms", "--trace-checkpoint-interval", "--trace-max-bytes", "--trace-output",
+    "--trace-scope", "--trace-max-file-bytes", "--trace-graph", "--trace-max-graph-bytes",
 }
 
 
@@ -466,6 +547,14 @@ def _run_project(root: Path, args: list[str], *, entry: str | None, package: str
     from toolchain.run_cmd import run
 
     trace = _trace_config(args)
+    checkpoint = {}
+    if path := _option_arg(args, "--checkpoint-output"):
+        checkpoint.update(output=path, after_steps=int(_option_arg(args, "--pause-after-steps")))
+    if path := _option_arg(args, "--resume"):
+        checkpoint["resume"] = path
+    if "--incremental" in args:
+        checkpoint["incremental"] = True
+    timeout = _option_arg(args, "--max-execution-ms")
     return run(
         root,
         package=package,
@@ -475,6 +564,8 @@ def _run_project(root: Path, args: list[str], *, entry: str | None, package: str
         inputs_path=_option_arg(args, "--inputs"),
         include_trace=trace["mode"] != "off",
         trace_config=trace,
+        **({"checkpoint": checkpoint} if checkpoint else {}),
+        **({"max_execution_ms": int(timeout)} if timeout is not None else {}),
         filesystem_read="--allow-read" in args,
         filesystem_write="--allow-write" in args,
     )

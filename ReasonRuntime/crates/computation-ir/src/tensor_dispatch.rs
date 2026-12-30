@@ -405,6 +405,10 @@ fn fill(args: Vec<Value>, store: &RefCell<TensorStore>, value: f64) -> VResult {
         arg(&args, 0).ok_or_else(|| RuntimeError::new("RT-CALL-002", "missing shape"))?;
     let shape = as_shape(shape_value)?;
     let dtype = required_dtype(&args, 1, Some("f32"))?;
+    store
+        .borrow()
+        .check_output_shape(&shape, dtype)
+        .map_err(core_err)?;
     let count = shape.iter().product();
     store_insert(store, shape, dtype, vec![value; count])
 }
@@ -415,6 +419,10 @@ fn full(args: Vec<Value>, store: &RefCell<TensorStore>) -> VResult {
     let shape = as_shape(shape_value)?;
     let value = required_f64(&args, 1, None)?;
     let dtype = required_dtype(&args, 2, Some("f32"))?;
+    store
+        .borrow()
+        .check_output_shape(&shape, dtype)
+        .map_err(core_err)?;
     let count = shape.iter().product();
     store_insert(store, shape, dtype, vec![value; count])
 }
@@ -1034,6 +1042,10 @@ fn random_uniform(args: Vec<Value>, store: &RefCell<TensorStore>) -> VResult {
     let seed = required_i64(&args, 3, Some(0))?;
     let stream = required_i64(&args, 4, Some(0))?;
     let dtype = required_dtype(&args, 5, Some("f32"))?;
+    store
+        .borrow()
+        .check_output_shape(&shape, dtype)
+        .map_err(core_err)?;
     let count = shape.iter().product();
     let data = rng::uniform(low, high, seed, stream, count).map_err(core_err)?;
     store_insert(store, shape, dtype, data)
@@ -1047,6 +1059,10 @@ fn random_normal(args: Vec<Value>, store: &RefCell<TensorStore>) -> VResult {
     let seed = required_i64(&args, 3, Some(0))?;
     let stream = required_i64(&args, 4, Some(0))?;
     let dtype = required_dtype(&args, 5, Some("f32"))?;
+    store
+        .borrow()
+        .check_output_shape(&shape, dtype)
+        .map_err(core_err)?;
     let count = shape.iter().product();
     let data = rng::normal(mean, std, seed, stream, count).map_err(core_err)?;
     store_insert(store, shape, dtype, data)
@@ -1058,6 +1074,10 @@ fn random_bernoulli(args: Vec<Value>, store: &RefCell<TensorStore>) -> VResult {
     let probability = required_f64(&args, 1, Some(0.5))?;
     let seed = required_i64(&args, 2, Some(0))?;
     let stream = required_i64(&args, 3, Some(0))?;
+    store
+        .borrow()
+        .check_output_shape(&shape, Dtype::Bool)
+        .map_err(core_err)?;
     let count = shape.iter().product();
     let data = rng::bernoulli(probability, seed, stream, count).map_err(core_err)?;
     store_insert(store, shape, Dtype::Bool, data)
@@ -1067,6 +1087,14 @@ fn random_permutation(args: Vec<Value>, store: &RefCell<TensorStore>) -> VResult
     let size = required_i64(&args, 0, None)?;
     let seed = required_i64(&args, 1, Some(0))?;
     let stream = required_i64(&args, 2, Some(0))?;
+    if size > 0 {
+        let count = usize::try_from(size)
+            .map_err(|_| RuntimeError::new("TSF-003", "Tensor size overflow"))?;
+        store
+            .borrow()
+            .check_output_shape(&[count], Dtype::I64)
+            .map_err(core_err)?;
+    }
     let data = rng::permutation(size, seed, stream).map_err(core_err)?;
     store_insert(store, vec![size.max(0) as usize], Dtype::I64, data)
 }

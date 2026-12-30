@@ -7,7 +7,7 @@
   "properties": {
     "schema": {"const": "reasonscript-runtime-request/1.0"},
     "request_id": {"type": "string", "minLength": 1},
-    "operation": {"const": "execute"},
+    "operation": {"enum": ["execute", "execute_checkpoint"]},
     "program": {"type": "object"},
     "entry": {"type": "string", "minLength": 1},
     "inputs": {"type": "object"},
@@ -28,15 +28,54 @@
         "limits": {
           "type": "object",
           "properties": {
+            "max_call_depth": {"type": "integer", "minimum": 1, "maximum": 128},
+            "max_loop_iterations": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_execution_ms": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_managed_bytes": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_vm_instructions": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_output_bytes": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_input_elements": {"type": "integer", "minimum": 1, "maximum": 10000000},
             "max_input_bytes": {"type": "integer", "minimum": 1, "maximum": 1073741824}
           }
         },
+        "checkpoint": {
+          "type": "object",
+          "properties": {
+            "incremental": {"type": "boolean"},
+            "resume": {"type": "string", "minLength": 1},
+            "output": {"type": "string", "minLength": 1},
+            "after_steps": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
+          },
+          "anyOf": [{"required": ["output"]}, {"required": ["resume"]}],
+          "if": {"required": ["incremental"], "properties": {"incremental": {"const": true}}},
+          "then": {"required": ["resume", "output"]},
+          "dependentRequired": {"after_steps": ["output"]},
+          "additionalProperties": false
+        },
         "trace": {
           "type": "object",
           "required": ["enabled"],
+          "if": {"required": ["scope"], "properties": {"scope": {"const": "all"}}},
+          "then": {"required": ["output"]},
+          "allOf": [
+            {
+              "if": {"required": ["graph"], "properties": {"graph": {"const": "disk"}}},
+              "then": {"required": ["scope", "output"], "properties": {"scope": {"const": "all"}}}
+            },
+            {
+              "if": {"required": ["max_graph_bytes"]},
+              "then": {"required": ["graph"], "properties": {"graph": {"const": "disk"}}}
+            }
+          ],
+          "dependentRequired": {"max_file_bytes": ["output"]},
           "properties": {
             "enabled": {"type": "boolean"},
+            "format": {"enum": ["legacy", "compact"]},
+            "output": {"type": "string", "minLength": 1},
+            "scope": {"enum": ["events", "all"]},
+            "graph": {"enum": ["memory", "disk"]},
+            "max_graph_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+            "max_file_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
             "mode": {"enum": ["off", "delta", "full", "sampled"]},
             "checkpoint_interval": {"type": "integer", "minimum": 0},
             "max_bytes": {"type": "integer", "minimum": 0}
@@ -79,6 +118,9 @@
       "additionalProperties": false
     }
   },
+  "if": {"properties": {"operation": {"const": "execute_checkpoint"}}},
+  "then": {"properties": {"context": {"required": ["checkpoint"]}}},
+  "else": {"properties": {"context": {"not": {"required": ["checkpoint"]}}}},
   "dependentRequired": {"entry": ["inputs"], "inputs": ["entry"]},
   "additionalProperties": false
 }
