@@ -1,6 +1,8 @@
 //! Incremental state tracing. Only writes visit a collection; loop boundaries
 //! retain hashes and changes, never a copy of the whole environment.
 
+mod keyed;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -21,6 +23,7 @@ pub enum TraceMode {
 #[derive(Clone, Debug)]
 pub struct TraceConfig {
     pub mode: TraceMode,
+    pub keyed_hash: bool,
     pub checkpoint_interval: u64,
     pub max_bytes: usize,
 }
@@ -29,6 +32,7 @@ impl Default for TraceConfig {
     fn default() -> Self {
         Self {
             mode: TraceMode::Delta,
+            keyed_hash: false,
             checkpoint_interval: 1_000,
             max_bytes: 104_857_600,
         }
@@ -56,7 +60,23 @@ impl TraceConfig {
             None => TraceMode::Delta,
             _ => return Err(RuntimeError::new("TRACE-DELTA-001", "invalid trace mode")),
         };
+        let keyed_hash = match value.get("state_hash") {
+            None => false,
+            Some(Json::String(name)) if name == "positional" => false,
+            Some(Json::String(name))
+                if name == "keyed" && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
+            {
+                true
+            }
+            _ => {
+                return Err(RuntimeError::new(
+                    "TRACE-DELTA-001",
+                    "state_hash must be positional or keyed (delta or sampled only)",
+                ))
+            }
+        };
         let mut config = Self {
+            keyed_hash,
             mode,
             ..Self::default()
         };
@@ -118,6 +138,13 @@ pub struct TraceState {
     digest: [u8; 32],
     #[serde(skip)]
     aliases: HashMap<Identity, BTreeSet<Path>>,
+    // Derived from the fingerprinted trace config and restored VM bindings.
+    #[serde(skip)]
+    keyed: bool,
+    #[serde(skip)]
+    native: BTreeSet<Path>,
+    #[serde(skip)]
+    native_bytes: u64,
     loops: HashMap<String, Vec<LoopFrame>>,
     previous_hash: Option<String>,
     changes: Vec<Json>,
@@ -131,6 +158,9 @@ pub struct TraceState {
 impl TraceState {
     pub(crate) fn restore_aliases(&mut self, new: &mut Self) {
         self.aliases = std::mem::take(&mut new.aliases);
+        self.keyed = new.keyed;
+        self.native = std::mem::take(&mut new.native);
+        self.native_bytes = new.native_bytes;
     }
     pub(crate) fn managed_bytes(&self) -> u64 {
         let (state, changes) = self.charges.get().unwrap_or_else(|| {
@@ -138,14 +168,25 @@ impl TraceState {
             self.charges.set(Some(sizes));
             sizes
         });
-        state + changes
+        state + changes + self.native_bytes
     }
     pub(crate) fn scan_managed_bytes(&self) -> u64 {
         encoded(&self.state).saturating_add(encoded(&self.changes))
+            + self.native.iter().map(encoded).sum::<u64>()
     }
 
     pub fn new<'v>(env: impl IntoIterator<Item = (&'v str, &'v Value)>) -> Self {
-        let mut result = Self::default();
+        Self::with_hash(env, false)
+    }
+
+    pub(crate) fn with_hash<'v>(
+        env: impl IntoIterator<Item = (&'v str, &'v Value)>,
+        keyed: bool,
+    ) -> Self {
+        let mut result = Self {
+            keyed,
+            ..Self::default()
+        };
         for (name, value) in env {
             result.assign(name, None, value);
         }
@@ -154,7 +195,12 @@ impl TraceState {
 
     pub fn hash(&self) -> String {
         let digest = Sha256::digest(self.digest);
-        format!("sha256-xor-leaves/1:{digest:x}")
+        let version = if self.keyed {
+            "sha256-xor-keyed/1"
+        } else {
+            "sha256-xor-leaves/1"
+        };
+        format!("{version}:{digest:x}")
     }
 
     pub fn checkpoint(&self) -> Json {
@@ -278,11 +324,24 @@ impl TraceState {
             let child = row_path(&path, index);
             self.register(row, &child, true);
             let value = to_json(row);
-            let mut delta = length_delta(&path, index, index + 1);
-            hash_tree(&child, &value, &mut delta);
-            xor(&mut self.digest, &delta);
+            let scope = self.scope(&path);
+            let mut delta = match &scope {
+                Some(s) if s.direct() => {
+                    keyed::edit(&s.path, self.trace_rows(&path), index, Some(&value))
+                }
+                Some(s) => s.enclosing_hash(self),
+                None => {
+                    let mut delta = length_delta(&path, index, index + 1);
+                    hash_tree(&child, &value, &mut delta);
+                    delta
+                }
+            };
             self.record_row(&child, &value, true, index > 0);
             self.trace_rows(&path).push(value);
+            if let Some(s) = scope.filter(|s| !s.direct()) {
+                xor(&mut delta, &s.enclosing_hash(self));
+            }
+            xor(&mut self.digest, &delta);
         }
     }
 
@@ -317,18 +376,27 @@ impl TraceState {
         }
         for path in paths {
             let child = row_path(&path, index);
-            let mut delta = length_delta(&path, len, len - 1);
-            let rows = self.trace_rows(&path);
-            debug_assert_eq!(rows.len(), len);
-            hash_tree(&child, &rows[index], &mut delta);
-            // Positional hashes change for shifted rows, but replay needs
-            // just one logical deletion. Never walk the unchanged prefix.
-            for (i, row) in rows.iter().enumerate().skip(index + 1) {
-                control.check()?;
-                hash_tree(&row_path(&path, i), row, &mut delta);
-                hash_tree(&row_path(&path, i - 1), row, &mut delta);
+            control.check()?;
+            let scope = self.scope(&path);
+            let mut delta = match &scope {
+                Some(s) if s.direct() => keyed::edit(&s.path, self.trace_rows(&path), index, None),
+                Some(s) => s.enclosing_hash(self),
+                None => {
+                    let mut delta = length_delta(&path, len, len - 1);
+                    let rows = self.trace_rows(&path);
+                    hash_tree(&child, &rows[index], &mut delta);
+                    for (i, row) in rows.iter().enumerate().skip(index + 1) {
+                        control.check()?;
+                        hash_tree(&row_path(&path, i), row, &mut delta);
+                        hash_tree(&row_path(&path, i - 1), row, &mut delta);
+                    }
+                    delta
+                }
+            };
+            let old = self.trace_rows(&path).remove(index);
+            if let Some(s) = scope.filter(|s| !s.direct()) {
+                xor(&mut delta, &s.enclosing_hash(self));
             }
-            let old = rows.remove(index);
             xor(&mut self.digest, &delta);
             self.record_row(&child, &old, false, len > 1);
             if c.map {
@@ -381,6 +449,13 @@ impl TraceState {
     fn register_children(&mut self, value: &Value, path: &Path, add: bool) {
         match value {
             Value::Collection(c) => {
+                if self.keyed {
+                    if add && self.native.insert(path.clone()) {
+                        self.native_bytes += encoded(path);
+                    } else if !add && self.native.remove(path) {
+                        self.native_bytes -= encoded(path);
+                    }
+                }
                 for (index, item) in c.borrow().live().enumerate() {
                     let mut child = path.clone();
                     child.push(index.to_string());
@@ -411,6 +486,8 @@ impl TraceState {
     }
 
     fn replace(&mut self, path: &Path, value: Json) {
+        let scope = self.scope(path);
+        let mut contribution = scope.as_ref().map_or([0; 32], |s| s.enclosing_hash(self));
         let old = if path.len() == 1 {
             self.state.insert(path[0].clone(), value)
         } else {
@@ -430,11 +507,21 @@ impl TraceState {
         if old.as_ref() == Some(current) {
             return;
         }
-        let mut contribution = [0u8; 32];
-        if let Some(old) = &old {
-            hash_tree(path, old, &mut contribution);
+        match scope {
+            Some(s) if !s.direct() => xor(&mut contribution, &s.enclosing_hash(self)),
+            Some(s) => {
+                if let Some(old) = &old {
+                    keyed::tree(&s.path, old, &mut contribution);
+                }
+                keyed::tree(&s.path, current, &mut contribution);
+            }
+            None => {
+                if let Some(old) = &old {
+                    hash_tree(path, old, &mut contribution);
+                }
+                hash_tree(path, current, &mut contribution);
+            }
         }
-        hash_tree(path, current, &mut contribution);
         xor(&mut self.digest, &contribution);
         let start = self.changes.len();
         if self.previous_hash.is_some() {
@@ -644,6 +731,43 @@ mod tests {
                     HASHED_LEAVES.with(|count| count.get()),
                     if map { 10 } else { 6 }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn front_removal_hash_work_is_linear_across_compactions() {
+        for map in [false, true] {
+            for n in [16usize, 1024] {
+                let mut c = Collection::build(map, &[], || Ok(())).unwrap();
+                for i in 0..n {
+                    c.append(&Value::Int(i as i64), map.then_some(&Value::Int(1)))
+                        .unwrap();
+                }
+                let c = Rc::new(RefCell::new(c));
+                let owner = Value::Collection(c.clone());
+                let mut state = TraceState::with_hash([("xs", &owner)], true);
+                let mut work = 0;
+                for i in 0..n {
+                    let slot = c.borrow().position(&Value::Int(i as i64)).unwrap().unwrap();
+                    HASHED_LEAVES.with(|count| count.set(0));
+                    state
+                        .collection_remove(&owner, slot, &ExecutionControl::default())
+                        .unwrap();
+                    work += HASHED_LEAVES.with(|count| count.get());
+                    c.borrow_mut().remove(slot).unwrap();
+                    if (n - i - 1).is_power_of_two() || i + 1 == n {
+                        let rebuilt = TraceState::with_hash([("xs", &owner)], true);
+                        assert_eq!(state.hash(), rebuilt.hash());
+                    }
+                }
+                assert_eq!(work, n * (5 + usize::from(map)) - 2);
+                // Positional mode hashes both length markers, the removed
+                // row, and every surviving row at its old and new index.
+                let positional = 2 * n + n * n * if map { 3 } else { 1 };
+                if n == 1024 {
+                    assert!(work * 100 <= positional);
+                }
             }
         }
     }

@@ -364,7 +364,7 @@ impl<'a, 'v> FrameGuard<'a, 'v> {
         let traced = matches!(vm.trace_config.mode, TraceMode::Delta | TraceMode::Sampled)
             && !vm.trace_suppressed.get();
         if traced && traceable {
-            let mut state = TraceState::new(env.borrow().iter());
+            let mut state = TraceState::with_hash(env.borrow().iter(), vm.trace_config.keyed_hash);
             let id = vm.trace_frame_id.get() + 1;
             vm.trace_frame_id.set(id);
             state.frame_id = id;
@@ -2612,31 +2612,33 @@ mod tests {
         let values: Vec<_> = (0..8).map(Value::Int).collect();
         let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
         let owner = Value::Collection(Rc::new(RefCell::new(set)));
-        let mut state = TraceState::new([("s", &owner)]);
-        let original = state.hash();
-        let mut control = ExecutionControl::default();
-        let token = CancellationToken::default();
-        token.cancel();
-        control.token = Some(token);
-        assert_eq!(
-            state
-                .collection_remove(&owner, 0, &control)
-                .unwrap_err()
-                .code,
-            "RT-CANCEL-001"
-        );
-        control.token = None;
-        control.started.set(Some(Instant::now()));
-        control.timeout = Some(Duration::ZERO);
-        assert_eq!(
-            state
-                .collection_remove(&owner, 0, &control)
-                .unwrap_err()
-                .code,
-            "RT-DEADLINE-001"
-        );
-        assert_eq!(state.hash(), original);
-        assert_eq!(state.checkpoint()["s"], to_json(&owner));
+        for keyed in [false, true] {
+            let mut state = TraceState::with_hash([("s", &owner)], keyed);
+            let original = state.hash();
+            let mut control = ExecutionControl::default();
+            let token = CancellationToken::default();
+            token.cancel();
+            control.token = Some(token);
+            assert_eq!(
+                state
+                    .collection_remove(&owner, 0, &control)
+                    .unwrap_err()
+                    .code,
+                "RT-CANCEL-001"
+            );
+            control.token = None;
+            control.started.set(Some(Instant::now()));
+            control.timeout = Some(Duration::ZERO);
+            assert_eq!(
+                state
+                    .collection_remove(&owner, 0, &control)
+                    .unwrap_err()
+                    .code,
+                "RT-DEADLINE-001"
+            );
+            assert_eq!(state.hash(), original);
+            assert_eq!(state.checkpoint()["s"], to_json(&owner));
+        }
     }
 
     #[test]

@@ -205,7 +205,8 @@ A `state_finalize` event flushes writes after the last loop.
 previous recorded event. Hashes describe visible serialized values, including
 opaque handle representations, rather than opaque Tensor/builder payloads.
 
-State hashes use `sha256-xor-leaves/1`: hash compact JSON `[path_segments, value]`
+The default positional mode uses `sha256-xor-leaves/1`. Hash compact JSON
+`[path_segments, value]`
 for every scalar and container marker, XOR those 32-byte hashes, then SHA-256 the
 accumulator. Object markers are `{"object":true}` and Array markers are
 `{"array_length":N}`. Root bindings are separate paths; there is no outer root
@@ -218,8 +219,39 @@ Vision, complex and reasoning event payloads, measured as compact JSON. If excee
 recording stops with warning `TRACE-BUDGET-001` in `trace_diagnostics`; execution
 continues. Outer CLI/result envelopes may repeat those payloads and are not
 included in the budget. The native request accepts these settings in
-`context.trace` (`mode`, `checkpoint_interval`, `max_bytes`); an explicit mode
+`context.trace` (`mode`, `state_hash`, `checkpoint_interval`, `max_bytes`). An explicit mode
 takes precedence over the legacy `enabled` flag.
+
+### Keyed state hashes
+
+Use `./reason run program.rsn --trace=delta --trace-state-hash keyed`
+when deleting many map or set entries. The runtime request equivalent is
+`context.trace.state_hash = "keyed"`. Delta and sampled modes support this
+option, including JSONL output. Keep the same trace options when resuming an
+execution checkpoint. Existing readers can keep using the default
+`positional` setting. Select the verifier by the hash prefix. JSON Pointer
+paths, dense checkpoint arrays and replay operations stay the same.
+
+To reproduce `sha256-xor-keyed/1` from the visible JSON state, use the
+same compact leaf encoding, XOR and final SHA-256 as positional mode.
+Start at each root binding and process scalars and objects as above.
+For every array, including ordinary arrays, apply these rules in order.
+
+1. A scalar or enum object uses its compact JSON text as a token. An enum
+   object contains exactly the string fields `enum_name` and `variant_name`.
+   For a two-element row with a scalar or enum key, use the compact text
+   of `[key]` as the token. Tokens are strings. Use the runtime's compact
+   UTF-8 JSON encoding with sorted object keys.
+2. If any row lacks a token or tokens repeat, use positional mode for the
+   whole array subtree. Re-evaluate this rule after ordinary array edits.
+3. Otherwise emit the marker `{"keyed":N}` at the array path. In iteration
+   order, emit `{"link":[previous,token]}` at that same path for each row.
+   The first predecessor is JSON null. For a pair, recursively process
+   its value at the array path extended by its token. For example, the
+   value of the entry `[7,"Ada"]` in `m` uses the path `["m","[7]"]`.
+
+This fingerprint depends on visible order and values. Different edit
+histories that produce the same visible state give the same fingerprint.
 
 ### Stream a trace to disk
 

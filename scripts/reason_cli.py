@@ -68,6 +68,7 @@ def _build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--out")
         if name == "run":
             sub.add_argument("--trace", nargs="?", const="delta", choices=["off", "delta", "full", "sampled"], default=None)
+            sub.add_argument("--trace-state-hash", choices=["positional", "keyed"])
             sub.add_argument("--trace-checkpoint-interval", type=int)
             sub.add_argument("--trace-max-bytes", type=int)
             sub.add_argument("--checkpoint-output")
@@ -208,6 +209,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                for name in (args.out, args.result_output)):
             raise CliFileSystemError("trace and result output paths must be distinct")
         trace_config["output"] = output
+    if getattr(args, "trace_state_hash", None):
+        if trace_config["mode"] not in ("delta", "sampled"):
+            raise CliFileSystemError("--trace-state-hash requires delta or sampled tracing")
+        trace_config["state_hash"] = args.trace_state_hash
     if getattr(args, "trace_scope", None):
         trace_config["scope"] = args.trace_scope
     if getattr(args, "trace_graph", None):

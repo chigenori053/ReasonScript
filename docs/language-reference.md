@@ -176,7 +176,7 @@ time. With unshared storage, adding and removing entries take amortized
 expected O(1) time. Removal releases the entry and leaves its slot vacant.
 When at least half the slots are vacant, the VM compacts the rows in
 insertion order and updates the index in O(n) time. Delta tracing also
-updates positional hashes for rows after a removal. Construction, duplicate
+updates positional hashes for rows after a removal by default. Construction, duplicate
 checking and unordered equality take expected O(n) time. Hashing
 strings and comparing composite values also depend on their size. Positive
 and negative floating-point zero identify the same key.
@@ -506,11 +506,24 @@ reasoning steps are measured separately from loop iterations.
 In delta and sampled modes, a successful native map or set insertion or
 removal records edits to the affected row at each visible alias. A failed
 membership change produces no collection edits. Appending or removing the
-last row avoids hashing other rows. After a middle removal, the VM updates
-hashes and alias paths for the shifted suffix. With vacancies, locating the
-visible index can also visit vacant slots after the removed row. Repeated
-front removals can still require quadratic hashing. Initial bindings,
-periodic checkpoints and full snapshots can visit the entire collection.
+last row avoids hashing other rows. By default, a middle removal updates
+positional hashes and alias paths for the shifted suffix.
+
+For repeated removals, use `--trace=delta --trace-state-hash keyed` or
+`trace_config={"mode": "delta", "state_hash": "keyed"}` with tracing enabled.
+The [keyed state hash](reference/cli.md#keyed-state-hashes) tracks keys and
+their predecessors in iteration order. Removing a fixed-size row from a
+native map or set takes constant hash work per visible alias, including
+when other rows shift. A sequence of front removals takes linear hash work.
+The default `positional` mode can take quadratic hash work in that case.
+
+Total runtime also includes shifting JSON rows, locating visible indices
+among vacant slots, and updating alias paths. Those costs can still be
+linear per removal. A write inside an ordinary array can rehash that
+array in keyed mode. Initial bindings, periodic checkpoints and full
+snapshots can visit the entire collection. The keyed path index adds
+the compact JSON byte length of each registered collection path (an
+array of strings) to managed memory.
 
 RU is a minimal Reason Unit, RUS a non-spatial Reason Unit Structure, and RUO
 a three-dimensional Reason Unit Object. RUS and RUO are different structure

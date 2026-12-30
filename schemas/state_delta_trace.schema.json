@@ -15,8 +15,8 @@
     "break_triggered": {"type": "boolean"},
     "continue_triggered": {"type": "boolean"},
     "operation": {"const": "state_finalize"},
-    "previous_state_hash": {"type": "string", "pattern": "^sha256-xor-leaves/1:[a-f0-9]{64}$"},
-    "resulting_state_hash": {"type": "string", "pattern": "^sha256-xor-leaves/1:[a-f0-9]{64}$"},
+    "previous_state_hash": {"type": "string", "pattern": "^sha256-xor-(leaves|keyed)/1:[a-f0-9]{64}$"},
+    "resulting_state_hash": {"type": "string", "pattern": "^sha256-xor-(leaves|keyed)/1:[a-f0-9]{64}$"},
     "checkpoint": {"type": "object"},
     "changes": {
       "type": "array",
@@ -33,5 +33,8 @@
       }
     }
   },
+  "if": {"properties": {"previous_state_hash": {"pattern": "^sha256-xor-keyed/"}}},
+  "then": {"properties": {"resulting_state_hash": {"pattern": "^sha256-xor-keyed/"}}},
+  "else": {"properties": {"resulting_state_hash": {"pattern": "^sha256-xor-leaves/"}}},
   "additionalProperties": false
 }

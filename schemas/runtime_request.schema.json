@@ -80,6 +80,15 @@
               "then": {"required": ["scope", "output"], "properties": {"scope": {"const": "all"}}}
             },
             {
+              "if": {"required": ["state_hash"], "properties": {"state_hash": {"const": "keyed"}}},
+              "then": {
+                "anyOf": [
+                  {"required": ["mode"], "properties": {"mode": {"enum": ["delta", "sampled"]}}},
+                  {"not": {"required": ["mode"]}, "properties": {"enabled": {"const": true}}}
+                ]
+              }
+            },
+            {
               "if": {"required": ["max_graph_bytes"]},
               "then": {"required": ["graph"], "properties": {"graph": {"const": "disk"}}}
             }
@@ -94,6 +103,7 @@
             "max_graph_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
             "max_file_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
             "mode": {"enum": ["off", "delta", "full", "sampled"]},
+            "state_hash": {"enum": ["positional", "keyed"], "default": "positional"},
             "checkpoint_interval": {"type": "integer", "minimum": 0},
             "max_bytes": {"type": "integer", "minimum": 0}
           },

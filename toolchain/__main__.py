@@ -106,7 +106,7 @@ def _dispatch(args: list[str]) -> int:
         choices = {"--trace-scope": ("events", "all"), "--trace-graph": ("memory", "disk")}
         trace_options = (*choices, "--trace-max-file-bytes", "--trace-max-graph-bytes")
         ck_flags = ("--checkpoint-output", "--pause-after-steps", "--resume")
-        split_options = (*ck_flags, *trace_options, "--limit", "--max-execution-ms", "--trace-output")
+        split_options = (*ck_flags, *trace_options, "--trace-state-hash", "--limit", "--max-execution-ms", "--trace-output")
         args = [part for arg in args for part in (
             arg.split("=", 1) if arg.partition("=")[0] in split_options else [arg]
         )]
@@ -125,6 +125,12 @@ def _dispatch(args: list[str]) -> int:
             if not ("--checkpoint-output" in args and steps.isascii() and steps.isdecimal()
                     and len(steps) <= 20 and 0 < int(steps) < 2**64):
                 print("--checkpoint-output requires --pause-after-steps N (positive integer)", file=sys.stderr)
+                return 2
+        if "--trace-state-hash" in args:
+            if (args.count("--trace-state-hash") != 1
+                    or _option_arg(args, "--trace-state-hash") not in ("positional", "keyed")
+                    or _trace_config_mode(args) not in ("delta", "sampled")):
+                print("--trace-state-hash requires positional or keyed with delta or sampled tracing", file=sys.stderr)
                 return 2
         for flag in trace_options:
             if flag in args:
@@ -449,6 +455,7 @@ def _command_usage(command: str) -> None:
         print("  --trace-output PATH  Stream VM events to a new JSON Lines file (--allow-write)")
         print("  --trace-scope all    Also record Reason Units, Evidence and native causal analysis")
         print("  --trace-max-file-bytes N  Limit the entire JSON Lines file")
+        print("  --trace-state-hash keyed   Track collection order by key in delta or sampled mode")
         print("  --trace-graph disk   Use a temporary causal graph with --trace-scope all")
         print("  --trace-max-graph-bytes N  Limit the temporary graph database")
         print("  --allow-read       Grant read permissions to runtime resource root")
@@ -511,11 +518,16 @@ def _command_usage(command: str) -> None:
     print("Run 'reason help' for the full command list.")
 
 
+def _trace_config_mode(args: list[str]) -> str:
+    mode = "delta" if "--trace" in args or _option_arg(args, "--trace-output") else "off"
+    return next((arg.split("=", 1)[1] for arg in args if arg.startswith("--trace=")), mode)
+
+
 def _trace_config(args: list[str]) -> dict:
-    # Tracing is opt-in; bare --trace selects delta.
     output = _option_arg(args, "--trace-output")
-    mode = "delta" if "--trace" in args or output else "off"
-    config = {"mode": next((arg.split("=", 1)[1] for arg in args if arg.startswith("--trace=")), mode)}
+    config = {"mode": _trace_config_mode(args)}
+    if state_hash := _option_arg(args, "--trace-state-hash"):
+        config["state_hash"] = state_hash
     if output:
         config["output"] = output
     if scope := _option_arg(args, "--trace-scope"):
@@ -533,7 +545,7 @@ _SOURCE_OPTIONS = {
     "--compiler-mode", "--diagnostic-format", "--entry", "--inputs", "--out",
     "--checkpoint-output", "--pause-after-steps", "--resume",
     "--package", "--result-output", "--limit", "--max-execution-ms", "--trace-checkpoint-interval", "--trace-max-bytes", "--trace-output",
-    "--trace-scope", "--trace-max-file-bytes", "--trace-graph", "--trace-max-graph-bytes",
+    "--trace-state-hash", "--trace-scope", "--trace-max-file-bytes", "--trace-graph", "--trace-max-graph-bytes",
 }
 
 

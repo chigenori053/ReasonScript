@@ -283,24 +283,54 @@ def test_state_reads_are_not_reused_across_mutation_by_optimizer():
     assert result.calculation_results == {"Answer": 242}
 
 
-def state_hash(state):
+def state_hash(state, keyed=False):
     """Independent reconstruction of the documented incremental hash."""
     accumulator = bytearray(32)
 
-    def visit(path, value):
-        marker = {"array_length": len(value)} if isinstance(value, list) else (
-            {"object": True} if isinstance(value, dict) else value)
-        encoded = json.dumps([path, marker], ensure_ascii=False, separators=(",", ":")).encode()
-        digest = hashlib.sha256(encoded).digest()
+    def encode(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+    def leaf(path, marker):
+        digest = hashlib.sha256(encode([path, marker]).encode()).digest()
         for i, byte in enumerate(digest):
             accumulator[i] ^= byte
-        children = enumerate(value) if isinstance(value, list) else value.items() if isinstance(value, dict) else []
-        for key, child in children:
-            visit(path + [str(key)], child)
+
+    def token(row):
+        pair = isinstance(row, list) and len(row) == 2
+        key = row[0] if pair else row
+        if isinstance(key, list) or (isinstance(key, dict) and
+                (set(key) != {"enum_name", "variant_name"} or
+                 not all(isinstance(x, str) for x in key.values()))):
+            return None
+        return encode([key] if pair else key)
+
+    def visit(path, value, keyed):
+        if isinstance(value, list):
+            if keyed:
+                tokens = [token(row) for row in value]
+                if None not in tokens and len(set(tokens)) == len(value):
+                    leaf(path, {"keyed": len(value)})
+                    previous = None
+                    for name, row in zip(tokens, value):
+                        leaf(path, {"link": [previous, name]})
+                        if isinstance(row, list):
+                            visit(path + [name], row[1], True)
+                        previous = name
+                    return
+            leaf(path, {"array_length": len(value)})
+            for index, row in enumerate(value):
+                visit(path + [str(index)], row, False)
+        elif isinstance(value, dict):
+            leaf(path, {"object": True})
+            for name, child in value.items():
+                visit(path + [name], child, keyed)
+        else:
+            leaf(path, value)
 
     for name, value in state.items():
-        visit([name], value)
-    return "sha256-xor-leaves/1:" + hashlib.sha256(accumulator).hexdigest()
+        visit([name], value, keyed)
+    prefix = "sha256-xor-keyed/1:" if keyed else "sha256-xor-leaves/1:"
+    return prefix + hashlib.sha256(accumulator).hexdigest()
 
 
 def replay(state, changes):
@@ -324,19 +354,19 @@ def replay(state, changes):
             owner[key] = copy.deepcopy(change["new"])
 
 
-def verify_trace(events):
+def verify_trace(events, keyed=False):
     states = {}
     parents = {}
     for event in events:
         frame = event["frame_id"]
         if frame in states:
             assert event["parent_event_id"] == parents[frame]
-            assert state_hash(states[frame]) == event["previous_state_hash"]
+            assert state_hash(states[frame], keyed) == event["previous_state_hash"]
             replay(states[frame], event["changes"])
         else:
             assert event["parent_event_id"] is None
             states[frame] = copy.deepcopy(event["checkpoint"])
-        assert state_hash(states[frame]) == event["resulting_state_hash"]
+        assert state_hash(states[frame], keyed) == event["resulting_state_hash"]
         if "checkpoint" in event:
             assert states[frame] == event["checkpoint"]
         parents[frame] = event["event_id"]
@@ -489,7 +519,8 @@ def test_native_removal_records_only_the_removed_row(kind, baseline):
         assert all(c["operation"] == "remove" for c in changes[:-1])
 
 
-def test_nested_collection_delta_in_suspended_caller(monkeypatch):
+@pytest.mark.parametrize("keyed", [False, True])
+def test_nested_collection_delta_in_suspended_caller(monkeypatch, keyed):
     monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
     outcome = execute("""
         let shared = set {
@@ -512,7 +543,7 @@ def test_nested_collection_delta_in_suspended_caller(monkeypatch):
         map.insert(xs, 1, shared)
         set.remove(shared, 0)
         result = xs
-    """, checkpoint_interval=2, declarations="""
+    """, checkpoint_interval=2, state_hash="keyed" if keyed else "positional", declarations="""
         fn Edit(m: map<int, set<int>>, i: int) -> int {
             let local = m
             map.remove(local, i + 1)
@@ -523,6 +554,77 @@ def test_nested_collection_delta_in_suspended_caller(monkeypatch):
     """)
     expected = [[i, [1, 2, 3]] for i in [0, 4, 5, 1]]
     assert outcome.calculation_results == {"Answer": expected}
-    state, = verify_trace(outcome.metadata["loop_trace"]).values()
+    state, = verify_trace(outcome.metadata["loop_trace"], keyed).values()
     assert state["xs"] == state["alias"] == expected
     assert state["shared"] == [1, 2, 3]
+
+
+def test_keyed_hash_checks_order_values_and_array_reclassification():
+    result = execute("""
+        let m = map {
+            "a/~": 1
+            "名": 2
+            "c": 3
+        }
+        let alias = m
+        let a = [1,2,3]
+        let i = 0
+        while i < 3 {
+            map.remove(m, "a/~")
+            map.insert(alias, "a/~", 1)
+            alias["名"] = i
+            a[1] = i + 1
+            i = i + 1
+        }
+        m["c"] = 7
+        result = (m, a)
+    """, state_hash="keyed", checkpoint_interval=0)
+    events = result.metadata["loop_trace"]
+    state, = verify_trace(events, keyed=True).values()
+    assert state["m"] == state["alias"] == [["名", 2], ["c", 7], ["a/~", 1]]
+    assert state["a"] == [1, 3, 3]
+    assert state_hash({**state, "m": state["m"][::-1]}, True) != events[-1]["resulting_state_hash"]
+    schema = json.loads((ROOT / "schemas/state_delta_trace.schema.json").read_text())
+    for event in events:
+        jsonschema.validate(event, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**events[-1], "resulting_state_hash": state_hash(state)}, schema)
+
+
+@pytest.mark.parametrize("mode,selection", [("delta", "invalid"), ("full", "keyed"), ("off", "keyed"), ("sampled", 2)])
+def test_invalid_state_hash_request(mode, selection):
+    config = {"enabled": True, "mode": mode, "state_hash": selection}
+    schema = json.loads((ROOT / "schemas/runtime_request.schema.json").read_text())
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(config, schema["properties"]["context"]["properties"]["trace"])
+    ir = lower_program(parse("module M {\n calculation A {\n result = 1\n }\n}"))
+    assert run_ir(ir, trace_config=config).error_code == "TRACE-DELTA-001"
+
+
+def test_keyed_hash_cli(tmp_path):
+    import subprocess
+
+    source = tmp_path / "edits.rsn"
+    source.write_text("""module M {
+      calculation Answer {
+        let s = set {
+            0
+            1
+            2
+        }
+        let i = 0
+        while i < 3 {
+            set.remove(s, i)
+            i = i + 1
+        }
+        result = s
+      }
+    }""")
+    cmd = [str(ROOT / "reason"), "run", str(source), "--json", "--trace=delta"]
+    def trace(*args):
+        return json.loads(subprocess.check_output([*cmd, *args], cwd=ROOT))["trace"]
+
+    default = trace()
+    assert default == trace("--trace-state-hash", "positional")
+    assert verify_trace(default) == verify_trace(trace("--trace-state-hash=keyed"), keyed=True)
+    assert subprocess.run([*cmd, "--trace-state-hash", "bad"], cwd=ROOT).returncode != 0

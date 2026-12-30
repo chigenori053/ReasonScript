@@ -306,3 +306,44 @@ def test_collection_trace_storage_and_admission(mode, tmp_path):
     limited = execute(max_bytes=size - 1)
     assert limited.ok and limited.calculation_results == inline.calculation_results
     assert [d["code"] for d in limited.metadata["trace_diagnostics"]] == ["TRACE-BUDGET-001"]
+
+
+@pytest.mark.parametrize("mode", ["delta", "sampled"])
+def test_keyed_hash_incremental_resume_storage_and_limits(tmp_path, monkeypatch, mode):
+    from frontend.computation_ir.rust_bridge import restore_trace_file
+    from computation_ir_tests.test_relation_state_runtime import verify_trace
+
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    ir = program(EDITS)
+
+    def execute(cp=None, memory=1000000, **options):
+        config = {"mode": mode, "state_hash": "keyed", "checkpoint_interval": 2, **options}
+        return run_ir(ir, cwd=tmp_path, trace_enabled=True, trace_config=config,
+                      limits={"max_managed_bytes": memory, "max_vm_instructions": 10000,
+                              "max_output_bytes": 1000000}, checkpoint=cp)
+
+    whole = execute()
+    assert whole.ok, whole.error_message
+    events = whole.metadata["loop_trace"]
+    verify_trace(events, keyed=True)
+    positional = execute(state_hash="positional")
+    assert positional.calculation_results == whole.calculation_results
+    assert [e["changes"] for e in positional.metadata["loop_trace"]] == [e["changes"] for e in events]
+    metrics = whole.metadata["runtime_metrics"]
+    assert metrics["vm_instructions_charged"] == positional.metadata["runtime_metrics"]["vm_instructions_charged"]
+    peak = metrics["peak_managed_bytes"]
+    assert execute(memory=peak).ok
+    assert execute(memory=peak - 1).error_code == "RT-BUDGET-003"
+    assert execute(max_bytes=metrics["trace_bytes"]).metadata["loop_trace"] == events
+    assert execute(max_bytes=metrics["trace_bytes"] - 1).metadata["trace_diagnostics"][0]["code"] == "TRACE-BUDGET-001"
+    saved = execute(output="events", format="compact", scope="all")
+    assert saved.ok, saved.error_message
+    assert restore_trace_file(tmp_path / "events", saved.metadata)["loop_trace"] == events
+    step = metrics["vm_instructions_charged"] // 3
+    assert execute({"output": "base", "after_steps": step}).ok
+    assert execute({"resume": "base"}, state_hash="positional").error_code == "RT-CHECKPOINT-001"
+    delta = execute({"resume": "base", "output": "delta", "incremental": True, "after_steps": step})
+    assert delta.metadata["checkpoint"]["generation"] == 1
+    final = execute({"resume": "delta"})
+    assert final.calculation_results == whole.calculation_results
+    assert final.metadata == whole.metadata

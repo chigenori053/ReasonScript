@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add opt-in `--trace-state-hash keyed` for delta and sampled state traces.
+  Native collection removals update predecessor links and the removed
+  payload without rehashing shifted rows. Positional hashes remain the
+  default. Trace readers can select the verifier by the hash prefix.
+
 - Record native map and set structural edits by row in delta and sampled
   state traces. Removing a row now emits ordered removals instead of
   replacements for shifted rows. Replay and positional hashes are preserved.
