@@ -1,4 +1,5 @@
 """Shared argument reading for the existing lightweight CLI wrappers."""
+from collections.abc import Collection, Iterator
 from pathlib import Path
 
 
@@ -9,16 +10,15 @@ def option_value(args: list[str], option: str) -> str | None:
     return args[index + 1] if index + 1 < len(args) else None
 
 
-def path_arg(args: list[str], default: Path, *, value_options=("--out",)) -> Path:
-    skip_next = False
-    for arg in args:
-        if skip_next:
-            skip_next = False
-            continue
+def positional_args(args: list[str], value_options: Collection[str], *, flag_prefix: str = "--") -> Iterator[str]:
+    tokens = iter(args)
+    for arg in tokens:
         if arg in value_options:
-            skip_next = True
-            continue
-        if arg.startswith("--"):
-            continue
-        return Path(arg)
-    return default
+            next(tokens, None)
+        elif not arg.startswith(flag_prefix):
+            yield arg
+
+
+def path_arg(args: list[str], default: Path, *, value_options=("--out",)) -> Path:
+    value = next(positional_args(args, value_options), None)
+    return default if value is None else Path(value)

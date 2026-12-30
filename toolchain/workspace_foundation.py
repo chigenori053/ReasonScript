@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +20,8 @@ except ImportError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
 
 from toolchain.artifacts import write_artifact_directory
-from toolchain.diagnostics import diagnostics_document
-from toolchain.diagnostics import diagnostics_summary as canonical_diagnostics_summary
+from frontend.diagnostics import diagnostics_document
+from frontend.diagnostics import diagnostics_summary as canonical_diagnostics_summary
 
 WORKSPACE_SCHEMA = "reasonscript-workspace/1.0"
 SUPPORTED_SOURCE_EXTENSIONS = {".rsn", ".rs", ".py", ".toml", ".md", ".json", ".yaml", ".yml"}
@@ -52,7 +52,7 @@ GENERATED_ARTIFACTS = (
 
 
 _SYMBOL_PATTERN = re.compile(
-    r"^\s*(?P<kind>module|model|fn|function|struct|enum|calculation|goal|state|constraint)\s+"
+    r"^\s*(?:(?P<visibility>pub|export)\s+)?(?P<kind>module|model|fn|function|struct|enum|calculation|goal|state|constraint)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b"
 )
 _IMPORT_PATTERN = re.compile(r"^\s*(?:import|use)\s+(?P<target>[A-Za-z_][A-Za-z0-9_.]*)")
@@ -85,18 +85,17 @@ def build_workspace_index(start: str | Path) -> dict[str, Any]:
     root = Path(start).resolve()
     if root.is_file():
         root = root.parent
-    manifest, manifest_diagnostics = _load_project_manifest(root)
-    files = _discover_files(root)
-    directories = _discover_directories(root)
-    symbols = _index_symbols(root, files)
+    repository = not (root / "reason.toml").is_file() and (root / "reason.index.toml").is_file()
+    manifest, diagnostics = _load_project_manifest(root, "reason.index.toml" if repository else "reason.toml")
+    files, directories = _discover_paths(root, repository=repository)
+    diagnostics.extend(_validate_layout(root))
+    if repository:
+        symbols, dependencies, errors = _index_repository(root, files, manifest)
+    else:
+        imports = _package_imports(root) if manifest.get("_package_manifest") else {}
+        symbols, dependencies, errors = _index_scope(root, files, imports)
+    diagnostics.extend(errors)
     modules = [symbol for symbol in symbols if symbol["kind"] == "module"]
-    dependencies = _build_dependency_graph(root, files, symbols)
-    diagnostics = [
-        *manifest_diagnostics,
-        *_validate_layout(root),
-        *_validate_duplicates(symbols),
-        *_validate_dependencies(dependencies),
-    ]
     diagnostic_document = diagnostics_document([diagnostic.to_dict() for diagnostic in diagnostics])
     artifacts = [{"path": f"artifacts/{name}", "kind": "generated"} for name in GENERATED_ARTIFACTS]
     project_info = {
@@ -199,22 +198,23 @@ def write_workspace_artifacts(start: str | Path, out_dir: str | Path | None = No
     return {"out_dir": str(target), "artifacts": artifact_result["artifacts"], "index": index, "summary": summary}
 
 
-def _load_project_manifest(root: Path) -> tuple[dict[str, Any], list[WorkspaceDiagnostic]]:
-    path = root / "reason.toml"
+def _load_project_manifest(root: Path, filename: str = "reason.toml") -> tuple[dict[str, Any], list[WorkspaceDiagnostic]]:
+    path = root / filename
     diagnostics: list[WorkspaceDiagnostic] = []
     if not path.is_file():
-        return {}, [WorkspaceDiagnostic("WS-001", f"Missing project manifest: {path}", file="reason.toml")]
+        return {}, [WorkspaceDiagnostic("WS-001", f"Missing project manifest: {path}", file=filename)]
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
     except tomllib.TOMLDecodeError as error:
-        return {}, [WorkspaceDiagnostic("WS-002", f"Invalid manifest: {error}", file="reason.toml")]
+        return {}, [WorkspaceDiagnostic("WS-002", f"Invalid manifest: {error}", file=filename)]
 
     if isinstance(data.get("package"), dict):
         package = data["package"]
         compiler = data.get("compiler", {}) if isinstance(data.get("compiler"), dict) else {}
         runtime = data.get("runtime", {}) if isinstance(data.get("runtime"), dict) else {}
         manifest = {
+            "_package_manifest": True,
             "name": package.get("name"),
             "version": package.get("version"),
             "language": compiler.get("language", compiler.get("language_core", "0.5")),
@@ -228,80 +228,117 @@ def _load_project_manifest(root: Path) -> tuple[dict[str, Any], list[WorkspaceDi
     required = ("name", "version", "language", "workspace")
     for field in required:
         if not isinstance(manifest.get(field), str) or not manifest.get(field):
-            diagnostics.append(WorkspaceDiagnostic("WS-002", f"Invalid manifest: missing string field '{field}'", file="reason.toml"))
+            diagnostics.append(WorkspaceDiagnostic("WS-002", f"Invalid manifest: missing string field '{field}'", file=filename))
     language = manifest.get("language")
     workspace_version = manifest.get("workspace")
     if isinstance(language, str) and language not in SUPPORTED_LANGUAGES:
-        diagnostics.append(WorkspaceDiagnostic("WS-006", f"Unsupported language version: {language}", file="reason.toml"))
+        diagnostics.append(WorkspaceDiagnostic("WS-006", f"Unsupported language version: {language}", file=filename))
     if isinstance(workspace_version, str) and workspace_version != SUPPORTED_WORKSPACE_VERSION:
         diagnostics.append(
-            WorkspaceDiagnostic("WS-007", f"Workspace version mismatch: {workspace_version}", file="reason.toml")
+            WorkspaceDiagnostic("WS-007", f"Workspace version mismatch: {workspace_version}", file=filename)
         )
     if manifest.get("authors") is None:
         manifest["authors"] = []
     return manifest, diagnostics
 
 
-def _discover_directories(root: Path) -> list[dict[str, Any]]:
-    directories: list[dict[str, Any]] = []
-    for path in _walk_directories(root):
-        relative = _relative_path(root, path)
-        directories.append({
-            "path": relative,
-            "kind": _directory_kind(relative),
-        })
-    return sorted(directories, key=lambda item: item["path"])
+def _index_scope(root: Path, files: list[dict[str, Any]], imports: dict[str, dict[str, str]]):
+    symbols = _index_symbols(root, files, set(imports))
+    graph = _build_dependency_graph(root, files, symbols, imports)
+    errors = _validate_duplicates(symbols) + _validate_dependencies(graph)
+    return symbols, graph, errors
 
 
-def _discover_files(root: Path) -> list[dict[str, Any]]:
-    files: list[dict[str, Any]] = []
-    for path in _walk_files(root):
-        if path.suffix.lower() not in SUPPORTED_SOURCE_EXTENSIONS:
+def _index_repository(root: Path, files: list[dict[str, Any]], manifest: dict[str, Any]):
+    scopes, imports, diagnostics = _repository_scopes(root, files, manifest)
+    symbols, edges, defined = [], [], set()
+    for scope, sources in scopes.items():
+        local, graph, errors = _index_scope(root, sources, imports)
+        diagnostics.extend(errors)
+        symbols.extend(local)
+        # Qualify only after local resolution. Runtime calls share a single namespace.
+        prefix = scope + "::"
+        defined.update(prefix + name for name in graph["defined_nodes"])
+        for edge in graph["edges"]:
+            target = edge["target"] if edge["kind"] == "runtime" else prefix + edge["target"]
+            edges.append(_dependency_edge(prefix + edge["source"], target, edge["kind"], edge["file"], edge["line"]))
+    return symbols, _dependency_graph(edges, defined), diagnostics
+
+
+def _repository_scopes(root: Path, files: list[dict[str, Any]], manifest: dict[str, Any]):
+    """Group by lexical path so shared source links retain their package identity."""
+    diagnostics = []
+
+    def directories(key: str) -> set[Path]:
+        values = manifest.get(key, [])
+        if not isinstance(values, list) or any(
+            not isinstance(v, str) or not Path(v).parts or Path(v).is_absolute() or ".." in Path(v).parts
+            for v in values
+        ):
+            diagnostics.append(WorkspaceDiagnostic("WS-002", f"Invalid relative directories: {key}", file="reason.index.toml"))
+            return set()
+        return {Path(v) for v in values}
+
+    standalone, data = directories("standalone"), directories("data")
+    scopes: dict[str, list[dict[str, Any]]] = {}
+    packages = set()
+    imports = {}
+    for item in files:
+        path = Path(item["path"])
+        if path.name != "reason.toml" or data.intersection(path.parents):
             continue
-        relative = _relative_path(root, path)
-        files.append({
-            "path": relative,
-            "extension": path.suffix.lower(),
-            "kind": _file_kind(relative),
-            "bytes": path.stat().st_size,
-        })
-    return sorted(files, key=lambda item: item["path"])
+        package = path.parent
+        packages.add(package)
+        member, errors = _load_project_manifest(root / package)
+        for error in errors + _validate_layout(root / package):
+            diagnostics.append(replace(error, file=(package / error.file).as_posix()))
+        if member.get("_package_manifest"):
+            for source, bindings in _package_imports(root / package).items():
+                imports[(package / source).as_posix()] = bindings
+
+    for item in files:
+        if item["extension"] != ".rsn":
+            continue
+        path = Path(item["path"])
+        if data.intersection(path.parents):
+            continue
+        package = next((parent for parent in path.parents if parent in packages), None)
+        scope = package or (path if standalone.intersection(path.parents) else Path("."))
+        scopes.setdefault(scope.as_posix(), []).append(item)
+    return scopes, imports, diagnostics
 
 
-def _walk_directories(root: Path) -> list[Path]:
-    if not root.is_dir():
-        return []
-    result: list[Path] = []
-    stack = [root]
-    while stack:
-        current = stack.pop(0)
-        children = sorted((child for child in current.iterdir() if child.is_dir()), key=lambda item: item.name)
-        for child in children:
-            if child.name in IGNORED_DIRECTORIES:
-                continue
-            result.append(child)
-            stack.append(child)
-    return result
+def _discover_paths(root: Path, *, repository: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Use the same traversal and exclusions for directory and file indexes."""
+    files: list[dict[str, Any]] = []
+    directories: list[dict[str, Any]] = []
+    pending = [root] if root.is_dir() else []
+    while pending:
+        for path in pending.pop().iterdir():
+            if path.is_dir():
+                if path.name in IGNORED_DIRECTORIES:
+                    continue
+                if repository and (path.is_symlink() or (path / ".git").exists()):
+                    continue
+                relative = _relative_path(root, path)
+                directories.append({"path": relative, "kind": _directory_kind(relative)})
+                pending.append(path)
+            elif path.suffix.lower() in SUPPORTED_SOURCE_EXTENSIONS and path.is_file():
+                relative = _relative_path(root, path)
+                files.append({
+                    "path": relative,
+                    "extension": path.suffix.lower(),
+                    "kind": _file_kind(relative),
+                    "bytes": path.stat().st_size,
+                })
+    files.sort(key=lambda item: item["path"])
+    directories.sort(key=lambda item: item["path"])
+    return files, directories
 
 
-def _walk_files(root: Path) -> list[Path]:
-    if not root.is_dir():
-        return []
-    result: list[Path] = []
-    stack = [root]
-    while stack:
-        current = stack.pop(0)
-        children = sorted(current.iterdir(), key=lambda item: (not item.is_dir(), item.name))
-        for child in children:
-            if child.is_dir():
-                if child.name not in IGNORED_DIRECTORIES:
-                    stack.append(child)
-            elif child.is_file():
-                result.append(child)
-    return result
-
-
-def _index_symbols(root: Path, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _index_symbols(
+    root: Path, files: list[dict[str, Any]], package_files: set[str]
+) -> list[dict[str, Any]]:
     symbols: list[dict[str, Any]] = []
     for file_info in files:
         relative = str(file_info["path"])
@@ -312,10 +349,12 @@ def _index_symbols(root: Path, files: list[dict[str, Any]]) -> list[dict[str, An
         for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             line = _COMMENT_PATTERN.sub("", raw_line)
             match = _SYMBOL_PATTERN.match(line)
-            if match is None:
+            if match is None or (match.group("visibility") and relative not in package_files):
                 continue
             kind = "function" if match.group("kind") in {"fn", "function"} else match.group("kind")
             name = match.group("name")
+            if kind == "model" and relative in package_files:
+                kind = "module"
             if kind == "module":
                 current_module = name
             column = match.start("name") + 1
@@ -332,7 +371,35 @@ def _index_symbols(root: Path, files: list[dict[str, Any]]) -> list[dict[str, An
     return sorted(symbols, key=lambda item: (item["file"], item["line"], item["column"], item["kind"], item["name"]))
 
 
-def _build_dependency_graph(root: Path, files: list[dict[str, Any]], symbols: list[dict[str, Any]]) -> dict[str, Any]:
+def _package_imports(root: Path) -> dict[str, dict[str, str]]:
+    """Resolve qualified imports only inside the selected package source set."""
+    from .manifest import Manifest, ManifestError
+    from frontend.language_surface.namespace import NamespaceResolutionError, resolve_imports
+    from .pipeline import PipelineError, parse_package_sources
+    from .source_selection import SourceSelectionError, package_sources
+
+    try:
+        paths = package_sources(root, Manifest.load(root))
+        program = parse_package_sources([(p.read_text(encoding="utf-8"), p) for p in paths])
+        _, namespaces = resolve_imports(program, strict=False)
+    except (ManifestError, SourceSelectionError, PipelineError, NamespaceResolutionError,
+            OSError, tomllib.TOMLDecodeError):
+        # Legacy layouts and incomplete sources must still be indexable.
+        return {}
+    imports = {}
+    for namespace in namespaces.values():
+        for binding in namespace.imports:
+            target = ".".join(binding.node.path)
+            # Keep the full unresolved name for WS-009. Never accept a
+            # missing member solely because its package prefix exists.
+            imports[target] = target if binding.external else namespaces[binding.namespace].module.name
+    return {_relative_path(root, path): imports for path in paths}
+
+
+def _build_dependency_graph(
+    root: Path, files: list[dict[str, Any]], symbols: list[dict[str, Any]],
+    package_imports: dict[str, dict[str, str]],
+) -> dict[str, Any]:
     symbol_names = {symbol["name"] for symbol in symbols}
     symbol_by_name = {symbol["name"]: symbol for symbol in symbols}
     source_by_file = {symbol["file"]: symbol["name"] for symbol in symbols if symbol["kind"] == "module"}
@@ -345,9 +412,13 @@ def _build_dependency_graph(root: Path, files: list[dict[str, Any]], symbols: li
         path = root / relative
         for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             line = _COMMENT_PATTERN.sub("", raw_line)
+            declaration = _SYMBOL_PATTERN.match(line)
+            if relative in package_imports and declaration and declaration.group("kind") in {"module", "model"}:
+                source = declaration.group("name")
             import_match = _IMPORT_PATTERN.match(line)
             if import_match is not None:
-                target = import_match.group("target").split(".")[0]
+                name = import_match.group("target")
+                target = package_imports.get(relative, {}).get(name, name.split(".")[0])
                 edges.append(_dependency_edge(source, target, "import", relative, line_number))
             for runtime_match in _RUNTIME_PATTERN.finditer(line):
                 edges.append(_dependency_edge(source, f"runtime.{runtime_match.group(1)}", "runtime", relative, line_number))
@@ -359,13 +430,17 @@ def _build_dependency_graph(root: Path, files: list[dict[str, Any]], symbols: li
                     continue
                 kind = "calculation" if target_symbol["kind"] == "calculation" else "module"
                 edges.append(_dependency_edge(source, target, kind, relative, line_number))
+    defined = {symbol["name"] for symbol in symbols} | set(source_by_file.values())
+    return _dependency_graph(edges, defined)
+
+
+def _dependency_graph(edges: list[dict[str, Any]], defined: set[str]) -> dict[str, Any]:
     unique = {(edge["source"], edge["target"], edge["kind"], edge["file"], edge["line"]): edge for edge in edges}
     graph_edges = sorted(unique.values(), key=lambda item: (item["source"], item["target"], item["kind"], item["file"], item["line"]))
     cycles = _find_cycles(graph_edges)
-    defined_nodes = sorted({symbol["name"] for symbol in symbols} | set(source_by_file.values()))
     return {
         "schema": "reasonscript-dependency-graph/1.0",
-        "defined_nodes": defined_nodes,
+        "defined_nodes": sorted(defined),
         "nodes": sorted({edge["source"] for edge in graph_edges} | {edge["target"] for edge in graph_edges}),
         "edges": graph_edges,
         "cycles": cycles,

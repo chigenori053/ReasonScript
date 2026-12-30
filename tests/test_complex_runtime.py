@@ -1,6 +1,7 @@
 import cmath
 import math
 import random
+import sys
 
 import pytest
 from frontend.language_surface import parse
@@ -68,6 +69,18 @@ def test_scalar_reference_and_polar(ir):
     assert execute(ir,'Polar',dict(a=z(0j))) == [0.0,0.0]
     check(execute(ir,'Scalar',dict(op='div',a=z(complex(1e308,1e308)),b=z(complex(1e308,1e308)))),1+0j)
 
+
+@pytest.mark.parametrize(('a', 'b', 'expected'), [
+    # The numerator sum overflows before division by 2.
+    (complex(2.0**1023, 2.0**1023), 1 + 1j, complex(2.0**1023, 0.0)),
+    # Scaling the dividend overflows before the two finite components are formed.
+    (complex(sys.float_info.max, 0.0), 0.5 + 0.5j,
+     complex(sys.float_info.max, -sys.float_info.max)),
+], ids=['numerator-sum', 'scaled-dividend'])
+def test_division_recovers_finite_quotient(ir, a, b, expected):
+    assert execute(ir, 'Scalar', dict(op='div', a=z(a), b=z(b))) == z(expected)
+
+
 def test_vectors_matrices_and_hermitian(ir):
     a=[1+2j,3-1j];b=[-2+1j,4+3j]
     for op,expected in [('add',[x+y for x,y in zip(a,b)]),('sub',[x-y for x,y in zip(a,b)]),('scale',[x*(2+3j) for x in a])]:
@@ -95,6 +108,7 @@ def test_state_transition_determinism_and_trace_budget(ir):
 
 @pytest.mark.parametrize('entry,inputs,code',[
  ('Scalar',dict(op='div',a=z(1j),b=z(0j)),'CXR-DIVZERO'),
+ ('Scalar',dict(op='div',a=z(complex(2.0**1023,0.0)),b=z(0.5+0j)),'CXR-OVERFLOW'),
  ('Scalar',dict(op='add',a=z(complex(1e308,0)),b=z(complex(1e308,0))),'CXR-OVERFLOW'),
  ('Inner',dict(a=[z(1j)],b=[]),'CXR-SHAPE'),
  ('Matrix',dict(a=[[]],b=[]),'CXR-SHAPE'),

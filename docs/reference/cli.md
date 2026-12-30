@@ -11,6 +11,37 @@ command is consumed by an agent, script, or CI job.
 
 Runs the canonical v0.5 validation pipeline.
 
+## Checking packages and graph operations
+
+Run `reason workspace PATH` at the project root to index a package. Its import
+edges use the compiler's namespace resolver, including a package declared in
+another source file. For example, `import crossrun.model` points to module
+`model`. Unresolved imports retain the full path in WS-009. Incomplete
+sources can still be indexed using the legacy scanner. Use `reason check`
+for full validation.
+
+For a repository containing independent projects, place a `reason.index.toml`
+at the directory passed to `workspace`, `scan`, `summary` or `index`. Use the
+flat string fields `name`, `version`, `language` and `workspace` as in the
+repository root example. A local `reason.toml` takes precedence. This index
+configuration does not affect build or run discovery.
+
+- `data` lists relative directories of fixtures or generated files. These stay
+  in the inventory without contributing declarations or imports.
+- Each nested `reason.toml` outside data starts a package scope. In the
+  `standalone` directories each remaining source has its own scope. All other
+  sources share the root scope. Both directory lists default to empty.
+- Dependency nodes use `relative/path::Name` (root `.::Name`) except runtime
+  calls. Nested Git checkouts and directory symlinks are skipped. Linked
+  source files are indexed at their local path.
+
+Use `reason check probe.rsn --json` for a graph query or transaction. It checks
+bindings and operations without opening the graph or writing a transaction.
+Use `--diagnostic-format json` for the standard diagnostics document. Execution
+requires `reason run probe.rsn --allow-read` and transactions also need
+`--allow-write`. A graph declaration or binding alone follows the regular
+language grammar.
+
 ## Inspecting a native host
 
 Run `reason-runtime-host verify-native` on the exact executable being deployed.

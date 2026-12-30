@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [0.5.6.11] - 2026-12-28
+
+The standard macOS arm64 package keeps the existing frontend and CPU runtime.
+The GPU features below require a GPU-enabled build. The experimental G1
+compiler is available from source for testing typed functions, collections,
+pattern matching, module imports and cross-file dependencies.
+
+- Align native RU/RUS/RUO record identity and placement direction validation
+  with the structural wire schemas. Document disconnected RUS and add
+  `SamePosition` for exact coordinate equality even when a squared distance
+  underflows.
+- Recover finite `complex.div` quotients when intermediate binary64 arithmetic
+  overflows, while retaining the zero-division and result-overflow diagnostics.
+- Keep distribution builds separate from development GPU binaries and
+  use a checkout-specific runtime host for CI.
+- Share diagnostic definitions and IR compilation across entry points
+  while preserving imports from `toolchain.diagnostics`.
+
 - Vectorize convolution weight gradients for packed FP16 inputs and
   prefetch packed training shards asynchronously.
 - Add seeded crop, flip and normalization, explicit BatchNorm moving
@@ -38,6 +56,12 @@
 - Share one configurable memory budget between the GPU graph cache and
   buffer pool. Report binding reuse, command encoding time and evictions.
 
+- Support repository indexing with `reason.index.toml`. Check nested packages
+  and standalone examples independently and retain data files in the inventory.
+
+- Resolve qualified package imports in workspace indexes and keep graph
+  query and transaction checks consistent with execution. Standard
+  diagnostics preserve RGO codes.
 - Report the scope of the native host's unsafe-code check and GPU exceptions.
 
 - Compile step-dependent sampling, row windows and augmentation inside

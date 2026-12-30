@@ -80,14 +80,13 @@ def compile_calculation(source, mode, previous=None):
     from frontend.language_surface.integration import compile_program
     from frontend.language_surface.nodes import CalculationNode
     from frontend.language_surface.parser import parse
-    from frontend.computation_ir import lower_program
-    from frontend.computation_ir.optimizer import optimize_program
+    from frontend.computation_ir.compilation import compile_ir
 
     program = parse(source)
     if not any(isinstance(item, CalculationNode) for module in program.modules for item in module.body):
         raise ValueError("resident execution requires a calculation")
     compile_program(program)
-    doc = optimize_program(lower_program(program))
+    doc = compile_ir(program)
     if path:
         _save(path, doc)
     return doc, "miss"

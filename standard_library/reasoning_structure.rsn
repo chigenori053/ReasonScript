@@ -46,6 +46,9 @@ module ReasoningStructure {
     return ReasonUnitObject { id: id, space: space, coordinate_frame: frame, coordinate_unit: unit, unit_refs: units, structure_refs: structures, relation_refs: relations, placements: placements }
   }
   // Spatial evaluation belongs to the source; transport only validates the structure.
+  export fn SamePosition(a: Placement3D, b: Placement3D) -> bool {
+    return a.position == b.position
+  }
   export fn SquaredDistance(a: Placement3D, b: Placement3D) -> float {
     let dx = a.position[0] - b.position[0]
     let dy = a.position[1] - b.position[1]
@@ -100,6 +103,8 @@ module ReasoningStructure {
   calculation StructuralChecks -> bool {
     let a = Placement3D { target: Reference { kind: "RU", id: "ru:a" }, position: [0.0, 0.0, 0.0], direction: none }
     let b = Placement3D { target: Reference { kind: "RU", id: "ru:b" }, position: [1.0, 2.0, 3.0], direction: none }
-    result = SquaredDistance(a, b) == 14.0
+    let same = Placement3D { target: b.target, position: [-0.0, 0.0, 0.0], direction: none }
+    let near = Placement3D { target: b.target, position: [1.0e-200, 0.0, 0.0], direction: none }
+    result = SquaredDistance(a, b) == 14.0 && SamePosition(a, same) && !SamePosition(a, near) && SquaredDistance(a, near) == 0.0
   }
 }

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from frontend.language_surface.integration import compile_program, project_program
-from frontend.language_surface.namespace import NamespaceResolutionError
+from frontend.language_surface.namespace import NamespaceResolutionError, resolve_program
 from frontend.language_surface.nodes import ProgramNode
 from frontend.language_surface.parser import SurfaceSyntaxError, parse, parse_unresolved
 from frontend.language_surface.validation import SurfaceValidationError
@@ -95,7 +95,8 @@ def validate_package_sources(sources: list[tuple[str, Path]]) -> None:
         raise PipelineError("CompilerError", str(e)) from e
 
 
-def _package_program(sources: list[tuple[str, Path]]) -> ProgramNode:
+def parse_package_sources(sources: list[tuple[str, Path]]) -> ProgramNode:
+    """Merge sources under the package name declared in the language."""
     if not sources:
         raise PipelineError("SyntaxError", "package has no source files")
     try:
@@ -106,18 +107,21 @@ def _package_program(sources: list[tuple[str, Path]]) -> ProgramNode:
                 "SyntaxError", "PV-2 package declaration conflicts across source files"
             )
         package = next((unit.package for unit in units if unit.package is not None), None)
-        program = ProgramNode(
+        return ProgramNode(
             tuple(module for unit in units for module in unit.modules), package
         )
-        from frontend.language_surface.namespace import resolve_program
-        from frontend.language_surface.validation import validate
-
-        program, _ = resolve_program(program)
-        validate(program)
-        return program
-    except PipelineError:
-        raise
     except SurfaceSyntaxError as e:
         raise PipelineError("SyntaxError", str(e)) from e
     except (SurfaceValidationError, NamespaceResolutionError) as e:
         raise PipelineError("ValidationError", str(e)) from e
+
+
+def _package_program(sources: list[tuple[str, Path]]) -> ProgramNode:
+    from frontend.language_surface.validation import validate
+
+    try:
+        program, _ = resolve_program(parse_package_sources(sources))
+        validate(program)
+    except (SurfaceValidationError, NamespaceResolutionError) as error:
+        raise PipelineError("ValidationError", str(error)) from error
+    return program

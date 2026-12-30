@@ -1,9 +1,17 @@
 """reason-computation-ir/0.1 — lowering, interpreter, and schema (Phase 2)."""
 
-from .interpreter import IRExecutionError, interpret_program
-from .lowering import LoweringError, lower_program
-from .schema import SCHEMA
-from .validation import validate_program
+# The native bridge can run validated cached IR without loading the parser.
+def __getattr__(name):
+    from importlib import import_module
+    modules = {"IRExecutionError": "interpreter", "interpret_program": "interpreter",
+               "LoweringError": "lowering", "lower_program": "lowering",
+               "SCHEMA": "schema", "validate_program": "validation"}
+    if name not in modules:
+        raise AttributeError(name)
+    value = getattr(import_module(f".{modules[name]}", __name__), name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "SCHEMA",

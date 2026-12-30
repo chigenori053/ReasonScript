@@ -89,25 +89,19 @@ def _invoke(project_root: Path, args: list[str], stdin: dict[str, Any] | None = 
 def _computation_ir(source_path: Path) -> dict[str, Any] | None:
     """Lower once in the coordinator; workers receive only frozen IR JSON."""
     try:
-        from frontend.computation_ir import lower_program, validate_program
-        from frontend.computation_ir.optimizer import optimize_program
+        from frontend.computation_ir import validate_program
+        from frontend.computation_ir.compilation import compile_ir
         from frontend.language_surface.parser import parse
-        program = optimize_program(lower_program(parse(source_path.read_text(encoding="utf-8"))))
+        program = compile_ir(parse(source_path.read_text(encoding="utf-8")))
         return program if not validate_program(program) else None
     except (OSError, ValueError, SyntaxError):
         return None
 
 
 def _runtime_context(project_root: Path, source_path: Path) -> dict[str, Any]:
-    name = "reason-runtime-host.exe" if os.name == "nt" else "reason-runtime-host"
-    home = os.environ.get("REASONSCRIPT_HOME")
-    candidates = ([Path(home) / "current" / "bin" / name] if home else []) + [
-        Path(__file__).resolve().parents[1] / "bin" / name,
-        project_root / "bin" / name,
-        project_root / "ReasonRuntime" / "target" / "debug" / name,
-        project_root / "ReasonRuntime" / "target" / "release" / name,
-    ]
-    host = next((path for path in candidates if path.is_file()), None)
+    from frontend.computation_ir.rust_bridge import find_binary
+
+    host = find_binary(project_root=project_root)
     return {
         "host": str(host) if host else None,
         "resource_root": str(source_path.parent.resolve()),

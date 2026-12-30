@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+from toolchain.cli_args import option_value as _option_arg, positional_args
+
 
 def main() -> int:
     args = sys.argv[1:]
@@ -103,35 +105,19 @@ def _dispatch(args: list[str]) -> int:
     project_root = Path.cwd()
     package = _package_arg(args[1:])
 
-    if command in {"check", "run"} and _source_file_arg(args[1:]) is not None:
-        source_arg = _source_file_arg(args[1:])
-        source_path = Path(source_arg) if source_arg is not None else None
-        if command == "run" and source_path is not None:
-            try:
-                from toolchain.reason_object_graph.language import is_graph_operation_source
-                if source_path.suffix == ".rsn" and is_graph_operation_source(source_path.read_text(encoding="utf-8")):
-                    from toolchain.reason_object_graph_cmd import run
-                    return run(["source-run", *args[1:]], project_root)
-            except OSError:
-                pass
-            package_root = _package_root_for_source(source_path, project_root)
-            if package_root is not None and _requires_package_run(
-                package_root,
-                source_path,
-                entry=_option_arg(args[1:], "--entry"),
-            ):
-                from toolchain.run_cmd import run
+    if command in {"check", "run"} and (source := _source_file_arg(args[1:])) is not None:
+        if command == "run":
+            from toolchain.source_routing import source_route
 
-                return run(
-                    package_root,
-                    entry=_option_arg(args[1:], "--entry"),
-                    auto_build=True,
-                    frozen="--frozen" in args[1:], inputs_path=_option_arg(args[1:], "--inputs"),
-                    include_trace=_trace_config(args[1:])["mode"] != "off",
-                    trace_config=_trace_config(args[1:]),
-                    filesystem_read="--allow-read" in args[1:],
-                    filesystem_write="--allow-write" in args[1:],
-                )
+            entry = _option_arg(args[1:], "--entry")
+            route, root = source_route(project_root / source, entry=entry)
+            if route == "graph":
+                from toolchain.reason_object_graph_cmd import run
+                options = args[1:]
+                options.remove(source)
+                return run(["source-run", source, *options], project_root)
+            if route == "package" and root is not None:
+                return _run_project(root, args[1:], entry=entry)
         from scripts.reason_cli import main as reason_main
         return reason_main(args)
 
@@ -144,21 +130,10 @@ def _dispatch(args: list[str]) -> int:
         return run(project_root, package=package, force="--force" in args[1:])
 
     if command == "run":
-        from toolchain.run_cmd import run
-        entry_val = _option_arg(args[1:], "--entry")
-        if entry_val is None:
-            entry_val = _positional_entry_arg(args[1:])
-        return run(
-            project_root,
-            package=package,
-            entry=entry_val,
-            auto_build=True,
-            frozen="--frozen" in args[1:], inputs_path=_option_arg(args[1:], "--inputs"),
-            include_trace=_trace_config(args[1:])["mode"] != "off",
-            trace_config=_trace_config(args[1:]),
-            filesystem_read="--allow-read" in args[1:],
-            filesystem_write="--allow-write" in args[1:],
-        )
+        entry = _option_arg(args[1:], "--entry")
+        if entry is None:
+            entry = _positional_entry_arg(args[1:])
+        return _run_project(project_root, args[1:], entry=entry, package=package)
 
     if command == "test":
         from toolchain.runner_cmd import run
@@ -466,102 +441,43 @@ def _trace_config(args: list[str]) -> dict:
     return config
 
 
+_SOURCE_OPTIONS = {
+    "--compiler-mode", "--diagnostic-format", "--entry", "--inputs", "--out",
+    "--package", "--result-output", "--trace-checkpoint-interval", "--trace-max-bytes",
+}
+
+
 def _positional_entry_arg(args: list[str]) -> str | None:
-    skip_next = False
-    for arg in args:
-        if skip_next:
-            skip_next = False
-            continue
-        if arg in {
-            "--compiler-mode",
-            "--diagnostic-format",
-            "--entry",
-            "--inputs",
-            "--format",
-            "--out",
-            "--package",
-            "--result-output",
-            "--template",
-            "--trace-checkpoint-interval",
-            "--trace-max-bytes",
-        }:
-            skip_next = True
-            continue
-        if arg.startswith("-"):
-            continue
-        if not arg.endswith(".rsn"):
-            return arg
-    return None
+    options = _SOURCE_OPTIONS | {"--format", "--template"}
+    values = positional_args(args, options, flag_prefix="-")
+    return next((value for value in values if not value.endswith(".rsn")), None)
 
 
 def _package_arg(args: list[str]) -> str | None:
-    if "--package" not in args:
-        return None
-    index = args.index("--package")
-    if index + 1 >= len(args):
-        return None
-    return args[index + 1]
-
-
-def _option_arg(args: list[str], option: str) -> str | None:
-    if option not in args:
-        return None
-    index = args.index(option)
-    return args[index + 1] if index + 1 < len(args) else None
+    return _option_arg(args, "--package")
 
 
 def _source_file_arg(args: list[str]) -> str | None:
-    skip_next = False
-    for arg in args:
-        if skip_next:
-            skip_next = False
-            continue
-        if arg in {
-            "--compiler-mode",
-            "--diagnostic-format",
-            "--entry",
-            "--inputs",
-            "--out",
-            "--package",
-            "--result-output",
-            "--trace-checkpoint-interval",
-            "--trace-max-bytes",
-        }:
-            skip_next = True
-            continue
-        if arg.startswith("--"):
-            continue
-        return arg if arg.endswith(".rsn") else None
-    return None
+    value = next(positional_args(args, _SOURCE_OPTIONS), None)
+    return value if value and value.endswith(".rsn") else None
 
 
-def _package_root_for_source(source_path: Path, cwd: Path) -> Path | None:
-    resolved = source_path if source_path.is_absolute() else cwd / source_path
-    if not resolved.is_file():
-        return None
-    for candidate in (resolved.parent, *resolved.parents):
-        if (candidate / "reason.toml").is_file():
-            return candidate
-    return None
+def _run_project(root: Path, args: list[str], *, entry: str | None, package: str | None = None) -> int:
+    from toolchain.run_cmd import run
 
-
-def _requires_package_run(
-    package_root: Path, source_path: Path, *, entry: str | None
-) -> bool:
-    """Keep standalone source behavior unless project context is required."""
-    if entry is not None:
-        return True
-    source_dir = package_root / "src"
-    if source_dir.is_dir() and sum(1 for _ in source_dir.rglob("*.rsn")) > 1:
-        return True
-    resolved = source_path if source_path.is_absolute() else Path.cwd() / source_path
-    try:
-        return any(
-            line.lstrip().startswith("import ")
-            for line in resolved.read_text(encoding="utf-8").splitlines()
-        )
-    except OSError:
-        return False
+    trace = _trace_config(args)
+    return run(
+        root,
+        package=package,
+        entry=entry,
+        auto_build=True,
+        frozen="--frozen" in args,
+        inputs_path=_option_arg(args, "--inputs"),
+        include_trace=trace["mode"] != "off",
+        trace_config=trace,
+        filesystem_read="--allow-read" in args,
+        filesystem_write="--allow-write" in args,
+    )
 
 
 if __name__ == "__main__":

@@ -833,7 +833,7 @@ class DiagnosticCode(str):
             if val == other_str:
                 return True
             try:
-                from toolchain.diagnostics import DEFAULT_REGISTRY
+                from frontend.diagnostics import DEFAULT_REGISTRY
 
                 if DEFAULT_REGISTRY.canonical_code(val) == DEFAULT_REGISTRY.canonical_code(other_str):
                     return True

@@ -84,6 +84,28 @@ def test_structure_and_spatial_roundtrip(native, structural_result):
     assert bodies["RUO"]["structure_refs"] == [bodies["RUS"]["id"]]
 
 
+@pytest.mark.parametrize(("damage", "diagnostic"), [
+    ("missing_direction", "missing field `direction`"),
+    ("empty_namespace", "invalid identity"),
+])
+def test_native_rejects_schema_invalid_structures(native, structural_result, damage, diagnostic):
+    import copy
+
+    message = copy.deepcopy(structural_result)
+    if damage == "missing_direction":
+        ruo = next(record for record in message["payload"]["records"]
+                   if record["reference"]["kind"] == "RUO")
+        del ruo["value"]["placements"][1]["direction"]
+    else:
+        message = json.loads(json.dumps(message).replace('"ru:a"', '":a"'))
+
+    schema = json.loads((ROOT / "schemas/rcp_message.schema.json").read_text())
+    assert not jsonschema.Draft202012Validator(schema).is_valid(message)
+    result = deliver(native, message)
+    assert result.returncode == 1, result.stdout
+    assert diagnostic in json.loads(result.stdout)["diagnostics"][0]["message"]
+
+
 @pytest.mark.parametrize("kind", ["RU", "RUS", "RUO"])
 def test_unknown_origins_each_structural_form(native, structural_result, source_result, kind):
     import copy

@@ -35,7 +35,7 @@ def run(command: str, args: list[str], project_root: Path) -> int:
     if command == "index":
         result = write_workspace_artifacts(path, out_dir)
         if json_output:
-            print(stable_json({"schema": "reasonscript-workspace-index/1.0", **result, "index": result["index"]}), end="")
+            print(stable_json({"schema": "reasonscript-workspace-index/1.0", **result}), end="")
         else:
             print("ReasonScript workspace index")
             print(f"out: {result['out_dir']}")
@@ -43,20 +43,15 @@ def run(command: str, args: list[str], project_root: Path) -> int:
             print(f"diagnostics: {result['summary']['diagnostics']}")
         return _exit_code(result["index"])
 
-    index = build_workspace_index(path)
-    summary = workspace_summary(index)
-    if command == "summary":
-        if json_output:
-            print(stable_json(summary), end="")
+    if command in {"workspace", "summary"}:
+        if command == "workspace" and out_dir is not None:
+            result = write_workspace_artifacts(path, out_dir)
+            index, summary = result["index"], result["summary"]
         else:
-            _print_summary(summary)
-        return _exit_code(index)
-
-    if command == "workspace":
-        if out_dir is not None:
-            write_workspace_artifacts(path, out_dir)
+            index = build_workspace_index(path)
+            summary = workspace_summary(index)
         if json_output:
-            print(stable_json(index), end="")
+            print(stable_json(index if command == "workspace" else summary), end="")
         else:
             _print_summary(summary)
         return _exit_code(index)

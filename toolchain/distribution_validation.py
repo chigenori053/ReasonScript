@@ -13,6 +13,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+from frontend.computation_ir import rust_bridge
+
 VISION_DISTRIBUTION_PROFILE = "reasonscript-vision-install-distribution/0.1"
 
 DISTRIBUTION_TARGETS = (
@@ -281,26 +283,12 @@ def validate_staged_distribution(root: Path, repository_root: Path | None = None
 
 def _vision_binary(root: Path) -> Path | None:
     name = "reason-vision.exe" if os.name == "nt" else "reason-vision"
-    candidates = (
-        root / "bin" / name,
-        root / "ReasonRuntime" / "target" / "release" / name,
-        root / "ReasonRuntime" / "target" / "debug" / name,
-    )
-    return next((path for path in candidates if path.is_file()), None)
+    return rust_bridge.find_local_binary(root, name)
 
 
 def _reasonunit_binary(root: Path) -> Path | None:
-    name = (
-        "reasonunit-runtime-native.exe"
-        if os.name == "nt"
-        else "reasonunit-runtime-native"
-    )
-    candidates = (
-        root / "bin" / name,
-        root / "ReasonRuntime" / "target" / "release" / name,
-        root / "ReasonRuntime" / "target" / "debug" / name,
-    )
-    return next((path for path in candidates if path.is_file()), None)
+    name = "reasonunit-runtime-native.exe" if os.name == "nt" else "reasonunit-runtime-native"
+    return rust_bridge.find_local_binary(root, name)
 
 
 def _visualization_binary(root: Path) -> Path | None:
@@ -311,18 +299,12 @@ def _visualization_binary(root: Path) -> Path | None:
 
 def _geometry_binary(root: Path) -> Path | None:
     name = "reason-geometry.exe" if os.name == "nt" else "reason-geometry"
-    candidates = (root / "bin" / name, root / "ReasonRuntime" / "target" / "release" / name, root / "ReasonRuntime" / "target" / "debug" / name)
-    return next((path for path in candidates if path.is_file()), None)
+    return rust_bridge.find_local_binary(root, name)
 
 
 def _runtime_host_binary(root: Path) -> Path | None:
-    name = "reason-runtime-host.exe" if os.name == "nt" else "reason-runtime-host"
-    candidates = (
-        root / "bin" / name,
-        root / "ReasonRuntime" / "target" / "release" / name,
-        root / "ReasonRuntime" / "target" / "debug" / name,
-    )
-    return next((path for path in candidates if path.is_file()), None)
+    name = rust_bridge.binary_name()
+    return rust_bridge.find_local_binary(root, name)
 
 
 def _cluster_binary(root: Path) -> Path | None:

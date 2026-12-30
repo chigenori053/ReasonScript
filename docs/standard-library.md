@@ -31,7 +31,7 @@ for record fields, ordering, resource limits, and reproducible stress measuremen
 
 ## Tensor
 
-Tensor dtypes are `bool`, `i32`, `i64`, `f32`, and `f64`; the current backend is
+Tensor dtypes are `bool`, `i32`, `i64`, `f32`, and `f64`; the default backend is
 CPU. Major function groups are:
 
 | Group | Functions |
@@ -1264,9 +1264,13 @@ Inputs can also enter through the typed dynamic input ABI as ordinary objects,
 for example `{"state":{"amplitudes":[{"re":1.0,"im":0.0}],"revision":0}}`.
 
 `CXR-*` diagnostics distinguish type/arity errors, dimension mismatch, resource
-limits, zero division and non-finite/overflow results. Existing finite IEEE-754
-underflow behavior is retained. Numerical reference tests use relative/absolute
-tolerance `1e-12`; bitwise equality across different platform math libraries is
+limits, zero division and non-finite/overflow results. When `complex.div`'s
+floating-point calculation produces a non-finite component, it retries with
+exact rational arithmetic and rounds the final components to binary64. A zero
+divisor returns `CXR-DIVZERO`, and a quotient that still rounds to a non-finite
+component returns `CXR-OVERFLOW`. IEEE-754 underflow behavior is retained.
+Numerical reference tests use relative/absolute tolerance `1e-12`; bitwise
+equality across different platform math libraries is
 not promised. On a fixed environment, operation order and trace are deterministic.
 When native tracing is enabled, `complex_trace` records sequence, operation and
 canonical serialized result, respecting the shared trace byte budget. With trace

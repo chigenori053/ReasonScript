@@ -5,6 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .compiled_ir import (
+    ArtifactError,
+    cache_matches,
+    compilation_identity,
+    load as load_compiled_ir,
+    publish,
+)
 from .manifest import Manifest, ManifestError
 from .pipeline import PipelineError, compile_package_sources
 from .source_selection import SourceSelectionError, package_sources
@@ -13,14 +20,6 @@ from .workspace import (
     WorkspaceError,
     diagnostic_from_workspace_error,
 )
-
-_CACHE_KEY_FILE = ".reason_build_cache"
-from .compiled_ir import ArtifactError, compilation_key as _cache_key, compilation_identity, load as load_compiled_ir, publish
-
-
-def _load_cache(target: Path) -> str:
-    p = target / _CACHE_KEY_FILE
-    return p.read_text(encoding="utf-8").strip() if p.exists() else ""
 
 
 def run(project_root: Path, package: str | None = None, *, force: bool = False) -> int:
@@ -43,7 +42,7 @@ def run(project_root: Path, package: str | None = None, *, force: bool = False) 
             except WorkspaceError as error:
                 _print_workspace_error(error)
                 return 1
-            rc = _run_package(node.path, dependency_roots=_dependency_roots(graph, package_name), force=force)
+            rc = _run_package(node.path, dependency_roots=graph.dependency_roots(package_name), force=force)
             if rc != 0:
                 return rc
             compiled += 1
@@ -80,9 +79,7 @@ def _run_package(project_root: Path, dependency_roots: tuple[Path, ...] = (), *,
         project_sources=tuple(sources),
         project_contents=source_contents,
     )
-    from .compiled_ir import canonical, sha
-    current_key = sha(canonical(identity))
-    if not force and _load_cache(target) == current_key:
+    if not force and cache_matches(target, identity):
         try:
             load_compiled_ir(project_root, dependency_roots, identity=identity)
         except ArtifactError as error:
@@ -146,13 +143,13 @@ def _run_package(project_root: Path, dependency_roots: tuple[Path, ...] = (), *,
         json.dumps(ast_payload, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    from frontend.computation_ir import LoweringError, lower_program, validate_program
-    from frontend.computation_ir.optimizer import optimize_program
+    from frontend.computation_ir import LoweringError, validate_program
+    from frontend.computation_ir.compilation import compile_ir
 
     computation_path = computation_ir_dir / "package.json"
     support_path = target / "runtime" / "runtime_support.json"
     try:
-        computation_ir = optimize_program(lower_program(result.surface_ast))
+        computation_ir = compile_ir(result.surface_ast)
         validation_errors = validate_program(computation_ir)
         if validation_errors:
             raise LoweringError("IR-LOWER-010", "; ".join(validation_errors))
@@ -193,20 +190,3 @@ def _run_package(project_root: Path, dependency_roots: tuple[Path, ...] = (), *,
 def _print_workspace_error(error: WorkspaceError) -> None:
     diagnostic = diagnostic_from_workspace_error(error)
     print(f"Error:\n\n{diagnostic.code}\n\n{diagnostic.message}")
-
-
-def _dependency_roots(graph, package_name: str) -> tuple[Path, ...]:
-    dependencies = {
-        edge.package: {dep.dependency for dep in graph.dependencies if dep.package == edge.package}
-        for edge in graph.dependencies
-    }
-    seen: set[str] = set()
-
-    def visit(name: str) -> None:
-        for dependency in sorted(dependencies.get(name, ())):
-            if dependency not in seen:
-                seen.add(dependency)
-                visit(dependency)
-
-    visit(package_name)
-    return tuple(graph.package(name).path for name in sorted(seen))

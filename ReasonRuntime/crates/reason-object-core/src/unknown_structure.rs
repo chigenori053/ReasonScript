@@ -2,22 +2,13 @@
 use crate::rcp::{
     RCPRecord, RCPReference, RCPResult, ReferenceKind, UnknownRegistry, UnknownState, UnknownUnit,
 };
-use crate::structure::{ReasonSpace, ReasonUnitObject};
+use crate::structure::{nullable, ReasonSpace, ReasonUnitObject};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROFILE: &str = "reasonscript-unknown-structure/0.1";
 pub type UnknownReasonUnit = UnknownUnit;
-
-// Nullable spatial values are still required: absence must not masquerade as unknown.
-fn nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
-}
 
 /// Optional description of the same URU identity, without a second state journal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

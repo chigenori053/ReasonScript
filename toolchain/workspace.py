@@ -137,6 +137,20 @@ class PackageGraph:
                 return package
         raise UnknownPackageError(f"unknown package: {name}")
 
+    def dependency_roots(self, package_name: str) -> tuple[Path, ...]:
+        """Return transitive dependencies in the order used for build identity."""
+        dependencies: dict[str, list[str]] = {}
+        for edge in self.dependencies:
+            dependencies.setdefault(edge.package, []).append(edge.dependency)
+        seen: set[str] = set()
+        pending = [package_name]
+        while pending:
+            for name in dependencies.get(pending.pop(), ()):
+                if name not in seen:
+                    seen.add(name)
+                    pending.append(name)
+        return tuple(self.package(name).path for name in sorted(seen))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": PACKAGE_GRAPH_SCHEMA,

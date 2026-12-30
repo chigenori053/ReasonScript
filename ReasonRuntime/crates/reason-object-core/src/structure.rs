@@ -12,9 +12,23 @@ fn error<T>(message: &str) -> Result<T> {
     Err(format!("RCP-STRUCT-001: {message}"))
 }
 fn id(value: &str) -> Result<()> {
-    StableId::new(value)
-        .map(|_| ())
-        .map_err(|_| format!("RCP-STRUCT-001: invalid identity {value}"))
+    if matches!(value.rfind(':'), Some(1..))
+        && !value.chars().any(|c| c.is_whitespace() || c == '\u{feff}')
+        && StableId::new(value).is_ok()
+    {
+        Ok(())
+    } else {
+        error(&format!("invalid identity {value}"))
+    }
+}
+
+// The wire field must be present even when its value is null.
+pub(crate) fn nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +73,7 @@ pub enum ReasonSpace {
 pub struct Placement3D {
     pub target: RCPReference,
     pub position: [f64; 3],
+    #[serde(deserialize_with = "nullable")]
     pub direction: Option<[f64; 3]>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -159,6 +174,12 @@ pub(crate) fn validate_record(
     records: &BTreeMap<&str, &RCPRecord>,
     record: &RCPRecord,
 ) -> Result<()> {
+    if matches!(
+        record.reference.kind,
+        ReferenceKind::RU | ReferenceKind::RUS | ReferenceKind::RUO | ReferenceKind::Relation
+    ) {
+        id(&record.reference.id)?;
+    }
     match record.reference.kind {
         ReferenceKind::RU => {
             let unit: ReasonUnit = body(record)?;

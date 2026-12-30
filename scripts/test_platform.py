@@ -285,7 +285,10 @@ def _rust_test_steps() -> list[Step]:
     steps = _native_runtime_host_build_steps()
     for crate in RUST_TEST_CRATES:
         if (ROOT / crate / "Cargo.toml").exists():
-            steps.append(Step(f"cargo:test:{crate}", ["cargo", "test"], ROOT / crate))
+            command = ["cargo", "test"]
+            if crate == "ReasonRuntime":
+                command.extend(["--target-dir", "target/ci"])
+            steps.append(Step(f"cargo:test:{crate}", command, ROOT / crate))
     return steps
 
 
@@ -296,7 +299,10 @@ def _native_runtime_host_build_steps() -> list[Step]:
     return [
         Step(
             "cargo:build:ReasonRuntime:reason-runtime-host",
-            ["cargo", "build", "--bin", "reason-runtime-host"],
+            # Installation validation must not depend on later tests building these tools.
+            ["cargo", "build", "--target-dir", "target/ci",
+             "--bin", "reason-runtime-host", "--bin", "reason-vision",
+             "--bin", "reason-geometry", "--bin", "reasonunit-runtime-native"],
             runtime,
         )
     ]
@@ -412,6 +418,10 @@ def _run_steps(steps: list[Step], *, required_steps: dict[str, str] | None = Non
                 print(f"Optional step failed: {step.name}", file=sys.stderr)
                 continue
             return result.returncode
+        if step.name == "cargo:build:ReasonRuntime:reason-runtime-host":
+            # Restrict the CI host to this checkout. Installed CLI smoke tests
+            # inherit the environment but must exercise their packaged binary.
+            base_env["_REASONSCRIPT_TEST_ROOT"] = str(ROOT)
         executed.add(step.name)
     if required_steps:
         print("Rust required groups:")

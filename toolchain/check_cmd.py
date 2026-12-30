@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .diagnostics import (
+from frontend.diagnostics import (
     Diagnostic,
-    _is_known_code,
+    is_known_code,
     diagnostic_from_parts,
     diagnostics_document,
     stable_json,
@@ -89,7 +89,7 @@ def _run_package(project_root: Path, is_json: bool = False) -> int:
         sources = package_sources(project_root, manifest)
     except SourceSelectionError as error:
         if is_json:
-            code = error.code if _is_known_code(error.code) else "SRC-0001"
+            code = error.code if is_known_code(error.code) else "SRC-0001"
             diag = diagnostic_from_parts(code=code, message=str(error), file="src", severity="ERROR")
             print(stable_json(diagnostics_document([diag])), end="")
         else:
@@ -109,7 +109,7 @@ def _run_package(project_root: Path, is_json: bool = False) -> int:
         )
     except PipelineError as e:
         if is_json:
-            code = e.code if _is_known_code(e.code) else "PAR-0001"
+            code = e.code if is_known_code(e.code) else "PAR-0001"
             diag = diagnostic_from_parts(code=code, message=e.message, file="src", severity="ERROR")
             print(stable_json(diagnostics_document([diag])), end="")
         else:

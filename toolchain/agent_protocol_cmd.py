@@ -19,14 +19,7 @@ def run(command: str, args: list[str], project_root: Path) -> int:
     json_output = "--json" in args
     if command == "agent-protocol":
         root = _path_arg(args, project_root)
-        result = validate_repository(root)
-        if json_output:
-            print(render_json(result), end="")
-        else:
-            print("ReasonScript agent protocol " + ("passed" if result["ok"] else "failed"))
-            if not result["ok"]:
-                print(render_diagnostics(result["diagnostics"]))
-        return 0 if result["ok"] else 1
+        return emit_protocol(root, json_output)
 
     if command == "agent-report":
         report = agent_report(
@@ -36,20 +29,35 @@ def run(command: str, args: list[str], project_root: Path) -> int:
             artifacts_generated="--artifacts-generated" in args,
         )
         out_dir = _option_value(args, "--out")
-        if out_dir is not None:
-            write_agent_report(Path(out_dir), report)
-        if json_output:
-            print(render_json(report), end="")
-        else:
-            print("ReasonScript agent report")
-            print(f"task: {report['task']}")
-            print(f"status: {report['status']}")
-            print(f"tests_passed: {report['tests_passed']}")
-            print(f"artifacts_generated: {str(report['artifacts_generated']).lower()}")
-        return 0
+        return emit_report(report, Path(out_dir) if out_dir is not None else None, json_output)
 
     print(f"Unknown agent protocol command: {command}")
     return 2
+
+
+def emit_protocol(root: Path, json_output: bool) -> int:
+    result = validate_repository(root)
+    if json_output:
+        print(render_json(result), end="")
+    else:
+        print("ReasonScript agent protocol " + ("passed" if result["ok"] else "failed"))
+        if not result["ok"]:
+            print(render_diagnostics(result["diagnostics"]))
+    return 0 if result["ok"] else 1
+
+
+def emit_report(report: dict, out_dir: Path | None, json_output: bool) -> int:
+    if out_dir is not None:
+        write_agent_report(out_dir, report)
+    if json_output:
+        print(render_json(report), end="")
+    else:
+        print("ReasonScript agent report")
+        print(f"task: {report['task']}")
+        print(f"status: {report['status']}")
+        print(f"tests_passed: {report['tests_passed']}")
+        print(f"artifacts_generated: {str(report['artifacts_generated']).lower()}")
+    return 0
 
 
 def _path_arg(args: list[str], default: Path) -> Path:

@@ -11,18 +11,9 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from playground.backend.main import SourceRequest, analyze_endpoint
 from scripts.reason_artifacts import stable_json, write_cli_artifacts
-from toolchain.agent_protocol import (
-    agent_report,
-    render_json,
-    validate_repository,
-    write_agent_report,
-)
 from toolchain.artifacts import validate_artifact_directory
-from toolchain.diagnostics import render_diagnostics
-from toolchain.golden import run_corpus, update_corpus, validate_corpus
-from toolchain.golden import stable_json as golden_stable_json
+from frontend.diagnostics import render_diagnostics
 from toolchain.manifest import Manifest, ManifestError
 from toolchain.workspace_cmd import run as run_workspace_command
 
@@ -150,7 +141,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     result = _check_result(Path(args.file), args.compiler_mode)
     diag_format = getattr(args, "diagnostic_format", None)
     if diag_format == "json":
-        from toolchain.diagnostics import diagnostics_document
+        from frontend.diagnostics import diagnostics_document
         doc = diagnostics_document(result["diagnostics"])
         print(stable_json(doc), end="")
     elif args.json:
@@ -266,6 +257,8 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
 
 def cmd_golden(args: argparse.Namespace) -> int:
+    from toolchain.golden import run_corpus, update_corpus, validate_corpus, stable_json as golden_stable_json
+
     root = _resolve_input_path(Path(args.corpus_root))
     if args.subcommand == "update-golden":
         manifest = update_corpus(root)
@@ -357,39 +350,44 @@ def cmd_workspace_foundation(args: argparse.Namespace) -> int:
 
 
 def cmd_agent_protocol(args: argparse.Namespace) -> int:
+    from toolchain.agent_protocol_cmd import emit_protocol
+
     root = _resolve_input_path(Path(args.project_dir)) if args.project_dir else REPO_ROOT
-    result = validate_repository(root)
-    if args.json:
-        print(render_json(result), end="")
-    else:
-        print("ReasonScript agent protocol " + ("passed" if result["ok"] else "failed"))
-        if not result["ok"]:
-            print(render_diagnostics(result["diagnostics"]))
-    return 0 if result["ok"] else 1
+    return emit_protocol(root, args.json)
 
 
 def cmd_agent_report(args: argparse.Namespace) -> int:
+    from toolchain.agent_protocol import agent_report
+    from toolchain.agent_protocol_cmd import emit_report
+
     report = agent_report(
         task=args.task,
         status=args.status,
         tests_passed=args.tests_passed,
         artifacts_generated=args.artifacts_generated,
     )
-    if args.out:
-        write_agent_report(_resolve_output_dir(Path(args.out)), report)
-    if args.json:
-        print(render_json(report), end="")
-    else:
-        print("ReasonScript agent report")
-        print(f"task: {report['task']}")
-        print(f"status: {report['status']}")
-        print(f"tests_passed: {report['tests_passed']}")
-        print(f"artifacts_generated: {str(report['artifacts_generated']).lower()}")
-    return 0
+    out_dir = _resolve_output_dir(Path(args.out)) if args.out else None
+    return emit_report(report, out_dir, args.json)
 
 
 def _check_result(path: Path, compiler_mode: str) -> dict[str, Any]:
-    response = _analyze_endpoint_response(path, compiler_mode)
+    from toolchain.graph_source import is_graph_operation_source
+
+    source = _read_source(path)
+    if path.suffix == ".rsn" and is_graph_operation_source(source):
+        from toolchain.reason_object_graph.language import compile_graph_source
+
+        try:
+            compile_graph_source(source)
+        except ValueError as error:
+            code, _, message = str(error).partition(": ")
+            response = {"ok": False, "diagnostics": [
+                {"code": code, "message": message, "stage": "surface_ast"}
+            ]}
+        else:
+            response = {"ok": True, "diagnostics": []}
+    else:
+        response = _analyze_endpoint_response(path, compiler_mode, source=source)
     return {
         "schema_version": "reasonscript-cli-check/0.1",
         "ok": response["ok"],
@@ -538,8 +536,11 @@ def _write_result_file(path: Path, value: Any) -> None:
             Path(temporary).unlink()
 
 
-def _analyze_endpoint_response(path: Path, compiler_mode: str) -> dict[str, Any]:
-    source = _read_source(path)
+def _analyze_endpoint_response(path: Path, compiler_mode: str, *, source: str | None = None) -> dict[str, Any]:
+    from playground.backend.main import SourceRequest, analyze_endpoint
+
+    if source is None:
+        source = _read_source(path)
     req = SourceRequest(source=source, filename=_display_path(path), compiler_mode=compiler_mode)
     return analyze_endpoint(req)
 

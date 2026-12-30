@@ -44,11 +44,11 @@ def execute_rust_program(
     max_input_elements: int | None = None,
     max_input_bytes: int | None = None,
 ) -> dict[str, Any]:
-    from frontend.computation_ir import LoweringError, lower_program
-    from frontend.computation_ir.optimizer import optimize_program
+    from frontend.computation_ir import LoweringError
+    from frontend.computation_ir.compilation import compile_ir
 
     try:
-        ir_document = optimize_program(lower_program(program))
+        ir_document = compile_ir(program)
     except LoweringError as error:
         raise RustDispatchError(
             "computation_ir_lowering_unsupported",

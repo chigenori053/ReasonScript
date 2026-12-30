@@ -66,6 +66,12 @@ def compilation_identity(project_root: Path, dependency_roots: tuple[Path, ...] 
 def compilation_key(project_root: Path, dependency_roots: tuple[Path, ...] = (), *, project_sources: tuple[Path, ...] = ()) -> str:
     return sha(canonical(compilation_identity(project_root, dependency_roots, project_sources=project_sources)))
 
+def cache_matches(target: Path, identity: dict[str, Any]) -> bool:
+    """A cache hit skips compilation only. load() still verifies the artifact."""
+    path = target / ".reason_build_cache"
+    return path.exists() and path.read_text(encoding="utf-8").strip() == sha(canonical(identity))
+
+
 def publish(project: Path, identity: dict[str, Any], raw: bytes) -> None:
     key = sha(canonical(identity))
     record = {'schema': BUILD_SCHEMA, 'identity': identity, 'key': key, 'artifact_sha256': sha(raw)}

@@ -29,7 +29,7 @@ from frontend.language_surface.parser import (
     _source_location_index,
 )
 import difflib
-from toolchain.diagnostics import (
+from frontend.diagnostics import (
     Diagnostic,
     DiagnosticFix,
     create_fix,

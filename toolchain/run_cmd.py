@@ -36,8 +36,6 @@ def run(
         print(f"Error:\n\n{error}")
         return 1
 
-    from .build_cmd import _dependency_roots
-
     if workspace.is_workspace:
         try:
             node = workspace.graph.package(package) if package is not None else workspace.default_package
@@ -54,7 +52,7 @@ def run(
             auto_build=auto_build,
             trace_config=trace_config,
             frozen=frozen, inputs_path=inputs_path,
-            dependency_roots=_dependency_roots(workspace.graph, node.name),
+            dependency_roots=workspace.graph.dependency_roots(node.name),
         )
 
     if package is not None and package != workspace.default_package.name:
@@ -104,10 +102,9 @@ def _run_package(
 
     ir_dir = project_root / "target" / "ir"
     computation_path = project_root / "target" / "computation_ir" / "package.json"
-    from .compiled_ir import compilation_identity, canonical, sha
+    from .compiled_ir import cache_matches, compilation_identity
     identity = None if frozen else compilation_identity(project_root, dependency_roots)
-    from .build_cmd import _load_cache
-    if auto_build and not frozen and _load_cache(project_root / "target") != sha(canonical(identity)):
+    if auto_build and identity is not None and not cache_matches(project_root / "target", identity):
         import contextlib
         import io
         from toolchain.build_cmd import run as build_package

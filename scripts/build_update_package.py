@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.runtime_build import distribution_build, distribution_target
 from toolchain.distribution_validation import (
     COMPONENTS,
     DISTRIBUTION_TARGETS,
@@ -104,7 +105,7 @@ def _write_payload(package: Path, target_platform: str) -> Path:
     if not cargo:
         raise BuildRejected("cargo is required to build the native runtimes")
     host_build = subprocess.run(
-        [cargo, "build", "--offline", "--release", "--manifest-path", str(ROOT / "ReasonRuntime/Cargo.toml")],
+        distribution_build(cargo, ROOT),
         text=True,
         capture_output=True,
     )
@@ -112,7 +113,7 @@ def _write_payload(package: Path, target_platform: str) -> Path:
         raise BuildRejected(f"Reason Runtime Host build failed: {host_build.stderr.strip()}")
     host_name = "reason-runtime-host.exe" if target_platform == "windows" else "reason-runtime-host"
     shutil.copy2(
-        ROOT / "ReasonRuntime" / "target" / "release" / host_name,
+        distribution_target(ROOT) / "release" / host_name,
         payload / "bin" / host_name,
     )
     (payload / "bin" / host_name).chmod(0o755)
@@ -127,10 +128,10 @@ def _write_payload(package: Path, target_platform: str) -> Path:
     shutil.copy2(ROOT / "ClusterRuntime" / "target" / "release" / cluster_name, payload / "bin" / cluster_name)
     (payload / "bin" / cluster_name).chmod(0o755)
     vision_name = "reason-vision.exe" if target_platform == "windows" else "reason-vision"
-    shutil.copy2(ROOT / "ReasonRuntime" / "target" / "release" / vision_name, payload / "bin" / vision_name)
+    shutil.copy2(distribution_target(ROOT) / "release" / vision_name, payload / "bin" / vision_name)
     (payload / "bin" / vision_name).chmod(0o755)
     geometry_name = "reason-geometry.exe" if target_platform == "windows" else "reason-geometry"
-    shutil.copy2(ROOT / "ReasonRuntime" / "target" / "release" / geometry_name, payload / "bin" / geometry_name)
+    shutil.copy2(distribution_target(ROOT) / "release" / geometry_name, payload / "bin" / geometry_name)
     (payload / "bin" / geometry_name).chmod(0o755)
     visualization_build = subprocess.run(
         [cargo, "build", "--offline", "--release", "--manifest-path", str(ROOT / "VisualizationRuntime/Cargo.toml")],
@@ -147,7 +148,7 @@ def _write_payload(package: Path, target_platform: str) -> Path:
         else "reasonunit-runtime-native"
     )
     shutil.copy2(
-        ROOT / "ReasonRuntime" / "target" / "release" / reasonunit_name,
+        distribution_target(ROOT) / "release" / reasonunit_name,
         payload / "bin" / reasonunit_name,
     )
     (payload / "bin" / reasonunit_name).chmod(0o755)

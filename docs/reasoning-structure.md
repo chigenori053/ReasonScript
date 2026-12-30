@@ -6,7 +6,7 @@ are different forms built from RU; they are not successive execution states.
 | Type | Name | Structure |
 | --- | --- | --- |
 | RU | Reason Unit | One proposition, condition, state, relation or operation; no spatial arrangement is required. |
-| RUS | Reason Unit Structure | Multiple RU connected through non-spatial reasoning relations. |
+| RUS | Reason Unit Structure | Multiple RU with optional non-spatial reasoning relations. |
 | RUO | Reason Unit Object | RU and optional RUS with explicit three-dimensional placements and spatial relations. |
 
 “Dimensionless” means that RUS needs no coordinates or geometric dimensions.
@@ -20,21 +20,24 @@ own arrangement of member units.
 
 The machine contract is [reasoning_structure.schema.json](../schemas/reasoning_structure.schema.json),
 profile `reasonscript-reasoning-structure/0.1`. Rust types live in the native
-ReasonUnit runtime's `structure` module. IDs are stable, namespaced and unique
-within a payload; membership and endpoint references must resolve by kind.
+ReasonUnit runtime's `structure` module. IDs are stable and unique within a
+payload, with a colon after at least one character and no whitespace.
+Membership and endpoint references must resolve by kind.
 
 - `ReasonUnit`: `id`, nonempty `kind`, and `content`. Content contains the
   domain's reasoning information, including extension data.
 - `ReasonUnitStructure`: `id`, at least two distinct `unit_refs`, and distinct
   `relation_refs`. Members are RU; relations are `non_spatial` and both endpoints
-  belong to the structure. Coordinates and placements are not RUS fields.
+  belong to the structure. The relation list may be empty or describe a
+  disconnected graph. Coordinates and placements are not RUS fields.
 - `ReasonUnitObject`: `id`, `space` (`physical` or `abstract`), nonempty
   `coordinate_frame` and `coordinate_unit`, distinct `unit_refs`, `structure_refs`,
   `relation_refs`, and `placements`. Every RU and contained RUS has exactly one
   explicit placement. All RU in a contained RUS must also belong to the RUO.
 - `Placement3D`: a typed RU/RUS `target`, a three-element finite numeric
-  `position`, and nullable `direction`. A supplied direction is a finite,
-  nonzero three-component vector; normalization is a domain decision.
+  `position`, and a required `direction` field. Use `null` when there is no
+  direction. A vector direction has three finite components and is nonzero.
+  Normalization is a domain decision.
 - `ReasonRelation`: `id`, `domain`, `kind`, `source_ref`, `target_ref`, and
   domain `content`. Non-spatial kinds are `Dependency`, `Cause`, `Logical`,
   `Hierarchy`, `IsA`, `PartOf`, `Constraint`, `Similar`. Spatial kinds are
@@ -57,9 +60,11 @@ hierarchy, or automatic 2D-to-3D embedding is applied.
 [reasoning_structure.rsn](../standard_library/reasoning_structure.rsn) exports
 ordinary structs, constructors and record serializers. Its sample content is
 string-valued; domains can use their own typed content structs with the same
-wire fields. `Object3D` requires explicit placements. `SquaredDistance` is a
-source-level spatial calculation. `RelationRecord` takes explicit typed
-endpoint references, so it also supports relations to placed RUS members.
+wire fields. `Object3D` requires explicit placements. For placements in the same
+coordinate frame and unit, `SquaredDistance` computes the squared distance in
+binary64. Small nonzero distances can square to zero. Use `SamePosition` to
+compare the three stored coordinate values for exact equality. `RelationRecord`
+takes explicit typed endpoint references, including placed RUS members.
 
 ```sh
 ./reason check standard_library/reasoning_structure.rsn --json
@@ -67,7 +72,7 @@ endpoint references, so it also supports relations to placed RUS members.
 ```
 
 `SerializedStructureMessage` contains RU, RUS, a containing abstract RUO and
-both relation domains. `StructuralChecks` checks the 3D distance calculation.
+both relation domains. `StructuralChecks` checks distance and coordinate equality.
 The module exports its constructors for inclusion in a compilation unit; it
 is not an automatically imported namespace or a new language construct.
 Rust handles encoding, integrity validation, storage and delivery.

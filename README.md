@@ -7,11 +7,11 @@ Rust runtime host.
 
 > **Note on Language Identity**: ReasonScript is an independent programming language. It is **not affiliated with, derived from, or compatible with ReScript, Reason, or ReasonML**. ReasonScript programs use `.rsn` source files, the canonical `reason` CLI tool, and native syntax constructs (`model`, `module`, `fn`, `calculation`, `goal`, `state`).
 
-Current source version: **v0.5.6.10** (language core `0.7`).
+Current source version: **v0.5.6.11** (language core `0.7`).
 
 ## Install
 
-For a local v0.5.6.10 install/update ZIP, follow the
+For a local v0.5.6.11 install/update ZIP, follow the
 [macOS package build and update steps](docs/installation/macos.md).
 
 The v0.5.6.9 published prebuilt package is available for macOS arm64. Download
@@ -22,11 +22,13 @@ shasum -a 256 -c reasonscript-0.5.6.9-macos-arm64.zip.sha256
 reason update --package reasonscript-0.5.6.9-macos-arm64.zip
 ```
 
-Source installation requires Python 3.11+, Git, and Rust/Cargo.
+Source installation requires Python 3.11+, Pydantic 2, Git, and Rust/Cargo.
+Use the Python environment that will run the CLI.
 
 ```sh
 git clone https://github.com/chigenori053/ReasonScript.git
 cd ReasonScript
+python3 -m pip install "pydantic>=2,<3"
 ./scripts/install.sh --non-interactive
 ```
 

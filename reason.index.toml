@@ -1,0 +1,10 @@
+# Repository inventory only. Build and run discover their own packages.
+name = "ReasonScript"
+version = "0.5.6.11"
+language = "0.7"
+workspace = "1.0"
+
+# Nested packages keep their own namespace. Other samples are independent.
+standalone = ["examples", "tests", "benchmarks", "TestPlayground", "golden", "canonical_fixtures"]
+# Generated output, parser inputs and intentionally invalid programs.
+data = ["artifacts", "frontend/parser_fixtures", "examples/v0_5/invalid"]

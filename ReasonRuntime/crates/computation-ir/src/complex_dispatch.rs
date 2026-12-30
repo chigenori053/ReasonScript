@@ -3,6 +3,8 @@
 use crate::numeric::as_f64;
 use crate::value::StructValue;
 use crate::{RuntimeError, Value};
+use num_rational::BigRational;
+use num_traits::ToPrimitive;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 type C = (f64, f64);
 type Result<T> = std::result::Result<T, RuntimeError>;
@@ -80,6 +82,28 @@ fn matrix(v: &Value) -> Result<Vec<Vec<C>>> {
 fn mul(a: C, b: C) -> Result<C> {
     finite((a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0))
 }
+fn div((a, b): C, (c, d): C) -> Result<C> {
+    let scale = c.abs().max(d.abs());
+    if scale == 0.0 {
+        return Err(err("CXR-DIVZERO", "complex division by zero"));
+    }
+    let (r, i) = (c / scale, d / scale);
+    let norm = r * r + i * i;
+    let (re, im) = (
+        ((a / scale) * r + (b / scale) * i) / norm,
+        ((b / scale) * r - (a / scale) * i) / norm,
+    );
+    if re.is_finite() && im.is_finite() {
+        return Ok((re, im));
+    }
+
+    // Retry from the exact binary64 inputs and round only the final components.
+    let [a, b, c, d] = [a, b, c, d].map(|x| BigRational::from_float(x).expect("finite input"));
+    let norm = &c * &c + &d * &d;
+    let [re, im] = [(&a * &c + &b * &d) / &norm, (&b * &c - &a * &d) / norm]
+        .map(|component| component.to_f64().expect("nonzero denominator"));
+    finite((re, im))
+}
 fn add(a: C, b: C) -> Result<C> {
     finite((a.0 + b.0, a.1 + b.1))
 }
@@ -143,20 +167,7 @@ pub fn call(id: &str, args: Vec<Value>) -> Result<Value> {
             value(add(scalar(a)?, (-y.0, -y.1))?)
         }
         "complex.mul" => value(mul(scalar(a)?, scalar(&args[1])?)?),
-        "complex.div" => {
-            let x = scalar(a)?;
-            let y = scalar(&args[1])?;
-            let scale = y.0.abs().max(y.1.abs());
-            if scale == 0.0 {
-                return Err(err("CXR-DIVZERO", "complex division by zero"));
-            }
-            let (r, i) = (y.0 / scale, y.1 / scale);
-            let d = r * r + i * i;
-            value(finite((
-                ((x.0 / scale) * r + (x.1 / scale) * i) / d,
-                ((x.1 / scale) * r - (x.0 / scale) * i) / d,
-            ))?)
-        }
+        "complex.div" => value(div(scalar(a)?, scalar(&args[1])?)?),
         "complex.conjugate" => {
             let x = scalar(a)?;
             value((x.0, -x.1))

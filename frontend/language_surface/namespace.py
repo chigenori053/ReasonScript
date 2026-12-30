@@ -113,7 +113,7 @@ class ModuleNamespace:
         )
 
 
-def resolve_program(
+def resolve_imports(
     program: ProgramNode, *, strict: bool = True
 ) -> tuple[ProgramNode, dict[str, ModuleNamespace]]:
     modules = {
@@ -154,7 +154,13 @@ def resolve_program(
 
     for namespace in resolved.values():
         object.__setattr__(namespace, "_namespaces", resolved)
-    enriched = ProgramNode(tuple(enriched_modules), program.package)
+    return ProgramNode(tuple(enriched_modules), program.package), resolved
+
+
+def resolve_program(
+    program: ProgramNode, *, strict: bool = True
+) -> tuple[ProgramNode, dict[str, ModuleNamespace]]:
+    enriched, resolved = resolve_imports(program, strict=strict)
     canonical_modules = tuple(
         _enrich_value(module, resolved[_qualified_module_name(module, program)])
         for module in enriched.modules

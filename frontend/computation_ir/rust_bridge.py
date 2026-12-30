@@ -25,27 +25,46 @@ def binary_name() -> str:
     return "reason-runtime-host.exe" if os.name == "nt" else "reason-runtime-host"
 
 
-def binary_candidates() -> tuple[Path, ...]:
+def _local_candidates(root: Path, crate: Path, name: str) -> tuple[Path, ...]:
+    if os.environ.get("_REASONSCRIPT_TEST_ROOT") == str(root):
+        return (crate / "target" / "ci" / "debug" / name,)
+    return (
+        root / "bin" / name,
+        crate / "target" / "release" / name,
+        crate / "target" / "debug" / name,
+    )
+
+
+def find_local_binary(root: Path, name: str) -> Path | None:
+    """Validate a ReasonRuntime binary without borrowing one from the environment."""
+    candidates = _local_candidates(root, root / "ReasonRuntime", name)
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def binary_candidates(*, project_root: Path | None = None) -> tuple[Path, ...]:
     name = binary_name()
-    configured = os.environ.get("REASONSCRIPT_RUNTIME_HOST")
-    home = os.environ.get("REASONSCRIPT_HOME")
-    path_candidate = shutil.which(name)
-    candidates = [
-        Path(configured) if configured else None,
-        Path(home) / "current" / "bin" / name if home else None,
-        _DISTRIBUTION_ROOT / "bin" / name,
-        _CRATE_ROOT / "target" / "release" / name,
-        _CRATE_ROOT / "target" / "debug" / name,
-        Path(path_candidate) if path_candidate else None,
-    ]
-    return tuple(candidate for candidate in candidates if candidate is not None)
+    root = _DISTRIBUTION_ROOT
+    local = _local_candidates(root, _CRATE_ROOT, name)
+    candidates = []
+    if configured := os.environ.get("REASONSCRIPT_RUNTIME_HOST"):
+        candidates.append(Path(configured))
+
+    # Tests of an installed copy inherit the marker but must use their own host.
+    if os.environ.get("_REASONSCRIPT_TEST_ROOT") == str(root):
+        return (*candidates, *local)
+    if home := os.environ.get("REASONSCRIPT_HOME"):
+        candidates.append(Path(home) / "current" / "bin" / name)
+    candidates.extend(local)
+    if project_root is not None and project_root != root:
+        candidates.extend(_local_candidates(project_root, project_root / "ReasonRuntime", name))
+    if path_candidate := shutil.which(name):
+        candidates.append(Path(path_candidate))
+    return tuple(candidates)
 
 
-def find_binary() -> Path | None:
-    for candidate in binary_candidates():
-        if candidate.is_file():
-            return candidate
-    return None
+def find_binary(*, project_root: Path | None = None) -> Path | None:
+    candidates = binary_candidates(project_root=project_root)
+    return next((path for path in candidates if path.is_file()), None)
 
 
 class RustRunResult:

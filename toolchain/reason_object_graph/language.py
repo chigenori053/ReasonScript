@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from toolchain.graph_source import is_graph_operation_source
 from .native_graph import query_native_graph_file, transact_native_graph_file
 
 
@@ -55,10 +56,6 @@ def compile_graph_source(source: str) -> dict[str, Any]:
     writable = any(not operation.get("read_only", True) for operation in operations)
     return {"schema_version": PROFILE, "module": module, "bindings": bindings, "operations": operations, "capability_requirements": ["filesystem_read", *( ["filesystem_write"] if writable else [])], "read_only": not writable}
 
-
-def is_graph_operation_source(source: str) -> bool:
-    """Identify the explicit Phase 17 query surface without claiming generic syntax."""
-    return any(line.strip().startswith(("reason_graph ", "query ")) for line in source.splitlines())
 
 
 def execute_graph_source(source: str, source_path: Path, *, root: Path, filesystem_read: bool, filesystem_write: bool = False) -> dict[str, Any]:

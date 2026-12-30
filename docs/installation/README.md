@@ -2,7 +2,7 @@
 
 ## Requirements
 
-Source installation requires Python 3.11 or newer, Git, and Rust/Cargo. The
+Source installation requires Python 3.11 or newer, Pydantic 2, Git, and Rust/Cargo. The
 installer is user-scoped and does not require administrator access on macOS or
 Linux.
 
@@ -10,7 +10,7 @@ Linux.
 
 | Platform | Distribution status | Installation path |
 | --- | --- | --- |
-| macOS Apple Silicon (`arm64`) | v0.5.6.10 local package; v0.5.6.9 published package | Local ZIP, GitHub Release ZIP or source |
+| macOS Apple Silicon (`arm64`) | v0.5.6.11 local package, v0.5.6.9 published package | Local ZIP, GitHub Release ZIP or source |
 | Linux | No official prebuilt package; exercised by repository CI | Source only |
 | Windows 11 | No official package; device certification pending | Experimental source installer |
 
@@ -24,6 +24,7 @@ platforms do not imply release-package certification.
 ```sh
 git clone https://github.com/chigenori053/ReasonScript.git
 cd ReasonScript
+python3 -m pip install "pydantic>=2,<3"
 ./scripts/install.sh --non-interactive
 ```
 

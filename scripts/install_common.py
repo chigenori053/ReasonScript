@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.runtime_build import distribution_build, distribution_target
 from toolchain.distribution_validation import (
     COMPONENTS,
     DISTRIBUTION_TARGETS,
@@ -84,14 +85,14 @@ def install(prefix: Path, json_output: bool) -> int:
             if not cargo:
                 raise RuntimeError("cargo is required to build the Rust Runtime Host from source")
             host_build = subprocess.run(
-                [cargo, "build", "--offline", "--release", "--manifest-path", str(ROOT / "ReasonRuntime/Cargo.toml")],
+                distribution_build(cargo, ROOT),
                 text=True,
                 capture_output=True,
             )
             if host_build.returncode:
                 raise RuntimeError(f"Reason Runtime Host build failed: {host_build.stderr.strip()}")
             shutil.copy2(
-                ROOT / "ReasonRuntime" / "target" / "release" / host_name,
+                distribution_target(ROOT) / "release" / host_name,
                 host_binary,
             )
         host_binary.chmod(0o755)
@@ -122,13 +123,13 @@ def install(prefix: Path, json_output: bool) -> int:
             if not cargo:
                 raise RuntimeError("cargo is required to build the native ReasonRuntime/crates/vision-core from source")
             vision_build = subprocess.run(
-                [cargo, "build", "--offline", "--release", "--manifest-path", str(ROOT / "ReasonRuntime/crates/vision-core/Cargo.toml")],
+                distribution_build(cargo, ROOT, "crates/vision-core/Cargo.toml"),
                 text=True,
                 capture_output=True,
             )
             if vision_build.returncode:
                 raise RuntimeError(f"ReasonRuntime/crates/vision-core build failed: {vision_build.stderr.strip()}")
-            shutil.copy2(ROOT / "ReasonRuntime" / "target" / "release" / vision_name, vision_binary)
+            shutil.copy2(distribution_target(ROOT) / "release" / vision_name, vision_binary)
         vision_binary.chmod(0o755)
         geometry_name = "reason-geometry.exe" if os.name == "nt" else "reason-geometry"
         geometry_binary = temp / "bin" / geometry_name
@@ -140,12 +141,12 @@ def install(prefix: Path, json_output: bool) -> int:
             if not cargo:
                 raise RuntimeError("cargo is required to build the native Geometry runtime from source")
             geometry_build = subprocess.run(
-                [cargo, "build", "--offline", "--release", "--manifest-path", str(ROOT / "ReasonRuntime/crates/geometry-core/Cargo.toml")],
+                distribution_build(cargo, ROOT, "crates/geometry-core/Cargo.toml"),
                 text=True, capture_output=True,
             )
             if geometry_build.returncode:
                 raise RuntimeError(f"Geometry runtime build failed: {geometry_build.stderr.strip()}")
-            shutil.copy2(ROOT / "ReasonRuntime" / "target" / "release" / geometry_name, geometry_binary)
+            shutil.copy2(distribution_target(ROOT) / "release" / geometry_name, geometry_binary)
         geometry_binary.chmod(0o755)
         visualization_name = "reason-visualization.exe" if os.name == "nt" else "reason-visualization"
         visualization_binary = temp / "bin" / visualization_name
@@ -182,14 +183,7 @@ def install(prefix: Path, json_output: bool) -> int:
                     "ReasonRuntime/crates/reason-object-core from source"
                 )
             reasonunit_build = subprocess.run(
-                [
-                    cargo,
-                    "build",
-                    "--offline",
-                    "--release",
-                    "--manifest-path",
-                    str(ROOT / "ReasonRuntime/crates/reason-object-core/Cargo.toml"),
-                ],
+                distribution_build(cargo, ROOT, "crates/reason-object-core/Cargo.toml"),
                 text=True,
                 capture_output=True,
             )
@@ -199,11 +193,7 @@ def install(prefix: Path, json_output: bool) -> int:
                     f"{reasonunit_build.stderr.strip()}"
                 )
             shutil.copy2(
-                ROOT
-                / "ReasonRuntime"
-                / "target"
-                / "release"
-                / reasonunit_name,
+                distribution_target(ROOT) / "release" / reasonunit_name,
                 reasonunit_binary,
             )
         reasonunit_binary.chmod(0o755)
