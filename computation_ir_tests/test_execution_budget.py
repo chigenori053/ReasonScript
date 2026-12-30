@@ -49,11 +49,14 @@ def test_admission_matches_schema_and_manifest(tmp_path, key):
     schema = json.loads((ROOT / "schemas/runtime_request.schema.json").read_text())
     validator = Draft202012Validator(schema["properties"]["context"]["properties"]["limits"])
     maximum = RUNTIME_LIMITS[key]
-    for n in (0, -1, maximum + 1, 2**64, True, 1.5, "5", None):
+    minimum = validator.schema["properties"][key]["minimum"]
+    for n in (minimum - 1, -1, maximum + 1, 2**64, True, 1.5, "5", None):
         assert not validator.is_valid({key: n})
         result = run_ir(CALLS, limits={key: n})
         assert result.error_code == "RTH-PROTO-004"
         assert key in result.error_message
+    validator.validate({key: minimum})
+    assert run_ir(CALLS, limits={key: minimum}).error_code != "RTH-PROTO-004"
     validator.validate({key: maximum})
     assert run_ir(CALLS, limits={key: maximum}).ok
     for n in (maximum, maximum + 1):

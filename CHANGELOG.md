@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Share runtime limit names, defaults and bounds across the request schema,
+  Rust host and toolchain. Unknown settings now fail validation. Single-file
+  and resident VM runs inherit the nearest manifest's limits. Use
+  `--limit NAME=N` and `--show-limits` to tighten and inspect them.
+- Exclude GPU initialization time from byte-capped responses. New checkpoints
+  check device policy, precision and optimization settings before resume.
+
 - Limit live GPU tensor storage and compute dispatches with
   `max_gpu_resident_bytes` and `max_gpu_dispatches`. Both settings are
   optional. Checkpoint resume retains dispatch consumption and peak bytes.

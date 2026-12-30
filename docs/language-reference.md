@@ -652,8 +652,11 @@ for later reading. Use `iter_trace_file` to keep reads incremental.
 ### Execution budgets
 
 Set these optional positive integers under `[runtime]` in a project or in
-`context.limits` of a native request. Invalid request settings fail with
-`RTH-PROTO-004` before execution.
+`context.limits` of a native request. The [request schema](../schemas/runtime_request.schema.json)
+defines the supported keys, bounds and defaults. Unknown limit names and
+invalid request values fail with `RTH-PROTO-004` before VM execution.
+JSON and TOML accept integral numbers such as `1.0` and normalize them
+to integers. Use integer literals for large values to avoid rounding.
 
 | Setting | Default | Maximum | When exceeded |
 | --- | --- | --- | --- |
@@ -667,6 +670,19 @@ Set these optional positive integers under `[runtime]` in a project or in
 | `max_gpu_resident_bytes` | unset | 536,870,912 | `RT-BUDGET-006` |
 | `max_gpu_dispatches` | unset | 2^63 − 1 | `RT-BUDGET-007` |
 | `max_output_bytes` | unset | 2^63 − 1 | `RT-BUDGET-002` |
+
+The same registry includes the nonnegative Tensor and library settings
+`max_rank`, `max_elements`, `max_tensor_bytes`, `max_live_tensors`,
+`max_shape_dimension`, `max_artifact_bytes`, `inline_elements`,
+`max_autograd_nodes`, `max_saved_tensor_bytes`, `max_sequence_elements`
+and `max_artifact_text_bytes`. These accept zero and must fit the host's
+unsigned pointer size. Trace and causal controls remain in their own
+request fields.
+
+Set `context.report_limits` to `true` (Python `run_ir(report_limits=True)`)
+to include `metadata.effective_limits` on success or pause. A null value
+means that no explicit limit or default applies to that setting. Separate
+backend ceilings still apply. The report counts toward the output budget.
 
 The VM keeps suspended function calls on a heap-backed stack. The depth
 limit counts calls below the root calculation or input entry. A caller resumes

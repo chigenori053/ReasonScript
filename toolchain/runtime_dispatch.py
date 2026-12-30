@@ -38,20 +38,10 @@ def execute_rust_program(
     *,
     backend: str = "RuntimeReal",
     include_trace: bool = False,
-    max_call_depth: int | None = None,
+    report_limits: bool = False,
     checkpoint: dict | None = None,
     trace_config: dict[str, Any] | None = None,
-    max_loop_iterations: int | None = None,
-    max_input_elements: int | None = None,
-    max_input_bytes: int | None = None,
-    max_execution_ms: int | None = None,
-    max_managed_bytes: int | None = None,
-    max_vm_instructions: int | None = None,
-    max_expression_depth: int | None = None,
-    max_expression_steps: int | None = None,
-    max_gpu_resident_bytes: int | None = None,
-    max_gpu_dispatches: int | None = None,
-    max_output_bytes: int | None = None,
+    **limits: int | None,
 ) -> dict[str, Any]:
     from frontend.computation_ir import LoweringError
     from frontend.computation_ir.compilation import compile_ir
@@ -71,20 +61,10 @@ def execute_rust_program(
         filesystem_write,
         backend=backend,
         include_trace=include_trace,
-        max_call_depth=max_call_depth,
         **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         trace_config=trace_config,
-        max_loop_iterations=max_loop_iterations,
-        max_input_elements=max_input_elements,
-        max_input_bytes=max_input_bytes,
-        max_execution_ms=max_execution_ms,
-        max_managed_bytes=max_managed_bytes,
-        max_vm_instructions=max_vm_instructions,
-        max_expression_depth=max_expression_depth,
-        max_expression_steps=max_expression_steps,
-        max_gpu_resident_bytes=max_gpu_resident_bytes,
-        max_gpu_dispatches=max_gpu_dispatches,
-        max_output_bytes=max_output_bytes,
+        report_limits=report_limits,
+        **limits,
     )
 
 
@@ -96,23 +76,13 @@ def execute_rust_ir(
     *,
     backend: str = "RuntimeReal",
     include_trace: bool = False,
-    max_call_depth: int | None = None,
+    report_limits: bool = False,
     checkpoint: dict | None = None,
     trace_config: dict[str, Any] | None = None,
-    max_loop_iterations: int | None = None,
-    max_input_elements: int | None = None,
-    max_input_bytes: int | None = None,
-    max_execution_ms: int | None = None,
-    max_managed_bytes: int | None = None,
-    max_vm_instructions: int | None = None,
-    max_expression_depth: int | None = None,
-    max_expression_steps: int | None = None,
-    max_gpu_resident_bytes: int | None = None,
-    max_gpu_dispatches: int | None = None,
-    max_output_bytes: int | None = None,
     entry: str | None = None,
     inputs: dict[str, Any] | None = None,
     worker: Any = None,
+    **limits: int | None,
 ) -> dict[str, Any]:
     from frontend.computation_ir.rust_bridge import find_binary, run_ir
 
@@ -137,29 +107,11 @@ def execute_rust_ir(
         raise RustDispatchError("trace_unsupported", "RTH-TRACE-001",
                                 "cannot save a trace for: " + ", ".join(trace_unsupported))
     trace_enabled = include_trace and not trace_unsupported
-    # Phase 4 ("制御された再帰"): `None` leaves `max_call_depth` out of the
-    # request entirely, so the Rust host falls back to its own
-    # DEFAULT_MAX_CALL_DEPTH -- the default value itself isn't duplicated
-    # here, only whether the caller (ultimately, `reason.toml`'s
-    # `[runtime] max_call_depth` / `max_loop_iterations`) overrides it.
-    limits = {
-        key: value
-        for key, value in (
-            ("max_call_depth", max_call_depth),
-            ("max_loop_iterations", max_loop_iterations),
-            ("max_input_elements", max_input_elements),
-            ("max_input_bytes", max_input_bytes),
-            ("max_execution_ms", max_execution_ms),
-            ("max_managed_bytes", max_managed_bytes),
-            ("max_vm_instructions", max_vm_instructions),
-            ("max_expression_depth", max_expression_depth),
-            ("max_expression_steps", max_expression_steps),
-            ("max_gpu_resident_bytes", max_gpu_resident_bytes),
-            ("max_gpu_dispatches", max_gpu_dispatches),
-            ("max_output_bytes", max_output_bytes),
-        )
-        if value is not None
-    }
+    from .runtime_limits import validate_limits
+    try:
+        limits = validate_limits({k: v for k, v in limits.items() if v is not None})
+    except ValueError as error:
+        raise RustDispatchError("invalid_runtime_limit", "RTH-PROTO-004", str(error)) from error
     extended = trace_config is not None and trace_config.get("scope") == "all"
     reasoning = dict(reason_units="rus_with_state", executable_reason_units="full",
                      causal_observation_source="native", causal_evaluation="full") if extended else {}
@@ -177,6 +129,7 @@ def execute_rust_ir(
             **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             **({"trace_config": trace_config} if trace_config is not None and not trace_unsupported else {}),
             limits=limits,
+            **({"report_limits": True} if report_limits else {}),
             **({"entry": entry, "inputs": inputs} if entry is not None or inputs is not None else {}),
         )
     except subprocess.TimeoutExpired as error:
@@ -199,12 +152,14 @@ def execute_rust_ir(
             outcome.error_message or "native runtime execution failed",
             diagnostic=outcome.diagnostic,
         )
+    report = {"effective_limits": outcome.metadata["effective_limits"]} if "effective_limits" in outcome.metadata else {}
     if "checkpoint" in outcome.metadata:
         return {"schema_version": "reasonscript-integrated-runtime/0.1", "status": "paused",
-                "checkpoint": outcome.metadata["checkpoint"]}
+                "checkpoint": outcome.metadata["checkpoint"], **report}
     calculations = outcome.calculation_results or {}
     result_value = next(reversed(calculations.values()), None) if calculations else None
     result = {
+        **report,
         "schema_version": "reasonscript-integrated-runtime/0.1",
         "status": "success",
         "result": result_value,

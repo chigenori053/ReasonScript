@@ -137,6 +137,14 @@ impl Session {
         Ok(session)
     }
 
+    pub fn policy(&self) -> &'static str {
+        if self.automatic {
+            "auto"
+        } else {
+            "gpu"
+        }
+    }
+
     pub fn select(
         &self,
         op: Op,

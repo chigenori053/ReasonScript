@@ -106,7 +106,7 @@ def _dispatch(args: list[str]) -> int:
         choices = {"--trace-scope": ("events", "all"), "--trace-graph": ("memory", "disk")}
         trace_options = (*choices, "--trace-max-file-bytes", "--trace-max-graph-bytes")
         ck_flags = ("--checkpoint-output", "--pause-after-steps", "--resume")
-        split_options = (*ck_flags, *trace_options, "--max-execution-ms", "--trace-output")
+        split_options = (*ck_flags, *trace_options, "--limit", "--max-execution-ms", "--trace-output")
         args = [part for arg in args for part in (
             arg.split("=", 1) if arg.partition("=")[0] in split_options else [arg]
         )]
@@ -156,6 +156,12 @@ def _dispatch(args: list[str]) -> int:
                 print(error, file=sys.stderr)
                 return 2
 
+        try:
+            _limit_args(args)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
+
     project_root = Path.cwd()
     package = _package_arg(args[1:])
 
@@ -172,9 +178,10 @@ def _dispatch(args: list[str]) -> int:
                 if "--trace-output" in args:
                     print("--trace-output applies only to VM execution", file=sys.stderr)
                     return 2
-                if "--max-execution-ms" in args:
-                    print("--max-execution-ms applies only to VM execution", file=sys.stderr)
-                    return 2
+                for flag in ("--max-execution-ms", "--limit", "--show-limits"):
+                    if flag in args:
+                        print(f"{flag} applies only to VM execution", file=sys.stderr)
+                        return 2
                 from toolchain.reason_object_graph_cmd import run
                 options = args[1:]
                 options.remove(source)
@@ -430,6 +437,8 @@ def _command_usage(command: str) -> None:
         print("  --checkpoint-output PATH --pause-after-steps N  Pause at a VM boundary (--allow-write)")
         print("  --incremental      Save changes relative to --resume (retain all ancestors)")
         print("  --resume PATH      Resume a trusted checkpoint (--allow-read)")
+        print("  --limit NAME=N     Set a VM limit or tighten a project limit (repeatable)")
+        print("  --show-limits      Report effective VM limits in JSON")
         print("  --max-execution-ms <n>  Limit VM execution time in milliseconds")
         print("  --runtime-only     omit IDE views for standalone calculations")
         print("  --device <mode>    cpu, auto or gpu (auto and gpu default to native-fast)")
@@ -523,7 +532,7 @@ def _trace_config(args: list[str]) -> dict:
 _SOURCE_OPTIONS = {
     "--compiler-mode", "--diagnostic-format", "--entry", "--inputs", "--out",
     "--checkpoint-output", "--pause-after-steps", "--resume",
-    "--package", "--result-output", "--max-execution-ms", "--trace-checkpoint-interval", "--trace-max-bytes", "--trace-output",
+    "--package", "--result-output", "--limit", "--max-execution-ms", "--trace-checkpoint-interval", "--trace-max-bytes", "--trace-output",
     "--trace-scope", "--trace-max-file-bytes", "--trace-graph", "--trace-max-graph-bytes",
 }
 
@@ -543,6 +552,13 @@ def _source_file_arg(args: list[str]) -> str | None:
     return value if value and value.endswith(".rsn") else None
 
 
+def _limit_args(args: list[str]) -> dict[str, int]:
+    from .runtime_limits import parse_overrides
+    items = [args[i + 1] if i + 1 < len(args) else "" for i, arg in enumerate(args) if arg == "--limit"]
+    timeout = _option_arg(args, "--max-execution-ms")
+    return parse_overrides(items, int(timeout) if timeout is not None else None)
+
+
 def _run_project(root: Path, args: list[str], *, entry: str | None, package: str | None = None) -> int:
     from toolchain.run_cmd import run
 
@@ -554,7 +570,7 @@ def _run_project(root: Path, args: list[str], *, entry: str | None, package: str
         checkpoint["resume"] = path
     if "--incremental" in args:
         checkpoint["incremental"] = True
-    timeout = _option_arg(args, "--max-execution-ms")
+    overrides = _limit_args(args)
     return run(
         root,
         package=package,
@@ -565,7 +581,8 @@ def _run_project(root: Path, args: list[str], *, entry: str | None, package: str
         include_trace=trace["mode"] != "off",
         trace_config=trace,
         **({"checkpoint": checkpoint} if checkpoint else {}),
-        **({"max_execution_ms": int(timeout)} if timeout is not None else {}),
+        **({"limit_overrides": overrides} if overrides else {}),
+        **({"report_limits": True} if "--show-limits" in args else {}),
         filesystem_read="--allow-read" in args,
         filesystem_write="--allow-write" in args,
     )

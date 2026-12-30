@@ -17,6 +17,7 @@
 //! plain `json.loads` and compare `calculation_results` against the
 //! Python IR interpreter's output for the same program.
 
+mod limits;
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -32,8 +33,7 @@ use reasonscript_computation_ir::reasoning_state::ReasoningStateMode;
 use reasonscript_computation_ir::state_causality::StateCausalityMode;
 use reasonscript_computation_ir::state_trace::{TraceConfig, TraceMode};
 use reasonscript_computation_ir::{
-    decode, to_json, CancellationToken, NumericMode, TensorPolicy, Vm, DEFAULT_MAX_CALL_DEPTH,
-    DEFAULT_MAX_LOOP_ITERATIONS,
+    decode, to_json, CancellationToken, NumericMode, TensorPolicy, Vm,
 };
 
 const REQUEST_SCHEMA: &str = "reasonscript-runtime-request/1.0";
@@ -41,7 +41,7 @@ const RESULT_SCHEMA: &str = "reasonscript-runtime-result/1.0";
 const HOST_PROFILE: &str = "reasonscript-runtime-host/1.0";
 
 fn main() -> ExitCode {
-    // Expression trees and JSON decoding still use the host stack.
+    // JSON decoding and some nested value operations still use the host stack.
     // ReasonScript function depth is handled by the VM's heap stack.
     const STACK_SIZE: usize = 64 * 1024 * 1024;
     std::thread::Builder::new()
@@ -600,10 +600,13 @@ fn run_request(request: &serde_json::Value, token: Option<CancellationToken>) ->
         )),
     };
     if let Some(checkpoint) = vm.paused_checkpoint() {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "schema":RESULT_SCHEMA,"request_id":request_id,"ok":true,"execution_mode":"rust","calculation_results":null,"diagnostics":[],
             "metadata":{"host_profile":HOST_PROFILE,"trace":[],"tensor_metadata":[],"reason_object_metadata":[],"checkpoint":checkpoint}
         });
+        if let Some(report) = settings.report {
+            payload["metadata"]["effective_limits"] = report;
+        }
         if let Some(maximum) = settings.output {
             if serde_json::to_writer(OutputBudget(maximum), &payload).is_err() {
                 drop(vm);
@@ -755,6 +758,9 @@ fn run_request(request: &serde_json::Value, token: Option<CancellationToken>) ->
                     "runtime_metrics": runtime_metrics,
                 },
             });
+            if let Some(report) = settings.report {
+                payload["metadata"]["effective_limits"] = report;
+            }
             let trace_file = match vm.finish_trace_file() {
                 Ok(file) => file,
                 Err(error) => return fail_runtime_request(request_id, &error),
@@ -803,6 +809,7 @@ fn emit(payload: &impl serde::Serialize) {
 }
 
 struct RequestLimits {
+    report: Option<serde_json::Value>,
     max_call_depth: u32,
     max_loop_iterations: u64,
     instructions: Option<u64>,
@@ -822,78 +829,50 @@ struct RequestLimits {
 
 impl RequestLimits {
     fn parse(context: &serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
-        let limits = context["limits"]
-            .as_object()
-            .ok_or("limits must be an object")?;
-        use reasonscript_computation_ir::input_abi::*;
-        let max_call_depth = positive_limit(limits, "max_call_depth", DEFAULT_MAX_CALL_DEPTH)?
-            .unwrap_or(DEFAULT_MAX_CALL_DEPTH);
-        let max_loop_iterations = positive_limit(limits, "max_loop_iterations", i64::MAX as u64)?
-            .unwrap_or(DEFAULT_MAX_LOOP_ITERATIONS);
-        let execution_ms = positive_limit(limits, "max_execution_ms", i64::MAX as u64)?;
-        let memory = positive_limit(limits, "max_managed_bytes", i64::MAX as u64)?;
-        let instructions = positive_limit(limits, "max_vm_instructions", i64::MAX as u64)?;
-        let output = positive_limit(limits, "max_output_bytes", i64::MAX as u64)?;
-        let input_limits = InputLimits {
-            max_elements: positive_limit(limits, "max_input_elements", MAX_INPUT_ELEMENTS)?
-                .unwrap_or(DEFAULT_MAX_INPUT_ELEMENTS),
-            max_bytes: positive_limit(limits, "max_input_bytes", MAX_INPUT_BYTES)?,
+        let limits = limits::resolve(&context["limits"])?;
+        let get = |name: &str| limits[name].as_u64();
+        let required = |name: &str| get(name).expect("required limit has a schema default");
+        let count = |name: &str| {
+            usize::try_from(required(name)).map_err(|_| format!("{name} exceeds platform capacity"))
         };
-        let mut tensor_policy = TensorPolicy::default();
-        tensor_policy.max_rank = size(limits, "max_rank", tensor_policy.max_rank)?;
-        tensor_policy.max_elements = size(limits, "max_elements", tensor_policy.max_elements)?;
-        tensor_policy.max_tensor_bytes =
-            size(limits, "max_tensor_bytes", tensor_policy.max_tensor_bytes)?;
-        tensor_policy.max_live_tensors =
-            size(limits, "max_live_tensors", tensor_policy.max_live_tensors)?;
-        tensor_policy.max_shape_dimension = size(
-            limits,
-            "max_shape_dimension",
-            tensor_policy.max_shape_dimension,
-        )?;
-        tensor_policy.max_artifact_bytes = size(
-            limits,
-            "max_artifact_bytes",
-            tensor_policy.max_artifact_bytes,
-        )?;
-        tensor_policy.inline_elements =
-            size(limits, "inline_elements", tensor_policy.inline_elements)?;
-        tensor_policy.max_autograd_nodes = size(
-            limits,
-            "max_autograd_nodes",
-            tensor_policy.max_autograd_nodes,
-        )?;
-        tensor_policy.max_saved_tensor_bytes = size(
-            limits,
-            "max_saved_tensor_bytes",
-            tensor_policy.max_saved_tensor_bytes,
-        )?;
+        let input_limits = reasonscript_computation_ir::input_abi::InputLimits {
+            max_elements: count("max_input_elements")?,
+            max_bytes: get("max_input_bytes").map(|n| n as usize),
+        };
+        let tensor_policy = TensorPolicy {
+            max_rank: count("max_rank")?,
+            max_elements: count("max_elements")?,
+            max_tensor_bytes: count("max_tensor_bytes")?,
+            max_live_tensors: count("max_live_tensors")?,
+            max_shape_dimension: count("max_shape_dimension")?,
+            max_artifact_bytes: count("max_artifact_bytes")?,
+            inline_elements: count("inline_elements")?,
+            max_autograd_nodes: count("max_autograd_nodes")?,
+            max_saved_tensor_bytes: count("max_saved_tensor_bytes")?,
+        };
         let foundation = (
-            size(
-                limits,
-                "max_sequence_elements",
-                reasonscript_computation_ir::foundation_dispatch::DEFAULT_MAX_SEQUENCE_ELEMENTS,
-            )?,
-            size(
-                limits,
-                "max_artifact_text_bytes",
-                reasonscript_computation_ir::foundation_dispatch::DEFAULT_MAX_ARTIFACT_TEXT_BYTES,
-            )?,
+            count("max_sequence_elements")?,
+            count("max_artifact_text_bytes")?,
         );
-
+        let report = match context.get("report_limits") {
+            None | Some(serde_json::Value::Bool(false)) => None,
+            Some(serde_json::Value::Bool(true)) => Some(limits.clone()),
+            _ => return Err("report_limits must be boolean".into()),
+        };
         let causal_depth = size(context, "max_causal_depth", 8)?;
         let counterfactual_runs = size(context, "max_counterfactual_runs", 32)?;
         Ok(Self {
-            max_call_depth,
-            max_loop_iterations,
-            instructions,
-            expression_depth: positive_limit(limits, "max_expression_depth", i64::MAX as u64)?,
-            gpu_bytes: positive_limit(limits, "max_gpu_resident_bytes", 512u64 << 20)?,
-            gpu_dispatches: positive_limit(limits, "max_gpu_dispatches", i64::MAX as u64)?,
-            expression_steps: positive_limit(limits, "max_expression_steps", i64::MAX as u64)?,
-            memory,
-            execution_ms,
-            output,
+            report,
+            max_call_depth: required("max_call_depth") as u32,
+            max_loop_iterations: required("max_loop_iterations"),
+            instructions: get("max_vm_instructions"),
+            expression_depth: get("max_expression_depth"),
+            gpu_bytes: get("max_gpu_resident_bytes"),
+            gpu_dispatches: get("max_gpu_dispatches"),
+            expression_steps: get("max_expression_steps"),
+            memory: get("max_managed_bytes"),
+            execution_ms: get("max_execution_ms"),
+            output: get("max_output_bytes"),
             input_limits,
             tensor_policy,
             foundation,
@@ -948,21 +927,8 @@ fn read_source(path: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn positive_limit<T: TryFrom<u64> + PartialOrd + std::fmt::Display>(
-    limits: &serde_json::Map<String, serde_json::Value>,
-    name: &str,
-    maximum: T,
-) -> Result<Option<T>, String> {
-    match limits.get(name) {
-        None => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .filter(|&n| n > 0)
-            .and_then(|n| T::try_from(n).ok())
-            .filter(|n| n <= &maximum)
-            .map(Some)
-            .ok_or_else(|| format!("{name} must be an integer in 1..={maximum}")),
-    }
+fn timing_key(key: &str) -> bool {
+    ["_ns", "_us", "_ms"].iter().any(|unit| key.ends_with(unit))
 }
 
 fn suppress_timing_metrics(metadata: &mut serde_json::Value) {
@@ -976,7 +942,7 @@ fn suppress_timing_metrics(metadata: &mut serde_json::Value) {
     ] {
         if let Some(metrics) = metadata[section]["metrics"].as_object_mut() {
             for (key, value) in metrics {
-                if key.ends_with("_ns") {
+                if timing_key(key) {
                     *value = 0.into();
                 }
             }
@@ -995,7 +961,7 @@ fn suppress_timing_metrics(metadata: &mut serde_json::Value) {
             .and_then(serde_json::Value::as_object_mut)
         {
             gpu.remove("profile");
-            gpu.retain(|key, _| !key.ends_with("_ns"));
+            gpu.retain(|key, _| !timing_key(key));
         }
     }
 }

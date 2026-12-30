@@ -99,6 +99,7 @@ def run_ir(
     causal_observations: list[dict[str, Any]] | None = None,
     state_causality: str | None = None,
     benchmark_metrics: bool = False,
+    report_limits: bool = False,
     limits: dict[str, int] | None = None,
     entry: str | None = None,
     inputs: dict[str, Any] | None = None,
@@ -124,7 +125,7 @@ def run_ir(
                 "filesystem_write": filesystem_write,
                 "network": False,
             },
-            "limits": limits or {},
+            "limits": {} if limits is None else limits,
             "trace": {"enabled": trace_enabled, **(trace_config or {})},
             "reasoning": {"semantic_events": semantic_events},
             "reason_units": reason_units,
@@ -134,6 +135,8 @@ def run_ir(
             "backend": backend,
         },
     }
+    if report_limits:
+        request["context"]["report_limits"] = True
     if checkpoint is not None:
         request["operation"] = "execute_checkpoint"
         request["context"]["checkpoint"] = checkpoint

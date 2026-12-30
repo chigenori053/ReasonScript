@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from .manifest import Manifest, ManifestError
+from .runtime_limits import resolve_limits
 from .source_selection import SourceSelectionError, package_sources
 from .workspace import (
     PackageGraphService,
@@ -28,6 +29,8 @@ def run(
     frozen: bool = False,
     inputs_path: str | None = None,
     max_execution_ms: int | None = None,
+    limit_overrides: dict | None = None,
+    report_limits: bool = False,
 ) -> int:
     try:
         workspace = PackageGraphService().discover(project_root)
@@ -54,7 +57,7 @@ def run(
             auto_build=auto_build,
             **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             trace_config=trace_config,
-            frozen=frozen, inputs_path=inputs_path, max_execution_ms=max_execution_ms,
+            frozen=frozen, inputs_path=inputs_path, max_execution_ms=max_execution_ms, limit_overrides=limit_overrides, report_limits=report_limits,
             dependency_roots=workspace.graph.dependency_roots(node.name),
         )
 
@@ -71,7 +74,7 @@ def run(
         auto_build=auto_build,
         **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         trace_config=trace_config,
-        frozen=frozen, inputs_path=inputs_path, max_execution_ms=max_execution_ms,
+        frozen=frozen, inputs_path=inputs_path, max_execution_ms=max_execution_ms, limit_overrides=limit_overrides, report_limits=report_limits,
     )
 
 
@@ -89,6 +92,8 @@ def _run_package(
     frozen: bool = False,
     inputs_path: str | None = None,
     max_execution_ms: int | None = None,
+    limit_overrides: dict | None = None,
+    report_limits: bool = False,
     dependency_roots: tuple[Path, ...] = (),
 ) -> int:
     try:
@@ -167,6 +172,9 @@ def _run_package(
 
     from toolchain.runtime_dispatch import RustDispatchError, execute_rust_ir
 
+    overrides = dict(limit_overrides or {})
+    if max_execution_ms is not None:
+        overrides["max_execution_ms"] = min(overrides.get("max_execution_ms", max_execution_ms), max_execution_ms)
     try:
         runtime_result = execute_rust_ir(
             computation_ir,
@@ -176,23 +184,10 @@ def _run_package(
             backend=manifest.backend,
             **({"entry": entry, "inputs": inputs} if inputs is not None else {}),
             include_trace=include_trace,
-            max_call_depth=manifest.max_call_depth,
             **({"checkpoint": checkpoint} if checkpoint is not None else {}),
             trace_config=trace_config,
-            max_loop_iterations=manifest.max_loop_iterations,
-            max_input_elements=manifest.max_input_elements,
-            max_input_bytes=manifest.max_input_bytes,
-            max_execution_ms=min(
-                (ms for ms in (max_execution_ms, manifest.max_execution_ms) if ms is not None),
-                default=None,
-            ),
-            max_managed_bytes=manifest.max_managed_bytes,
-            max_vm_instructions=manifest.max_vm_instructions,
-            max_expression_depth=manifest.max_expression_depth,
-            max_expression_steps=manifest.max_expression_steps,
-            max_gpu_resident_bytes=manifest.max_gpu_resident_bytes,
-            max_gpu_dispatches=manifest.max_gpu_dispatches,
-            max_output_bytes=manifest.max_output_bytes,
+            **({"report_limits": True} if report_limits else {}),
+            **resolve_limits(manifest.limits, overrides),
         )
     except RustDispatchError as error:
         print(json.dumps({"status": "failure", "diagnostics": [error.to_diagnostic()]}, indent=2))

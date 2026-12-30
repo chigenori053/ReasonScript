@@ -538,6 +538,28 @@ without requiring `src/main.rsn`. When `[source]` is present, `entry` is
 required, must remain inside the project root, is compiled first, and does
 not exclude sibling modules under `src/`.
 
+#### Inspecting and overriding execution limits
+
+```sh
+./reason run --show-limits --json
+./reason run program.rsn --limit max_vm_instructions=100000 --limit max_rank=4 --show-limits
+```
+
+Project runs (including frozen builds) and tests use the selected package's
+`[runtime]` settings. Single-file VM runs, including `--runtime-only` and
+`--resident`, inherit limits from the nearest `reason.toml` starting in the
+resolved source directory. A resident file run reloads those limits on
+each `run`. File permissions and resource roots follow the existing file
+invocation rules. Without a manifest, the host defaults apply.
+
+Repeat `--limit NAME=N` for distinct [execution limits](../language-reference.md#execution-budgets).
+Use decimal integers. If the manifest and command line specify the same
+setting the smaller value wins. Unknown names and duplicate command line
+settings are errors. `--max-execution-ms` and `--limit max_execution_ms=N`
+address the same setting. `--show-limits` requests JSON with
+`runtime_result.effective_limits` on success or pause. It adds bytes to
+the native response. These options apply to VM calculations.
+
 Use `reason run program.rsn --max-execution-ms 5000` for a standalone VM
 calculation, or `reason run --max-execution-ms 5000` for a project. A command
 line limit can shorten a project deadline. The smaller value applies.
@@ -565,6 +587,14 @@ For a long standalone calculation, choose a new path relative to the source
 directory. For a project, omit the source file and use the package root.
 The parent directory must exist. Use the same program, inputs, resource root,
 runtime, trace options and limits on every invocation.
+
+New saves also check the VM's CPU, forced GPU or automatic placement policy,
+the explicit microbatch setting and GPU precision and optimization switches
+on resume. Keep these settings unchanged, including whether a switch was
+explicitly set. A mismatch returns `RT-CHECKPOINT-001` before executing
+instructions. The check does not identify a physical GPU or driver.
+Older saves without this profile retain their original compatibility checks.
+You may toggle `--show-limits` between slices.
 
 ```sh
 ./reason run program.rsn --allow-write --checkpoint-output first.ckpt --pause-after-steps 10000 --json

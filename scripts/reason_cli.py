@@ -16,6 +16,7 @@ from toolchain.artifacts import validate_artifact_directory
 from frontend.diagnostics import render_diagnostics
 from toolchain.manifest import Manifest, ManifestError
 from toolchain.cli_args import execution_ms
+from toolchain.runtime_limits import file_limits, parse_overrides
 from toolchain.workspace_cmd import run as run_workspace_command
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +82,8 @@ def _build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--allow-read", action="store_true")
             sub.add_argument("--allow-write", action="store_true")
             sub.add_argument("--result-output")
+            sub.add_argument("--limit", action="append", default=[], metavar="NAME=N")
+            sub.add_argument("--show-limits", action="store_true")
             sub.add_argument("--resident", action="store_true")
             sub.add_argument("--max-execution-ms", type=execution_ms)
             sub.add_argument("--runtime-only", action="store_true", help="omit IDE views for standalone calculations")
@@ -174,9 +177,15 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    try:
+        overrides = parse_overrides(getattr(args, "limit", []), getattr(args, "max_execution_ms", None))
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
+    report_limits = getattr(args, "show_limits", False)
     if getattr(args, "resident", False):
         from toolchain.resident import serve
-        return serve(args)
+        return serve(args, limit_overrides=overrides)
     # Tracing is opt-in: recording dominates run time on loop-heavy programs.
     # Bare --trace selects delta.
     checkpoint = {}
@@ -209,7 +218,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             if value < 0:
                 raise CliFileSystemError(f"--trace-{name.replace('_', '-')} must be nonnegative")
             trace_config[name] = value
-    result = _run_result(Path(args.file), args.compiler_mode, include_trace=trace_config["mode"] != "off", allow_read=args.allow_read, allow_write=args.allow_write, trace_config=trace_config, checkpoint=checkpoint or None, runtime_only=getattr(args, "runtime_only", False), max_execution_ms=getattr(args, "max_execution_ms", None))
+    result = _run_result(
+        Path(args.file), args.compiler_mode, include_trace=trace_config["mode"] != "off",
+        allow_read=args.allow_read, allow_write=args.allow_write, trace_config=trace_config,
+        checkpoint=checkpoint or None, runtime_only=getattr(args, "runtime_only", False),
+        limit_overrides=overrides, report_limits=report_limits,
+    )
     paused = result.get("runtime_result", {}).get("status") == "paused"
     if checkpoint and result.get("ok") and not result.get("runtime_result"):
         raise CliFileSystemError("checkpoints require a native calculation")
@@ -228,7 +242,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         _write_result_file(Path(args.result_output), runtime_result["result"])
     if args.out:
         _write_out(Path(args.out), result)
-    if args.json:
+    if args.json or report_limits:
         print(stable_json(result), end="")
     else:
         for event in result.get("console_output", []):
@@ -463,7 +477,7 @@ def _analyze_result(path: Path, compiler_mode: str) -> dict[str, Any]:
     }
 
 
-def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_read: bool = False, allow_write: bool = False, trace_config: dict[str, Any] | None = None, checkpoint: dict | None = None, runtime_only: bool = False, max_execution_ms: int | None = None) -> dict[str, Any]:
+def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_read: bool = False, allow_write: bool = False, trace_config: dict[str, Any] | None = None, checkpoint: dict | None = None, runtime_only: bool = False, limit_overrides: dict | None = None, report_limits: bool = False) -> dict[str, Any]:
     ir = None
     if runtime_only:
         from toolchain.calculation_cache import compile_calculation
@@ -513,6 +527,10 @@ def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_re
             "selected": "rust_computation_vm",
         }
         try:
+            try:
+                limits = file_limits(_resolve_input_path(path), limit_overrides)
+            except (OSError, ValueError) as error:
+                raise RustDispatchError("invalid_runtime_limit", "RTH-PROTO-004", str(error)) from error
             execute = execute_rust_ir if ir is not None else execute_rust_program
             runtime_result = execute(
                 ir if ir is not None else program,
@@ -520,7 +538,8 @@ def _run_result(path: Path, compiler_mode: str, *, include_trace: bool, allow_re
                 allow_read,
                 allow_write,
                 include_trace=include_trace,
-                **({"max_execution_ms": max_execution_ms} if max_execution_ms is not None else {}),
+                **limits,
+                **({"report_limits": True} if report_limits else {}),
                 **({"checkpoint": checkpoint} if checkpoint else {}),
                 **({"trace_config": trace_config} if trace_config is not None else {}),
             )

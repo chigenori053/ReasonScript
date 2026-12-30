@@ -6,6 +6,8 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from toolchain.runtime_limits import RUNTIME_LIMITS, validate_limits
+
 try:
     import tomllib
 except ImportError:
@@ -22,21 +24,6 @@ KNOWN_SECTIONS = {
     "runtime",
     "dependencies",
     "capabilities",
-}
-
-RUNTIME_LIMITS = {
-    "max_call_depth": 128,
-    "max_loop_iterations": 2**63 - 1,
-    "max_execution_ms": 2**63 - 1,
-    "max_managed_bytes": 2**63 - 1,
-    "max_vm_instructions": 2**63 - 1,
-    "max_expression_depth": 2**63 - 1,
-    "max_expression_steps": 2**63 - 1,
-    "max_gpu_resident_bytes": 512 * 1024 * 1024,
-    "max_gpu_dispatches": 2**63 - 1,
-    "max_output_bytes": 2**63 - 1,
-    "max_input_elements": 10_000_000,
-    "max_input_bytes": 1_073_741_824,
 }
 
 KNOWN_SECTION_KEYS = {
@@ -90,6 +77,22 @@ class Manifest:
     max_gpu_dispatches: int | None = None
     max_output_bytes: int | None = None
 
+    max_rank: int | None = None
+    max_elements: int | None = None
+    max_tensor_bytes: int | None = None
+    max_live_tensors: int | None = None
+    max_shape_dimension: int | None = None
+    max_artifact_bytes: int | None = None
+    inline_elements: int | None = None
+    max_autograd_nodes: int | None = None
+    max_saved_tensor_bytes: int | None = None
+    max_sequence_elements: int | None = None
+    max_artifact_text_bytes: int | None = None
+
+    @property
+    def limits(self) -> dict[str, int]:
+        return {key: value for key in RUNTIME_LIMITS if (value := getattr(self, key)) is not None}
+
     @staticmethod
     def load(project_root: Path) -> Manifest:
         path = project_root / "reason.toml"
@@ -114,7 +117,7 @@ class Manifest:
             sec_data = data.get(section)
             if isinstance(sec_data, dict):
                 unknown_keys = sorted(set(sec_data.keys()) - known_keys)
-                if unknown_keys:
+                if unknown_keys and section != "runtime":
                     warnings.warn(
                         f"Unknown keys in reason.toml [{section}]: {', '.join(unknown_keys)}",
                         UserWarning,
@@ -219,17 +222,10 @@ class Manifest:
                 f"Unknown runtime backend '{backend}'. "
                 f"Supported: {', '.join(sorted(SUPPORTED_BACKENDS))}"
             )
-        for limit_key, ceiling in RUNTIME_LIMITS.items():
-            limit_value = runtime.get(limit_key)
-            if limit_value is not None and (
-                isinstance(limit_value, bool)
-                or not isinstance(limit_value, int)
-                or limit_value < 1
-            ):
-                raise ManifestError(f"runtime.{limit_key} must be a positive integer")
-
-            if limit_value is not None and limit_value > ceiling:
-                raise ManifestError(f"runtime.{limit_key} must be <= {ceiling}")
+        try:
+            limits = validate_limits({k: v for k, v in runtime.items() if k != "backend"})
+        except ValueError as error:
+            raise ManifestError(str(error)) from error
 
         # Validate [dependencies] & [capabilities]
         dependencies = data.get("dependencies", {})
@@ -245,18 +241,7 @@ class Manifest:
             language_core=language_core,
             platform=platform,
             backend=backend,
-            max_call_depth=runtime.get("max_call_depth"),
-            max_loop_iterations=runtime.get("max_loop_iterations"),
-            max_input_elements=runtime.get("max_input_elements"),
-            max_input_bytes=runtime.get("max_input_bytes"),
-            max_execution_ms=runtime.get("max_execution_ms"),
-            max_managed_bytes=runtime.get("max_managed_bytes"),
-            max_vm_instructions=runtime.get("max_vm_instructions"),
-            max_expression_depth=runtime.get("max_expression_depth"),
-            max_expression_steps=runtime.get("max_expression_steps"),
-            max_gpu_resident_bytes=runtime.get("max_gpu_resident_bytes"),
-            max_gpu_dispatches=runtime.get("max_gpu_dispatches"),
-            max_output_bytes=runtime.get("max_output_bytes"),
+            **limits,
             dependencies=dict(dependencies),
             identifier=pkg_identifier,
             project_name=proj_name,

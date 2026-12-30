@@ -169,18 +169,7 @@ def _collect_package(
                 filesystem_read,
                 filesystem_write,
                 backend=manifest.backend,
-                max_call_depth=manifest.max_call_depth,
-                max_loop_iterations=manifest.max_loop_iterations,
-                max_input_elements=manifest.max_input_elements,
-                max_input_bytes=manifest.max_input_bytes,
-                max_execution_ms=manifest.max_execution_ms,
-                max_managed_bytes=manifest.max_managed_bytes,
-                max_vm_instructions=manifest.max_vm_instructions,
-                max_expression_depth=manifest.max_expression_depth,
-                max_expression_steps=manifest.max_expression_steps,
-                max_gpu_resident_bytes=manifest.max_gpu_resident_bytes,
-                max_gpu_dispatches=manifest.max_gpu_dispatches,
-                max_output_bytes=manifest.max_output_bytes,
+                **manifest.limits,
             )
         except RustDispatchError as error:
             if error.reason in _INFRASTRUCTURE_REASONS:

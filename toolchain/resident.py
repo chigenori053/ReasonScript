@@ -109,8 +109,9 @@ class Worker:
         self.io.shutdown()
 
 
-def serve(args):
+def serve(args, *, limit_overrides=None):
     from .calculation_cache import compile_calculation
+    from .runtime_limits import file_limits
     from .runtime_dispatch import execute_rust_ir, RustDispatchError
 
     path = Path(args.file).resolve()
@@ -161,7 +162,8 @@ def serve(args):
                 worker.run_signal = signal
                 result = execute_rust_ir(
                     ir, path.parent, args.allow_read, args.allow_write, worker=worker,
-                    max_execution_ms=getattr(args, "max_execution_ms", None),
+                    **file_limits(path, limit_overrides),
+                    **({"report_limits": True} if getattr(args, "show_limits", False) else {}),
                 )
                 response = dict(ok=True, runtime_result=result, ir_cache=hit)
             except RustDispatchError as error:

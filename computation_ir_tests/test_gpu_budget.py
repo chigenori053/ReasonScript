@@ -84,3 +84,43 @@ def test_auto_small_cpu_job_and_selected_gpu(device, monkeypatch):
  }
 }"""))
     assert run_ir(large, binary=device, limits=limits).error_code == "RT-BUDGET-006"
+
+
+def test_gpu_output_boundary_is_repeatable(device):
+    import json
+    import subprocess
+
+    request = dict(schema="reasonscript-runtime-request/1.0", operation="execute",
+                   request_id="sizing", program=TWO_CALLS,
+                   context=dict(resource_root=".", capabilities={}, limits={},
+                                trace={"enabled": False}, numeric_mode="native-fast"))
+
+    def execute(cap):
+        request["context"]["limits"] = dict(max_output_bytes=cap, max_gpu_dispatches=2)
+        response = subprocess.run([device], input=json.dumps(request).encode(),
+                                  capture_output=True, timeout=30)
+        return response.stdout.rstrip(b"\n")
+
+    reference = execute(100000)
+    result = json.loads(reference)
+    assert result["ok"], result["diagnostics"]
+    metrics = result["metadata"]["runtime_metrics"]["gpu"]
+    assert not any(k.endswith(("_us", "_ns", "_ms")) for k in metrics)
+    for _ in range(12):
+        assert execute(len(reference)) == reference
+    assert json.loads(execute(len(reference) - 1))["diagnostics"][0]["code"] == "RT-BUDGET-002"
+
+
+def test_resume_requires_same_device_policy_and_precision(device, tmp_path, monkeypatch):
+    monkeypatch.setenv("REASONSCRIPT_GPU_MIXED", "0")
+    options = dict(cwd=tmp_path, binary=device, limits={"max_gpu_dispatches": 1})
+    saved = run_ir(TWO_CALLS, checkpoint=dict(output="profile", after_steps=3), **options)
+    assert saved.ok, saved.error_message
+    for mode, mixed, expected in [("0", "0", "RT-CHECKPOINT-001"),
+                                  ("auto", "0", "RT-CHECKPOINT-001"),
+                                  ("1", "1", "RT-CHECKPOINT-001"),
+                                  ("1", "0", "RT-BUDGET-007")]:
+        monkeypatch.setenv("REASONSCRIPT_GPU", mode)
+        monkeypatch.setenv("REASONSCRIPT_GPU_MIXED", mixed)
+        result = run_ir(TWO_CALLS, checkpoint=dict(resume="profile"), **options)
+        assert result.error_code == expected, result.error_message

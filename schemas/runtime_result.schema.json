@@ -28,6 +28,10 @@
     "metadata": {
       "type": "object",
       "properties": {
+        "effective_limits": {
+          "type": "object",
+          "additionalProperties": {"type": ["integer", "null"], "minimum": 0}
+        },
         "checkpoint": {
           "type": "object",
           "required": ["schema", "path", "steps", "bytes"],

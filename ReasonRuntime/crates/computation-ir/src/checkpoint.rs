@@ -113,8 +113,63 @@ pub(super) struct Position {
     pub frame_id: u64,
     pub trace: Option<TraceState>,
 }
+#[derive(Serialize, Deserialize, PartialEq)]
+struct ExecutionProfile {
+    device: String,
+    settings: std::collections::BTreeMap<String, String>,
+}
+
+impl Vm<'_> {
+    fn execution_profile(&self) -> ExecutionProfile {
+        #[cfg(feature = "gpu")]
+        let device = self.gpu.as_ref().map_or("cpu", crate::gpu::Session::policy);
+        #[cfg(not(feature = "gpu"))]
+        let device = "cpu";
+        let mut settings = std::collections::BTreeMap::new();
+        if let Ok(value) = std::env::var("REASONSCRIPT_MICROBATCH_BYTES") {
+            settings.insert("MICROBATCH_BYTES".into(), value);
+        }
+        // Keep explicit GPU policy switches, never arbitrary environment data
+        // or machine-local paths. Numeric mode is in the request fingerprint.
+        if device != "cpu" {
+            for key in [
+                "MIXED",
+                "ACTIVATIONS_F16",
+                "STORAGE_F16",
+                "SIMD",
+                "AUTOTUNE",
+                "COMPILE",
+                "GRAPH",
+                "PIPELINE",
+                "ASYNC",
+                "STEPS",
+                "TIMING",
+                "FUSE_DW",
+                "BIND_CACHE",
+                "CACHE_MIB",
+                "DATASET_CACHE",
+                "PACK_CACHE",
+                "PREFETCH",
+                "RESIDENT_REUSE",
+                "SCHEDULE_CACHE",
+            ] {
+                if let Ok(value) = std::env::var(format!("REASONSCRIPT_GPU_{key}")) {
+                    settings.insert(key.into(), value);
+                }
+            }
+        }
+        ExecutionProfile {
+            device: device.into(),
+            settings,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
+    // Older snapshots predate device-policy validation.
+    #[serde(default)]
+    execution_profile: Option<ExecutionProfile>,
     #[serde(default)]
     callers: Vec<Caller>,
     position: Position,
@@ -238,7 +293,8 @@ impl Vm<'_> {
             .unwrap()
             .retain(|k, _| k != "request_id");
         let context = identity["context"].as_object_mut().unwrap();
-        context.retain(|k, _| k != "checkpoint" && k != "capabilities");
+        context
+            .retain(|k, _| !matches!(k.as_str(), "checkpoint" | "capabilities" | "report_limits"));
         let mut hash = Sha256::new();
         hash.update(format!(
             "{FORMAT}/{}/{:?}",
@@ -379,6 +435,11 @@ impl Vm<'_> {
         };
         let bad = || invalid("invalid checkpoint data");
         let snap = self.load_chain(s, path, file)?;
+        if let Some(profile) = snap.execution_profile {
+            if profile != self.execution_profile() {
+                return Err(invalid("checkpoint execution profile mismatch: restore the original device policy, precision and optimization settings"));
+            }
+        }
         let nodes = values::decode(snap.nodes)?;
         let bindings = |rows: Vec<(String, usize)>| {
             rows.into_iter()
@@ -596,6 +657,7 @@ impl Vm<'_> {
             .map(|(k, v)| Ok((k.clone(), encoder.add(v)?)))
             .collect::<Result<_, RuntimeError>>()?;
         let snap = Snapshot {
+            execution_profile: Some(self.execution_profile()),
             callers,
             position,
             index: s.index,

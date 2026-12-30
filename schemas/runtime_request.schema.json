@@ -25,11 +25,15 @@
           },
           "additionalProperties": false
         },
+        "report_limits": {"type": "boolean"},
         "limits": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
-            "max_call_depth": {"type": "integer", "minimum": 1, "maximum": 128},
-            "max_loop_iterations": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_call_depth": {"type": "integer", "minimum": 1, "maximum": 128, "default": 128},
+            "max_loop_iterations": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807, "default": 10000},
+            "max_input_elements": {"type": "integer", "minimum": 1, "maximum": 10000000, "default": 100000},
+            "max_input_bytes": {"type": "integer", "minimum": 1, "maximum": 1073741824},
             "max_execution_ms": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_managed_bytes": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_vm_instructions": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
@@ -38,8 +42,17 @@
             "max_gpu_resident_bytes": {"type": "integer", "minimum": 1, "maximum": 536870912},
             "max_gpu_dispatches": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_output_bytes": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
-            "max_input_elements": {"type": "integer", "minimum": 1, "maximum": 10000000},
-            "max_input_bytes": {"type": "integer", "minimum": 1, "maximum": 1073741824}
+            "max_rank": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 8},
+            "max_elements": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 10000000},
+            "max_tensor_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 268435456},
+            "max_live_tensors": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 1000},
+            "max_shape_dimension": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 10000000},
+            "max_artifact_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 268435456},
+            "inline_elements": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 256},
+            "max_autograd_nodes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 100000},
+            "max_saved_tensor_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 536870912},
+            "max_sequence_elements": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 1000000},
+            "max_artifact_text_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 67108864}
           }
         },
         "checkpoint": {
