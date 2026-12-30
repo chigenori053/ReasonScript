@@ -532,8 +532,12 @@ indices take O(log n) time. When at least half the slots are vacant,
 compaction moves surviving rows and updates affected aliases. Trace
 events and checkpoints always expose dense indices in insertion order.
 Resuming rebuilds the index and sharing relationships from VM identities.
-Events, JSONL records and checkpoints still expand all visible paths.
-Their sizes and the trace byte limit are independent of live sharing.
+By default, state checkpoints expand all visible paths. For delta and
+sampled traces, [shared checkpoints](reference/cli.md#share-collections-in-state-checkpoints)
+store each native map or set once per checkpoint event. The trace byte
+limit counts the selected representation. Link tables may increase size
+when few aliases exist. Checkpoint timing, edit paths and state hashes
+are unchanged.
 
 A write inside an ordinary array can rehash that array in keyed mode.
 Initial bindings, compaction, periodic checkpoints and full snapshots
@@ -584,7 +588,8 @@ version `reasonscript-trace-storage/1.0` uses zero-based indices into
 - Non-null `reason_unit_trace.reason_units[].output`
 
 Resolve these fields before concatenation. Indices are local to one response.
-The trace byte limit uses expanded event sizes in both formats. The output
+The trace byte limit counts expanded evidence in both formats and uses
+the selected state checkpoint representation. The output
 limit uses the selected wire format. Managed memory charges shared payloads
 once along with their indices, so peak managed bytes and admission near a
 memory limit can change. Small or unique payloads may cost more to index.

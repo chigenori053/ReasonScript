@@ -126,6 +126,7 @@ struct Layer {
 fn read_layer(
     mut file: File,
     fingerprint: &str,
+    format: &str,
     control: &ExecutionControl,
 ) -> Result<Layer, RuntimeError> {
     let bad = || invalid("invalid checkpoint data");
@@ -157,8 +158,8 @@ fn read_layer(
     let mut reader = BufReader::new(file.take(body));
     let mut header = String::new();
     reader.read_line(&mut header).map_err(io_error)?;
-    if header != format!("{fingerprint}\n")
-        && header != format!("{}\n", fingerprint.replace(FORMAT, STACK_FORMAT))
+    if header != format!("{}\n", fingerprint.replace(FORMAT, format))
+        && !(format == STACK_FORMAT && header == format!("{fingerprint}\n"))
     {
         return Err(invalid("checkpoint incompatible with request or runtime"));
     }
@@ -193,7 +194,7 @@ impl Vm<'_> {
         input: File,
     ) -> Result<Snapshot, RuntimeError> {
         let control = &self.budget.control;
-        let first = read_layer(input, &s.fingerprint, control)?;
+        let first = read_layer(input, &s.fingerprint, self.checkpoint_format(), control)?;
         control.elapsed.set(first.elapsed);
         control.check()?;
         let parent = Parent {
@@ -208,6 +209,7 @@ impl Vm<'_> {
             let layer = read_layer(
                 open(&self.resource_root, &link.path)?,
                 &s.fingerprint,
+                self.checkpoint_format(),
                 control,
             )?;
             if layer.digest != link.digest {

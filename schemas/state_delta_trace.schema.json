@@ -18,6 +18,29 @@
     "previous_state_hash": {"type": "string", "pattern": "^sha256-xor-(leaves|keyed)/1:[a-f0-9]{64}$"},
     "resulting_state_hash": {"type": "string", "pattern": "^sha256-xor-(leaves|keyed)/1:[a-f0-9]{64}$"},
     "checkpoint": {"type": "object"},
+    "shared_checkpoint": {
+      "type": "object",
+      "required": ["schema", "bindings", "collections", "links"],
+      "properties": {
+        "schema": {"const": "reasonscript-state-checkpoint/1.0"},
+        "bindings": {"type": "object"},
+        "collections": {"type": "array", "items": {"type": "array"}},
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["owner", "path", "target"],
+            "properties": {
+              "owner": {"type": "integer", "minimum": 0},
+              "path": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+              "target": {"type": "integer", "minimum": 1}
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "changes": {
       "type": "array",
       "items": {
@@ -33,6 +56,7 @@
       }
     }
   },
+  "not": {"required": ["checkpoint", "shared_checkpoint"]},
   "if": {"properties": {"previous_state_hash": {"pattern": "^sha256-xor-keyed/"}}},
   "then": {"properties": {"resulting_state_hash": {"pattern": "^sha256-xor-keyed/"}}},
   "else": {"properties": {"resulting_state_hash": {"pattern": "^sha256-xor-leaves/"}}},

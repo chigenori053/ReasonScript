@@ -4,6 +4,7 @@
 mod keyed;
 mod shared;
 mod slots;
+mod snapshot;
 use slots::Slots;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,6 +28,7 @@ pub enum TraceMode {
 pub struct TraceConfig {
     pub mode: TraceMode,
     pub keyed_hash: bool,
+    pub shared_checkpoints: bool,
     pub checkpoint_interval: u64,
     pub max_bytes: usize,
 }
@@ -36,6 +38,7 @@ impl Default for TraceConfig {
         Self {
             mode: TraceMode::Delta,
             keyed_hash: false,
+            shared_checkpoints: false,
             checkpoint_interval: 1_000,
             max_bytes: 104_857_600,
         }
@@ -78,7 +81,23 @@ impl TraceConfig {
                 ))
             }
         };
+        let shared_checkpoints = match value.get("checkpoint_format") {
+            None => false,
+            Some(Json::String(name)) if name == "dense" => false,
+            Some(Json::String(name))
+                if name == "shared" && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
+            {
+                true
+            }
+            _ => {
+                return Err(RuntimeError::new(
+                    "TRACE-DELTA-001",
+                    "checkpoint_format must be dense or shared (delta or sampled only)",
+                ))
+            }
+        };
         let mut config = Self {
+            shared_checkpoints,
             keyed_hash,
             mode,
             ..Self::default()
@@ -167,10 +186,19 @@ pub struct TraceState {
 }
 
 impl TraceState {
-    pub(crate) fn restore_aliases(&mut self, new: &mut Self) -> Result<(), RuntimeError> {
-        // Checkpoints carry dense JSON. Rebuild identity links from the
-        // restored VM values, never by comparing serialized values.
-        if !new.matches_dense(&self.state) {
+    pub(crate) fn restore_aliases(
+        &mut self,
+        new: &mut Self,
+        shared: bool,
+    ) -> Result<(), RuntimeError> {
+        // The shared checkpoint refers to this frame's restored locals.
+        // Validate the reconstructed state without expanding each alias.
+        let valid = if shared {
+            self.state.is_empty() && self.digest == new.digest
+        } else {
+            new.matches_dense(&self.state)
+        };
+        if !valid {
             return Err(RuntimeError::new(
                 "RT-CHECKPOINT-001",
                 "trace bindings differ from restored frame",

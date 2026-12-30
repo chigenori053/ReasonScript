@@ -918,7 +918,11 @@ impl<'a> Vm<'a> {
                 if self.trace_config.checkpoint_interval > 0
                     && id % self.trace_config.checkpoint_interval == 0
                 {
-                    event["checkpoint"] = state.checkpoint();
+                    state.attach_checkpoint(
+                        &mut event,
+                        self.trace_config.shared_checkpoints,
+                        &self.budget.control,
+                    )?;
                 }
                 drop(states);
                 self.retain_state_event(event)?;
@@ -1352,7 +1356,7 @@ impl<'a> Vm<'a> {
             self.trace_frame_id.set(pos.frame_id);
             if let Some(state) = self.trace_states.borrow_mut().last_mut() {
                 if let (Some(new), Some(mut saved)) = (state.as_mut(), pos.trace) {
-                    saved.restore_aliases(new)?;
+                    saved.restore_aliases(new, self.trace_config.shared_checkpoints)?;
                     *new = saved;
                 }
             }
@@ -1737,7 +1741,11 @@ impl<'a> Vm<'a> {
                         || (self.trace_config.checkpoint_interval > 0
                             && id % self.trace_config.checkpoint_interval == 0)
                     {
-                        event["checkpoint"] = state.checkpoint();
+                        state.attach_checkpoint(
+                            &mut event,
+                            self.trace_config.shared_checkpoints,
+                            &self.budget.control,
+                        )?;
                     }
                     drop(states);
                     self.retain_state_event(event)?;
@@ -2605,6 +2613,47 @@ mod tests {
             assert_eq!(rows[i as usize], Some(Value::Int(i)));
         }
         assert_eq!(c.borrow().rows.capacity(), 0);
+    }
+
+    #[test]
+    fn shared_snapshot_checks_control_and_restored_bindings() {
+        let original = Value::Int(1);
+        let changed = Value::Int(2);
+        for keyed in [false, true] {
+            let state = TraceState::with_hash([("n", &original)], keyed);
+            let mut control = ExecutionControl::default();
+            let token = CancellationToken::default();
+            token.cancel();
+            control.token = Some(token);
+            let mut event = serde_json::json!({});
+            assert_eq!(
+                state
+                    .attach_checkpoint(&mut event, true, &control)
+                    .unwrap_err()
+                    .code,
+                "RT-CANCEL-001"
+            );
+            control.token = None;
+            control.started.set(Some(Instant::now()));
+            control.timeout = Some(Duration::ZERO);
+            assert_eq!(
+                state
+                    .attach_checkpoint(&mut event, true, &control)
+                    .unwrap_err()
+                    .code,
+                "RT-DEADLINE-001"
+            );
+            assert_eq!(event, serde_json::json!({}));
+            let mut saved = state.into_saved(true);
+            let mut different = TraceState::with_hash([("n", &changed)], keyed);
+            assert_eq!(
+                saved
+                    .restore_aliases(&mut different, true)
+                    .unwrap_err()
+                    .code,
+                "RT-CHECKPOINT-001"
+            );
+        }
     }
 
     #[test]

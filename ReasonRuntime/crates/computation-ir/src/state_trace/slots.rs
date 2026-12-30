@@ -39,7 +39,7 @@ impl Slots {
         n
     }
 
-    fn contains(&self, i: usize) -> bool {
+    pub(super) fn contains(&self, i: usize) -> bool {
         self.blocks[i / 64].0 & (1 << (i % 64)) != 0
     }
 
@@ -176,8 +176,14 @@ impl TraceState {
         result
     }
 
-    pub(crate) fn into_dense(mut self) -> Self {
-        self.state = self.expanded();
+    pub(crate) fn into_saved(mut self, shared: bool) -> Self {
+        // Version 3 reuses the frame locals and VM value graph. Only the
+        // hash accumulator, pending edits and trace cursor need persistence.
+        if shared {
+            self.state.clear();
+        } else {
+            self.state = self.expanded();
+        }
         self.store = Default::default();
         self.sparse.clear();
         self.slot_bytes = 0;

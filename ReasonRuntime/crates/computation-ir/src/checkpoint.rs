@@ -15,6 +15,7 @@ mod values;
 
 #[path = "checkpoint_delta.rs"]
 mod delta;
+const SHARED_FORMAT: &str = "reasonscript-checkpoint/3.0";
 const STACK_FORMAT: &str = "reasonscript-checkpoint/2.0";
 // Keep the original request fingerprint domain for version 1 readers' files.
 const FORMAT: &str = "reasonscript-checkpoint/1.0";
@@ -249,6 +250,14 @@ fn checksum(
 }
 
 impl Vm<'_> {
+    fn checkpoint_format(&self) -> &'static str {
+        if self.trace_config.shared_checkpoints {
+            SHARED_FORMAT
+        } else {
+            STACK_FORMAT
+        }
+    }
+
     pub fn configure_checkpoint(
         &mut self,
         request: &Json,
@@ -326,7 +335,7 @@ impl Vm<'_> {
             writeln!(
                 spool.writer,
                 "{}",
-                fingerprint.replace(FORMAT, STACK_FORMAT)
+                fingerprint.replace(FORMAT, self.checkpoint_format())
             )
             .map_err(io_error)?;
             let history = History(Some(Rc::new(RefCell::new(spool))));
@@ -641,7 +650,7 @@ impl Vm<'_> {
                 trace: traces
                     .get_mut(depth)
                     .and_then(Option::take)
-                    .map(TraceState::into_dense),
+                    .map(|trace| trace.into_saved(self.trace_config.shared_checkpoints)),
                 frame_id: self.trace_frame_id.get(),
             };
             callers.push(Caller {
@@ -720,7 +729,7 @@ impl Vm<'_> {
         file.write_all(&digest).map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
         control.check()?;
-        let mut descriptor = json!({"schema":STACK_FORMAT,"path":path,"steps":steps,"bytes":len+32,"frames":s.live.len(),"generation":0});
+        let mut descriptor = json!({"schema":self.checkpoint_format(),"path":path,"steps":steps,"bytes":len+32,"frames":s.live.len(),"generation":0});
         if let Some(base) = &s.parent {
             descriptor["parent"] = base.path().into();
             descriptor["generation"] = base.generation.into();

@@ -253,6 +253,34 @@ For every array, including ordinary arrays, apply these rules in order.
 This fingerprint depends on visible order and values. Different edit
 histories that produce the same visible state give the same fingerprint.
 
+### Share collections in state checkpoints
+
+```sh
+./reason run program.rsn --trace=delta --trace-checkpoint-format shared --json
+```
+
+Use `shared` with delta or sampled traces when many bindings point to
+the same native map or set. The native request field is
+`context.trace.checkpoint_format`. The default `dense` writes the usual
+`checkpoint` object. With `shared`, each checkpoint event carries a
+self-contained `shared_checkpoint` object, including in JSONL output.
+This choice is independent of compact evidence storage.
+
+In `reasonscript-state-checkpoint/1.0`, owner 0 is the `bindings` object.
+Positive IDs number the arrays in `collections` starting at 1. Each
+`links` entry replaces the null at its owner's relative `path` with
+the collection identified by `target`. Path segments are strings and
+array indices are zero-based. Unlinked nulls are literal. IDs are local
+to one event. Repeated references share a body even inside other
+collections. Separate collections with equal contents keep separate IDs.
+
+Python readers can call
+`frontend.computation_ir.rust_bridge.expand_state_checkpoint(event)`
+on either kind of checkpoint event to obtain independent binding values.
+The helper rejects invalid links, cycles, unreachable bodies and nesting
+deeper than 256. Its `max_nodes` argument defaults to one million expanded
+objects, arrays and scalars combined. File readers leave sharing intact.
+
 ### Stream a trace to disk
 
 Use `--trace-output run.jsonl --allow-write` for standalone VM calculations
@@ -705,8 +733,12 @@ Python accepts the same dictionary through `run_ir(checkpoint=...)`.
 A paused host response has `ok=true`, `calculation_results=null` and
 `metadata.checkpoint` with schema, path, cumulative steps, bytes, active
 `frames` (including the root), `generation` and optional `parent`. New saves
-use `reasonscript-checkpoint/2.0`. The runtime can read compatible version 1
-root checkpoints. Use a version 2 reader for new files.
+use `reasonscript-checkpoint/2.0` by default. The runtime can also read
+compatible version 1 root checkpoints. Shared state checkpoints select
+`reasonscript-checkpoint/3.0`, which requires a version 3 reader. Each
+frame rebuilds its live trace from the saved VM locals and checks its
+digest. Keep the same trace settings on resume and throughout an
+incremental chain.
 On a private native `--serve` pipe, omit `after_steps` and send a single
 line like `{"schema":"reasonscript-runtime-pause/1.0","request_id":"run-1"}`
 for the active request with an output path. The original execution returns

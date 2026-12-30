@@ -287,3 +287,72 @@ def restore_trace_file(path: Path, metadata: dict[str, Any]) -> dict[str, Any]:
             }]
     restored["trace"] = [event for key in _TRACE_EVENTS for event in restored[key]]
     return restored
+
+
+def expand_state_checkpoint(event: dict[str, Any], *, max_nodes: int = 1_000_000) -> dict[str, Any]:
+    """Return detached visible bindings from a dense or shared state event.
+
+    Each object, array and scalar in the expanded state counts once per
+    occurrence. Callers can raise the bound for trusted large snapshots.
+    """
+    if type(max_nodes) is not int or max_nodes < 1:
+        raise ValueError("max_nodes must be a positive integer")
+    if not isinstance(event, dict) or ("checkpoint" in event) == ("shared_checkpoint" in event):
+        raise ValueError("expected exactly one state checkpoint")
+    if "checkpoint" in event:
+        bindings, bodies, links = event["checkpoint"], [], []
+    else:
+        saved = event["shared_checkpoint"]
+        if (not isinstance(saved, dict) or set(saved) != {"schema", "bindings", "collections", "links"}
+                or saved["schema"] != "reasonscript-state-checkpoint/1.0"):
+            raise ValueError("invalid shared checkpoint")
+        bindings, bodies, links = saved["bindings"], saved["collections"], saved["links"]
+    if (not isinstance(bindings, dict) or not isinstance(bodies, list)
+            or not all(isinstance(row, list) for row in bodies) or not isinstance(links, list)):
+        raise ValueError("invalid state checkpoint tables")
+
+    edges = {}
+    for link in links:
+        if not isinstance(link, dict) or set(link) != {"owner", "path", "target"}:
+            raise ValueError("invalid checkpoint link")
+        owner, path, target = link["owner"], link["path"], link["target"]
+        if (type(owner) is not int or type(target) is not int
+                or not 0 <= owner <= len(bodies) or not 1 <= target <= len(bodies)
+                or not isinstance(path, list) or not path or not all(isinstance(p, str) for p in path)):
+            raise ValueError("invalid checkpoint reference")
+        key = owner, tuple(path)
+        if key in edges:
+            raise ValueError("duplicate checkpoint reference")
+        edges[key] = target
+
+    remaining = max_nodes
+    used = set()
+    active = set()
+
+    def visit(value, owner, path, depth):
+        nonlocal remaining
+        if depth > 256:
+            raise ValueError("checkpoint nesting exceeds 256")
+        key = owner, path
+        if key in edges:
+            target = edges[key]
+            if value is not None or target in active:
+                raise ValueError("invalid or cyclic checkpoint reference")
+            used.add(key)
+            active.add(target)
+            result = visit(bodies[target - 1], target, (), depth)
+            active.remove(target)
+            return result
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError("checkpoint expansion exceeds max_nodes")
+        if isinstance(value, list):
+            return [visit(item, owner, path + (str(i),), depth + 1) for i, item in enumerate(value)]
+        if isinstance(value, dict):
+            return {k: visit(v, owner, path + (k,), depth + 1) for k, v in value.items()}
+        return value
+
+    result = visit(bindings, 0, (), 0)
+    if len(used) != len(edges) or len(set(edges.values())) != len(bodies):
+        raise ValueError("unreachable checkpoint reference or collection")
+    return result

@@ -32,7 +32,7 @@ pub(super) fn binding(name: &str) -> String {
     }
 }
 
-fn public(name: &str) -> &str {
+pub(super) fn public(name: &str) -> &str {
     name.strip_prefix('\0').unwrap_or(name)
 }
 

@@ -2,10 +2,14 @@
 
 ## Unreleased
 
+- Add `--trace-checkpoint-format shared` for delta and sampled traces.
+  Checkpoint events store one body per native collection, and version 3
+  execution checkpoints reuse saved VM locals across trace bindings.
+  Dense events and version 2 saves remain the defaults.
+
 - Share live native map and set JSON across aliases in each delta or
   sampled trace frame. Managed memory counts shared bodies once and
-  accounts for each reference. Trace events and checkpoints keep their
-  expanded representation.
+  accounts for each reference.
 
 - Keep native collection rows and aliases in stable slots between
   compactions in delta and sampled traces. Events, hashes and saved
