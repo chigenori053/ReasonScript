@@ -444,6 +444,13 @@ def _eval_expr(node: dict[str, Any], env: dict[str, Any], ctx: _Context, call_de
             raise IntegratedRuntimeError("RT-CALL-005", f"{node['name']}() argument must be Int or Float")
         return float(argument) if node["name"] == "float" else int(argument)
     if op == "call_function":
+        if node.get("native_collection"):
+            operation = node["name"].removeprefix("__native.collections::")
+            if operation == "rows":
+                return list(_eval_expr(node["arguments"][0], env, ctx, call_depth))
+            if operation.startswith(("map.", "set.")):
+                args = [_eval_expr(arg, env, ctx, call_depth) for arg in node["arguments"]]
+                return _edit_collection(operation, args)
         return _call_function(node["name"], node["arguments"], env, ctx, call_depth)
     if op == "enum_value":
         return RuntimeEnumValue(node["enum_name"], node["variant_name"])
@@ -465,6 +472,25 @@ def _eval_expr(node: dict[str, Any], env: dict[str, Any], ctx: _Context, call_de
             )
         return None
     raise IRExecutionError("IR-EXEC-003", f"unknown expression op: {op}")
+
+
+def _edit_collection(operation: str, args: list[Any]) -> bool:
+    """Reference list implementation for differential tests."""
+    namespace, method = operation.split(".")
+    rows, key = args[:2]
+    is_map = namespace == "map"
+    position = next((i for i, row in enumerate(rows) if (row[0] if is_map else row) == key), None)
+    if method == "contains":
+        return position is not None
+    if method == "remove":
+        if position is None:
+            return False
+        rows.pop(position)
+        return True
+    if position is not None:
+        return False
+    rows.append([key, args[2]] if is_map else key)
+    return True
 
 
 def _call_function(

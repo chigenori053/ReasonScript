@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `map.insert`, `set.add`, and `remove` and `contains` for both types.
+  Mutations return whether the collection changed. Map and set loops
+  retain the entries present at loop start in insertion order.
+
 - Use insertion-ordered, hash-indexed maps and sets in the Rust VM for
   newly compiled programs. Preserve JSON layouts and legacy IR execution.
   Native operations consume instruction and managed memory budgets.

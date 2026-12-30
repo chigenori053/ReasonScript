@@ -220,16 +220,17 @@ impl<'a> Context<'_, 'a> {
         &self,
         expr: &Expr,
         names: &HashMap<&str, Type>,
-        bindings: &HashMap<&str, Type>,
+        scope: &control::Scope,
     ) -> Result<Typed, Diagnostic> {
         let optimize = self.templates.is_some();
-        let child = |e| self.expression(e, names, bindings);
+        let bindings = &scope.bindings;
+        let child = |e| self.expression(e, names, scope);
         match expr {
             Expr::Collection(t, items) => {
                 let values = items.iter().map(child).collect::<Result<Vec<_>, _>>()?;
                 collections::literal(*t, values, optimize, self)
             }
-            Expr::Struct(t, fields) => self.record(*t, fields, names, bindings),
+            Expr::Struct(t, fields) => self.record(*t, fields, names, scope),
             Expr::Member(base, field) => {
                 if let Expr::Atom(name) = base.as_ref() {
                     if let Some(variants) = self.enums.get(name.value) {
@@ -267,7 +268,17 @@ impl<'a> Context<'_, 'a> {
                 }
                 self.index(*op, collection, key)
             }
-            Expr::ArrayCall(t, args, span) => collections::array_call(
+            Expr::BuiltinCall(ns, t, args, span) if ns.value != "array" => {
+                let mutable = matches!(args.first(), Some(Expr::Atom(id)) if bindings.contains_key(id.value) && !scope.immutable.contains(id.value));
+                collections::operation(
+                    *ns,
+                    *t,
+                    args.iter().map(child).collect::<Result<_, _>>()?,
+                    mutable,
+                    (!self.file_mode).then_some(*span),
+                )
+            }
+            Expr::BuiltinCall(_, t, args, span) => collections::array_call(
                 *t,
                 args.iter().map(child).collect::<Result<_, _>>()?,
                 *span,

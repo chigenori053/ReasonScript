@@ -1090,3 +1090,94 @@ module Consumer {
     expected = CompilerFrontend.analyze(FrontendRequest(source)).diagnostics[0]
     error = invoke(compiler, "compile", source, success=False)
     assert (error["code"], error["message"]) == (expected.code, expected.message)
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("""let m: map<string, int> = map {
+}
+let alias = m
+let ok = map.insert(m, "a", 1)
+let duplicate = map.insert(alias, "a", 10)
+let absent = map.remove(alias, "b")
+map.insert(alias, "b", 2)
+let first = m["a"]
+let removed = map.remove(m, "a")
+let gone = map.contains(alias, "a")
+map.insert(m, "a", 3)
+result = (ok, duplicate, absent, first, removed, gone, alias, m.length)""",
+     [True, False, False, 1, True, False, [["b", 2], ["a", 3]], 2]),
+    ("""let s: set<int> = set {
+}
+let alias = s
+let ok = set.add(s, 1)
+let duplicate = set.add(alias, 1)
+set.add(s, 2)
+let removed = set.remove(alias, 1)
+let absent = set.remove(s, 1)
+set.add(s, 1)
+result = (ok, duplicate, removed, absent, set.contains(s, 2), alias)""",
+     [True, False, True, False, True, [2, 1]]),
+    ("""let m = map {
+1: 3
+2: 4
+}
+let s = set {
+1
+2
+}
+let total = 0
+for item in m {
+  map.remove(m, item.0)
+  map.insert(m, item.0 + 10, item.1)
+  total = total + item.1
+}
+for x in s {
+  set.remove(s, x)
+  set.add(s, x + 20)
+  total = total + x
+}
+result = (total, m, s)""", [10, [[11, 3], [12, 4]], [21, 22]]),
+    ("""let s = set {
+0.0
+}
+let skipped = false && set.remove(s, 0.0)
+let duplicate = set.add(s, -0.0)
+result = (skipped, duplicate, set.contains(s, -0.0))""", [False, False, True]),
+])
+def test_collection_operations(compiler, native_runtime_host, body, expected):
+    from frontend.computation_ir.interpreter import interpret_program
+
+    source = collection_source(body)
+    raw = lower_program(parse(source))
+    for mode, doc in [("lower", raw), ("compile", optimize_program(raw))]:
+        assert invoke(compiler, mode, source) == doc
+        assert not validate_program(doc)
+        assert interpret_program(doc).to_dict()["result"] == expected
+        result = run_ir(doc, binary=native_runtime_host, limits={"max_managed_bytes": 200000})
+        assert result.calculation_results == {"Answer": expected}, result.error_message
+
+
+@pytest.mark.parametrize("body", [
+    "let m = map {\n1: 2\n}\nmap.insert(m, 1)\nresult = m",
+    "let m = map {\n1: 2\n}\nmap.insert(m, 1, false)\nresult = m",
+    "let m = map {\n1: 2\n}\nresult = map.contains(m, false)",
+    "let s = set {\n1\n}\nresult = set.remove(s, false)",
+    "let s = set {\n1\n}\nresult = map.remove(s, 1)",
+    "let s = set {\n1\n}\nresult = set.unknown(s, 1)",
+    "let s = set {\n}\nresult = set.add(s, 1)",
+    "let x = [1]\nresult = set.contains(x, 1)",
+])
+def test_collection_operation_diagnostics(compiler, body):
+    source = collection_source(body)
+    expected = CompilerFrontend.analyze(FrontendRequest(source)).diagnostics[0]
+    for mode in ("lower", "compile"):
+        actual = invoke(compiler, mode, source, success=False)
+        assert (actual["code"], actual["message"]) == (expected.code, expected.message)
+
+
+def test_collection_parameter_is_read_only(compiler):
+    source = 'module Demo {\n pub fn Test(xs: set<int>) -> bool { return set.contains(xs, 1) }\n}\n'
+    assert invoke(compiler, "lower", source) == lower_program(parse(source))
+    invalid = source.replace("set.contains", "set.remove")
+    assert "CV5-9" in CompilerFrontend.analyze(FrontendRequest(invalid)).diagnostics[0].message
+    assert "CV5-9" in invoke(compiler, "compile", invalid, success=False)["message"]

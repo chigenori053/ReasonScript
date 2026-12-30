@@ -285,7 +285,7 @@ fn decode(
                 _ => return Err(error("invalid collection layout")),
             };
             let c = crate::collection::Collection::build(map, &items, || control.check())?;
-            return Ok(Value::Collection(Rc::new(c)));
+            return Ok(Value::Collection(Rc::new(RefCell::new(c))));
         }
         return Ok(Value::Array(Rc::new(RefCell::new(items))));
     }

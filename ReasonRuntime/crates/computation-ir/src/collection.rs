@@ -94,6 +94,35 @@ impl Collection {
         Ok(Self { map, rows, index })
     }
 
+    pub(crate) fn position(&self, key: &Value) -> Result<Option<usize>, RuntimeError> {
+        Ok(self.index.get(&Key::from_value(key)?).copied())
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        key: &Value,
+        value: Option<&Value>,
+    ) -> Result<Value, RuntimeError> {
+        let row = match value {
+            Some(v) => Value::MapEntry(Rc::new(RefCell::new(vec![key.clone(), v.clone()]))),
+            None => key.clone(),
+        };
+        self.index.insert(Key::from_value(key)?, self.rows.len());
+        self.rows.push(row.clone());
+        Ok(row)
+    }
+
+    // Keep iteration order. The caller charges for the shifted suffix before
+    // changing either representation so interruption cannot split the edit.
+    pub(crate) fn remove(&mut self, position: usize) -> Result<Value, RuntimeError> {
+        let row = self.rows.remove(position);
+        self.index.remove(&Self::key(self.map, &row)?);
+        for (i, item) in self.rows.iter().enumerate().skip(position) {
+            self.index.insert(Self::key(self.map, item)?, i);
+        }
+        Ok(row)
+    }
+
     pub(crate) fn pair(&self, key: &Value) -> Result<Value, RuntimeError> {
         if !self.map {
             return Err(invalid());

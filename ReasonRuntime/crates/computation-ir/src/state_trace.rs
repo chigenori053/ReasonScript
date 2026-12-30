@@ -263,9 +263,26 @@ impl TraceState {
                 return;
             }
         }
+        self.register_children(value, path, add);
+    }
+
+    pub(crate) fn collection_edit(&mut self, owner: &Value, after: bool) {
+        let paths = identity(owner)
+            .and_then(|id| self.aliases.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        for path in paths {
+            if after {
+                self.replace(&path, to_json(owner));
+            }
+            self.register_children(owner, &path, after);
+        }
+    }
+
+    fn register_children(&mut self, value: &Value, path: &Path, add: bool) {
         match value {
             Value::Collection(c) => {
-                for (index, item) in c.rows.iter().enumerate() {
+                for (index, item) in c.borrow().rows.iter().enumerate() {
                     let mut child = path.clone();
                     child.push(index.to_string());
                     self.register(item, &child, add);

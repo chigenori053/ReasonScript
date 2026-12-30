@@ -1005,9 +1005,13 @@ impl<'a> Vm<'a> {
                     })
                 },
             ),
-            Value::Collection(c) => {
-                serde_json::Value::Array(c.rows.iter().map(|v| self.transport_value(v)).collect())
-            }
+            Value::Collection(c) => serde_json::Value::Array(
+                c.borrow()
+                    .rows
+                    .iter()
+                    .map(|v| self.transport_value(v))
+                    .collect(),
+            ),
             Value::MapEntry(items) | Value::Array(items) => serde_json::Value::Array(
                 items
                     .borrow()
@@ -1869,19 +1873,89 @@ impl<'a> Vm<'a> {
             (Some(kind @ ("keys" | "items")), [value]) => {
                 let map = kind == "keys";
                 match value {
-                    Value::Collection(c) if c.map == map => return Ok(value.clone()),
+                    Value::Collection(c) if c.borrow().map == map => return Ok(value.clone()),
                     Value::Array(a) => {
                         let rows = a.borrow();
                         self.reserve_collection(map, rows.len())?;
                         return Collection::build(map, &rows, step)
-                            .map(|c| Value::Collection(Rc::new(c)));
+                            .map(|c| Value::Collection(Rc::new(RefCell::new(c))));
                     }
                     _ => {}
                 }
             }
-            (Some("pair"), [Value::Collection(c), key]) => return c.pair(key),
+            (Some("rows"), [Value::Collection(c)]) => {
+                let c = c.borrow();
+                self.reserve_edit(
+                    managed_memory::HEADER + managed_memory::SLOT * (c.rows.len() as u64 + 1),
+                )?;
+                let mut rows = Vec::with_capacity(c.rows.len());
+                for row in &c.rows {
+                    step()?;
+                    rows.push(row.clone());
+                }
+                return Ok(Value::Array(Rc::new(RefCell::new(rows))));
+            }
+            (Some(operation), [owner @ Value::Collection(c), key, rest @ ..])
+                if operation.contains('.') =>
+            {
+                let (namespace, action) = operation.split_once('.').unwrap();
+                let map = namespace == "map";
+                if c.borrow().map != map {
+                    return Err(RuntimeError::new(
+                        "RT-COLLECTION-002",
+                        "collection kind mismatch",
+                    ));
+                }
+                let position = c.borrow().position(key)?;
+                if action == "contains" {
+                    return Ok(Value::Bool(position.is_some()));
+                }
+                let add = action != "remove";
+                if add == position.is_some() {
+                    return Ok(Value::Bool(false));
+                }
+                if let Some(i) = position {
+                    for _ in i + 1..c.borrow().rows.len() {
+                        step()?;
+                    }
+                } else {
+                    if rest
+                        .first()
+                        .is_some_and(|value| managed_memory::references(value, owner))
+                    {
+                        return Err(RuntimeError::new(
+                            "RT-COLLECTION-002",
+                            "cyclic map insertion",
+                        ));
+                    }
+                    let pair = if map {
+                        managed_memory::HEADER + 2 * managed_memory::SLOT
+                    } else {
+                        0
+                    };
+                    self.reserve_edit(managed_memory::SLOT + Collection::index_bytes(1) + pair)?;
+                }
+                let trace = |after| {
+                    if !self.trace_suppressed.get() {
+                        for state in self.trace_states.borrow_mut().iter_mut().flatten() {
+                            state.collection_edit(owner, after);
+                        }
+                    }
+                };
+                trace(false);
+                let row = match position {
+                    Some(i) => c.borrow_mut().remove(i)?,
+                    None => c.borrow_mut().append(key, rest.first())?,
+                };
+                if let Some(ledger) = &self.budget.ledger {
+                    ledger.borrow_mut().collection_row(&row, add);
+                }
+                trace(true);
+                return Ok(Value::Bool(true));
+            }
+            (Some("pair"), [Value::Collection(c), key]) => return c.borrow().pair(key),
             (Some("same"), [Value::Collection(a), Value::Collection(b)]) => {
-                return a.same(b, step).map(Value::Bool)
+                return a.borrow().same(&b.borrow(), step).map(Value::Bool)
             }
             _ => {}
         }
@@ -2006,7 +2080,8 @@ fn tensor_trace_value(
             .tensor_info(id)
             .unwrap_or_else(|| serde_json::json!({"tensor_id": id.as_ref()})),
         Value::Collection(c) => serde_json::Value::Array(
-            c.rows
+            c.borrow()
+                .rows
                 .iter()
                 .map(|v| tensor_trace_value(v, store))
                 .collect(),
@@ -2034,7 +2109,7 @@ fn collect_tensor_ids(
         }
         Value::Collection(c) => {
             if visited_arrays.insert(Rc::as_ptr(c) as usize) {
-                for item in &c.rows {
+                for item in &c.borrow().rows {
                     collect_tensor_ids(item, roots, visited_arrays, visited_structs);
                 }
             }
@@ -2366,8 +2441,7 @@ fn index_value_lookup(collection: Value, index: Value) -> Result<Value, RuntimeE
             };
             usize::try_from(i)
                 .ok()
-                .and_then(|i| c.rows.get(i))
-                .cloned()
+                .and_then(|i| c.borrow().rows.get(i).cloned())
                 .ok_or_else(|| {
                     RuntimeError::new("RT-INDEX-002", format!("index out of range: {i}"))
                 })
@@ -2403,7 +2477,7 @@ fn member_lookup(owner: Value, member: &str) -> Result<Value, RuntimeError> {
                     format!("unknown field {member} on {}", struct_value.type_name),
                 )
             }),
-        Value::Collection(c) if member == "length" => Ok(Value::Int(c.rows.len() as i64)),
+        Value::Collection(c) if member == "length" => Ok(Value::Int(c.borrow().rows.len() as i64)),
         Value::MapEntry(items) | Value::Array(items) if member == "length" => {
             Ok(Value::Int(items.borrow().len() as i64))
         }
@@ -2453,6 +2527,36 @@ mod tests {
         }
     }
     use crate::ir::decode;
+
+    #[test]
+    fn failed_collection_edit_keeps_order_and_index() {
+        let program =
+            decode(r#"{"schema":"reason-computation-ir/0.2","calculations":[],"functions":[]}"#)
+                .unwrap();
+        let mut vm = Vm::new(&program);
+        let values: Vec<_> = (0..8).map(Value::Int).collect();
+        let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
+        let owner = Value::Collection(Rc::new(RefCell::new(set)));
+        vm.configure_instruction_budget(Some(3));
+        let remove = "__native.collections::set.remove";
+        let error = vm
+            .collection_call(remove, &[owner.clone(), Value::Int(1)])
+            .unwrap_err();
+        assert_eq!(error.code, "RT-BUDGET-001");
+        assert_eq!(to_json(&owner), serde_json::json!([0, 1, 2, 3, 4, 5, 6, 7]));
+        vm.configure_instruction_budget(None);
+        assert_eq!(
+            vm.collection_call(remove, &[owner.clone(), Value::Int(1)])
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            vm.collection_call(remove, &[owner.clone(), Value::Int(6)])
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(to_json(&owner), serde_json::json!([0, 2, 3, 4, 5, 7]));
+    }
 
     #[test]
     fn sampled_tail_and_semantic_events_hold_one_copy() {

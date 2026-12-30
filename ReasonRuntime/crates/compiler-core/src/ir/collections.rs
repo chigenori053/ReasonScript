@@ -215,7 +215,7 @@ impl Context<'_, '_> {
         t: Token,
         fields: &[(Token, Expr)],
         names: &HashMap<&str, Type>,
-        bindings: &HashMap<&str, Type>,
+        scope: &super::control::Scope,
     ) -> Result<Typed, Diagnostic> {
         let def = self
             .records
@@ -241,7 +241,7 @@ impl Context<'_, '_> {
         }
         let mut ir = json!({});
         for (name, expected) in &def.fields {
-            let item = self.expression(values.remove(name.value).unwrap(), names, bindings)?;
+            let item = self.expression(values.remove(name.value).unwrap(), names, scope)?;
             expected.require(&item.ty, t, "TYP-0001", "TYPE-V003 struct field mismatch")?;
             ir[name.value] = item.ir;
         }
@@ -455,4 +455,58 @@ pub(super) fn array_call(
         a.ty.clone()
     };
     Ok(Typed { ty, ir })
+}
+
+pub(super) fn operation(
+    ns: Token,
+    t: Token,
+    args: Vec<Typed>,
+    mutable: bool,
+    span: Option<(usize, usize)>,
+) -> Result<Typed, Diagnostic> {
+    let name = format!("{}.{}", ns.value, t.value);
+    let error = |msg: String| t.error("TYP-0001", msg);
+    let arity = match name.as_str() {
+        "map.insert" => 3,
+        "map.remove" | "map.contains" | "set.add" | "set.remove" | "set.contains" => 2,
+        _ => {
+            return Err(error(format!(
+                "COLL-001 unknown collection operation: {name}"
+            )))
+        }
+    };
+    if args.len() != arity {
+        return Err(error(format!("COLL-001 {name} argument count mismatch")));
+    }
+    let (key, value) = match (ns.value, &args[0].ty) {
+        ("map", Type::Map(k, v)) => (k.as_ref(), Some(v.as_ref())),
+        ("set", Type::Set(k)) => (k.as_ref(), None),
+        _ => {
+            return Err(error(format!(
+                "COLL-002 {name} requires a matching collection"
+            )))
+        }
+    };
+    if t.value != "contains" && !mutable {
+        return Err(error(format!("CV5-9 {name} requires a mutable binding")));
+    }
+    if matches!(key, Type::Unknown) || matches!(value, Some(Type::Unknown)) {
+        return Err(error(
+            "COLL-003 empty collection requires a type annotation".into(),
+        ));
+    }
+    key.require(
+        &args[1].ty,
+        t,
+        "TYP-0001",
+        &format!("COLL-003 {name} key or element mismatch"),
+    )?;
+    if let (Some(v), Some(arg)) = (value, args.get(2)) {
+        v.require(&arg.ty, t, "TYP-0001", "COLL-003 map.insert value mismatch")?;
+    }
+    let mut ir = json!({"op":"call_function","native_collection":true,"name":format!("__native.collections::{name}"),"arguments":args.into_iter().map(|a| a.ir).collect::<Vec<_>>()});
+    if let Some((line, column)) = span {
+        ir["source_span"] = json!({"line":line,"column":column});
+    }
+    Ok(Typed { ty: Type::Bool, ir })
 }

@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 #[path = "memory_ledger.rs"]
 mod ledger;
-pub(super) use ledger::transaction_bytes;
 pub(crate) use ledger::Shared;
+pub(super) use ledger::{references, transaction_bytes};
 pub(crate) const SLOT: u64 = 32;
-const HEADER: u64 = 24;
+pub(super) const HEADER: u64 = 24;
 
 pub(crate) fn encoded<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     let mut count = ByteCounter(0);
@@ -89,8 +89,10 @@ impl Storage {
             self.add(HEADER);
             match value {
                 Value::Collection(c) => {
-                    self.add(crate::collection::Collection::index_bytes(c.rows.len()));
-                    self.slots(&c.rows);
+                    self.add(crate::collection::Collection::index_bytes(
+                        c.borrow().rows.len(),
+                    ));
+                    self.slots(&c.borrow().rows);
                 }
                 Value::MapEntry(a) | Value::Array(a) => self.slots(&a.borrow()),
                 Value::ArrayBuilder(b) => {
@@ -130,19 +132,23 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn reserve_collection(&self, map: bool, n: usize) -> Result<(), RuntimeError> {
+    pub(super) fn reserve_edit(&self, extra: u64) -> Result<(), RuntimeError> {
         if let Some(limit) = self.budget.memory_limit {
-            let row = SLOT + if map { HEADER + 2 * SLOT } else { 0 };
-            let needed = (HEADER + SLOT)
-                .saturating_add(row.saturating_mul(n as u64))
-                .saturating_add(crate::collection::Collection::index_bytes(n));
-            let peak = self.live_bytes(None).saturating_add(needed);
+            let peak = self.live_bytes(None).saturating_add(extra);
             if peak > limit {
                 return Err(exceeded(limit));
             }
             self.budget.peak.set(peak.max(self.budget.peak.get()));
         }
         Ok(())
+    }
+
+    pub(super) fn reserve_collection(&self, map: bool, n: usize) -> Result<(), RuntimeError> {
+        let row = SLOT + if map { HEADER + 2 * SLOT } else { 0 };
+        let needed = (HEADER + SLOT)
+            .saturating_add(row.saturating_mul(n as u64))
+            .saturating_add(crate::collection::Collection::index_bytes(n));
+        self.reserve_edit(needed)
     }
 
     pub(super) fn prepare_tensor_budget(&self) {

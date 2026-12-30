@@ -132,3 +132,81 @@ def test_typed_input_budget_and_no_helper_frame():
     result = run_ir(ir, **opts, limits={"max_call_depth": 1, "max_managed_bytes": 100000})
     assert result.ok, result.error_message
     assert result.metadata["runtime_metrics"]["peak_call_frames"] == 1
+
+
+EDITS = """let m = map {
+"a": 1
+"b": 2
+"c": 3
+}
+let alias = m
+let s = set {
+1
+2
+3
+}
+let seen = 0
+for key in s {
+  set.remove(s, key)
+  set.add(s, key + 3)
+  seen = seen + key
+}
+map.remove(m, "a")
+alias["b"] = 20
+map.insert(alias, "a", 10)
+for row in m {
+  map.remove(alias, row.0)
+  map.insert(alias, row.0, row.1 + 1)
+}
+result = (seen, s, m, alias["b"])"""
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_structural_edits_resume_and_memory(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    ir = optimize_program(program(EDITS))
+
+    def execute(memory=2000000, checkpoint=None, steps=10000):
+        return run_ir(ir, cwd=tmp_path, trace_enabled=True, trace_config={"mode": mode},
+                      reason_units="rus_with_state", executable_reason_units="full",
+                      limits={"max_managed_bytes": memory, "max_vm_instructions": steps,
+                              "max_output_bytes": 2000000}, checkpoint=checkpoint)
+
+    whole = execute()
+    assert whole.calculation_results == {"Answer": [6, [4, 5, 6], [["b", 21], ["c", 4], ["a", 11]], 21]}, whole.error_message
+    peak = whole.metadata["runtime_metrics"]["peak_managed_bytes"]
+    used = whole.metadata["runtime_metrics"]["vm_instructions_charged"]
+    assert execute(peak).ok
+    assert execute(peak - 1).error_code == "RT-BUDGET-003"
+    assert execute(steps=used - 1).error_code == "RT-BUDGET-001"
+    first = execute(checkpoint={"output": "before", "after_steps": used // 3})
+    assert first.ok and "checkpoint" in first.metadata
+    second = execute(checkpoint={"resume": "before", "output": "during", "incremental": True,
+                                 "after_steps": used // 3})
+    assert second.metadata["checkpoint"]["generation"] == 1
+    final = execute(checkpoint={"resume": "during"})
+    assert final.ok, final.error_message
+    assert final.calculation_results == whole.calculation_results
+    assert final.metadata == whole.metadata
+
+
+def test_collection_edits_meter_shifted_suffix_and_release_storage(monkeypatch):
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    rows = "\n".join(str(i) for i in range(64))
+
+    def cost(expr):
+        return measured(program(f"let s = set {{\n{rows}\n}}\nresult = {expr}"))[1]
+
+    assert cost("set.contains(s, 0)") == cost("set.contains(s, 63)") == cost("set.contains(s, 99)")
+    assert cost("set.remove(s, 0)") - cost("set.remove(s, 63)") == 63
+    ir = program("""let m: map<int, int> = map {
+}
+let i = 0
+while i < 500 {
+  map.insert(m, i, i)
+  map.remove(m, i)
+  i = i + 1
+}
+result = m.length""")
+    result = run_ir(ir, limits={"max_managed_bytes": 4096})
+    assert result.calculation_results == {"Answer": 0}, result.error_message

@@ -862,7 +862,7 @@ def _calculation_expression_identifiers(expression: ExpressionNode | Any) -> set
             visit(item.expression)
             return
         if isinstance(item, MemberAccessNode):
-            if isinstance(item.object, IdentifierNode) and item.object.name in {"array", "tensor", "ruo", "optimizer", "relation", *FOUNDATION_NAMESPACES}:
+            if isinstance(item.object, IdentifierNode) and item.object.name in {"array", "map", "set", "tensor", "ruo", "optimizer", "relation", *FOUNDATION_NAMESPACES}:
                 return
             visit(item.object)
             return
@@ -1643,7 +1643,7 @@ def _validate_calculation_expression(
                 raise SurfaceValidationError(
                     "NAM-2004 ReasonScript does not support JavaScript runtime APIs such as Js.*. Use 'Console.log' or 'print' instead."
                 )
-            if isinstance(value.object, IdentifierNode) and value.object.name in {"array", "tensor", "ruo", "vision", "optimizer", "relation", "reasoning", "Console", *FOUNDATION_NAMESPACES}:
+            if isinstance(value.object, IdentifierNode) and value.object.name in {"array", "map", "set", "tensor", "ruo", "vision", "optimizer", "relation", "reasoning", "Console", *FOUNDATION_NAMESPACES}:
                 # ``tensor`` is a standard namespace, not a user module or a
                 # mutable value. Callable resolution happens on the enclosing
                 # CallExpressionNode.
@@ -1673,6 +1673,10 @@ def _validate_calculation_expression(
                 return
             visit(value.object)
         elif isinstance(value, CallExpressionNode):
+            if collection_operation(value) is not None:
+                for argument in value.arguments:
+                    visit(argument)
+                return
             if _array_call_name(value) is not None:
                 _validate_array_call(value)
                 for argument in value.arguments:
@@ -1869,6 +1873,38 @@ def _assert_call_name(value: CallExpressionNode, symbols: dict[str, Any]) -> str
     ):
         return callee.name
     return None
+
+
+def collection_operation(value: CallExpressionNode) -> str | None:
+    callee = value.callee
+    if (isinstance(callee, MemberAccessNode) and isinstance(callee.object, IdentifierNode)
+            and callee.object.name in {"map", "set"}):
+        return f"{callee.object.name}.{callee.member}"
+    return None
+
+
+def _collection_call_type(name, args, symbols, bindings):
+    if name not in {"map.insert", "map.remove", "map.contains", "set.add", "set.remove", "set.contains"}:
+        raise SurfaceValidationError(f"COLL-001 unknown collection operation: {name}")
+    if len(args) != (3 if name == "map.insert" else 2):
+        raise SurfaceValidationError(f"COLL-001 {name} argument count mismatch")
+    types = [_expression_type(arg, symbols, bindings) for arg in args]
+    owner = types[0]
+    is_map = name.startswith("map.")
+    if not isinstance(owner, MapTypeNode if is_map else SetTypeNode):
+        raise SurfaceValidationError(f"COLL-002 {name} requires a matching collection")
+    if not name.endswith(".contains"):
+        target = args[0]
+        binding = bindings.get(target.name) if isinstance(target, IdentifierNode) else None
+        if not isinstance(binding, _Binding) or not binding.mutable:
+            raise SurfaceValidationError(f"CV5-9 {name} requires a mutable binding")
+    key = owner.key_type if is_map else owner.element_type
+    if key is _UNKNOWN_TYPE or (is_map and owner.value_type is _UNKNOWN_TYPE):
+        raise SurfaceValidationError("COLL-003 empty collection requires a type annotation")
+    _require_type_equal(key, types[1], f"COLL-003 {name} key or element mismatch")
+    if name == "map.insert":
+        _require_type_equal(owner.value_type, types[2], "COLL-003 map.insert value mismatch")
+    return PrimitiveTypeNode(PrimitiveKind.BOOL)
 
 
 def _array_call_name(value: CallExpressionNode) -> str | None:
@@ -2276,6 +2312,9 @@ def _expression_type(
                 if event_type != PrimitiveTypeNode(PrimitiveKind.STRING):
                     raise SurfaceValidationError("REASON-EVENT-001 event type must be a string")
                 return PrimitiveTypeNode(PrimitiveKind.INT)
+            operation = collection_operation(value)
+            if operation:
+                return _collection_call_type(operation, value.arguments, symbols, bindings)
             if _array_call_name(value) == "builder":
                 _validate_array_call(value)
                 return _BuilderType()
@@ -2768,6 +2807,7 @@ def _require_iterable(
     bindings: dict[str, Any],
 ) -> Any:
     expression_type = _expression_type(expression.expression, symbols, bindings)
+    _record_collection(symbols, expression, expression_type)
     if isinstance(expression_type, (ArrayTypeNode, SetTypeNode)):
         return expression_type.element_type
     if isinstance(expression_type, MapTypeNode):
@@ -3653,7 +3693,10 @@ def _expression_value(value: Any) -> None:
         if not value.member.isdigit():
             _identifier(value.member, "EX-V005 MemberAccessNode.member")
     elif isinstance(value, CallExpressionNode):
-        _expression_value(value.callee)
+        if collection_operation(value) is None:
+            _expression_value(value.callee)
+        else:
+            _identifier(value.callee.member, "EX-V005 MemberAccessNode.member")
         for argument in value.arguments:
             _expression_value(argument)
     elif isinstance(value, StructLiteralNode):

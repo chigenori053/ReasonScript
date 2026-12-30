@@ -73,7 +73,7 @@ impl Encoder {
             Value::Optional(x) => {
                 Node::Optional(x.as_ref().map(|v| self.visit(v, depth + 1)).transpose()?)
             }
-            Value::Collection(c) => Node::Collection(c.map, children(&c.rows)?),
+            Value::Collection(c) => Node::Collection(c.borrow().map, children(&c.borrow().rows)?),
             Value::MapEntry(a) => Node::MapEntry(children(&a.borrow())?),
             Value::Array(a) => Node::Array(children(&a.borrow())?),
             Value::ArrayBuilder(a) => {
@@ -144,7 +144,7 @@ pub(super) fn decode(
                             err
                         }
                     })?;
-                Value::Collection(Rc::new(c))
+                Value::Collection(Rc::new(RefCell::new(c)))
             }
             Node::MapEntry(ids) => {
                 if ids.len() != 2 {

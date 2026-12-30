@@ -106,7 +106,9 @@ fn statements<'a>(
                 references(target, locals, names, refs)?;
                 references(value, locals, names, refs)?;
             }
-            Statement::Exit(_, value) => references(value, locals, names, refs)?,
+            Statement::Eval(value) | Statement::Exit(_, value) => {
+                references(value, locals, names, refs)?
+            }
             Statement::If(_, branches, otherwise) => {
                 for (condition, arm) in branches {
                     references(condition, locals, names, refs)?;
@@ -169,7 +171,9 @@ fn references(
             }
         }
         Expr::Atom(_) | Expr::Float(_) | Expr::String(_) => (),
-        Expr::Call(_, _, args, _) | Expr::Collection(_, args) | Expr::ArrayCall(_, args, _) => {
+        Expr::Call(_, _, args, _)
+        | Expr::Collection(_, args)
+        | Expr::BuiltinCall(_, _, args, _) => {
             for arg in args {
                 references(arg, locals, names, refs)?;
             }

@@ -221,13 +221,34 @@ impl Vm<'_> {
             Expr::CallFunction {
                 name,
                 arguments,
-                native_collection,
+                native_collection: true,
                 ..
-            } => self.validate_call(
-                name,
-                arguments,
-                if *native_collection { 0 } else { call_depth },
-            ),
+            } => {
+                let arity = match name.strip_prefix("__native.collections::") {
+                    Some("rows" | "keys" | "items") => 1,
+                    Some(
+                        "pair" | "same" | "map.remove" | "map.contains" | "set.add" | "set.remove"
+                        | "set.contains",
+                    ) => 2,
+                    Some("map.insert") => 3,
+                    _ => {
+                        return Err(RuntimeError::new(
+                            "RT-COLLECTION-002",
+                            "invalid native collection operation",
+                        ))
+                    }
+                };
+                if arguments.len() != arity {
+                    return Err(RuntimeError::new(
+                        "RT-CALL-002",
+                        "collection argument count mismatch",
+                    ));
+                }
+                Ok(())
+            }
+            Expr::CallFunction {
+                name, arguments, ..
+            } => self.validate_call(name, arguments, call_depth),
             Expr::RelationFilter { predicate, .. } => {
                 let mut pending = vec![predicate.as_ref()];
                 while let Some(node) = pending.pop() {

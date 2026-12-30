@@ -57,7 +57,10 @@ fn simplify(block: &mut Block) {
     let mut available = HashMap::<Value, (String, HashSet<String>)>::new();
     for inst in &mut block.instructions {
         if inst["op"] != "assign" {
-            if matches!(inst["op"].as_str(), Some("field_assign" | "index_assign")) {
+            if matches!(
+                inst["op"].as_str(),
+                Some("field_assign" | "index_assign" | "expr")
+            ) {
                 available.clear();
             }
             continue;

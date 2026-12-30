@@ -56,7 +56,7 @@ pub enum Value {
     Float(f64),
     String(Rc<str>),
     Array(Rc<RefCell<Vec<Value>>>),
-    Collection(Rc<crate::collection::Collection>),
+    Collection(Rc<RefCell<crate::collection::Collection>>),
     MapEntry(Rc<RefCell<Vec<Value>>>),
     ArrayBuilder(Rc<RefCell<ArrayBuilder>>),
     Struct(Rc<StructValue>),
@@ -94,7 +94,9 @@ impl Value {
     /// binding's contents.
     pub fn deep_clone(&self) -> Value {
         match self {
-            Value::Collection(c) => Value::Collection(Rc::new(c.deep_clone())),
+            Value::Collection(c) => {
+                Value::Collection(Rc::new(RefCell::new(c.borrow().deep_clone())))
+            }
             Value::MapEntry(items) => Value::MapEntry(Rc::new(RefCell::new(
                 items.borrow().iter().map(Value::deep_clone).collect(),
             ))),
@@ -128,7 +130,7 @@ impl Value {
             Value::Float(_) => "Float",
             Value::String(_) => "String",
             Value::Collection(c) => {
-                if c.map {
+                if c.borrow().map {
                     "Map"
                 } else {
                     "Set"
@@ -156,7 +158,9 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
-            (Value::Collection(a), Value::Collection(b)) => a.same(b, || Ok(())).unwrap_or(false),
+            (Value::Collection(a), Value::Collection(b)) => {
+                a.borrow().same(&b.borrow(), || Ok(())).unwrap_or(false)
+            }
             (Value::Array(a) | Value::MapEntry(a), Value::Array(b) | Value::MapEntry(b)) => {
                 *a.borrow() == *b.borrow()
             }
@@ -245,7 +249,9 @@ pub fn to_json(value: &Value) -> serde_json::Value {
         Value::Int(value) => serde_json::Value::from(*value),
         Value::Float(value) => serde_json::json!(value),
         Value::String(value) => serde_json::Value::String(value.to_string()),
-        Value::Collection(c) => serde_json::Value::Array(c.rows.iter().map(to_json).collect()),
+        Value::Collection(c) => {
+            serde_json::Value::Array(c.borrow().rows.iter().map(to_json).collect())
+        }
         Value::MapEntry(items) | Value::Array(items) => {
             serde_json::Value::Array(items.borrow().iter().map(to_json).collect())
         }

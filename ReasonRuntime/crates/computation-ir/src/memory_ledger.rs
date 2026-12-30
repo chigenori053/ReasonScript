@@ -111,7 +111,7 @@ impl Ledger {
             self.adjust(HEADER, add);
             if let Value::Collection(c) = &v {
                 self.adjust(
-                    crate::collection::Collection::index_bytes(c.rows.len()),
+                    crate::collection::Collection::index_bytes(c.borrow().rows.len()),
                     add,
                 );
             }
@@ -141,6 +141,13 @@ impl Ledger {
         self.adjust(SLOT, add);
         self.payload(v, add);
     }
+    pub(in crate::vm) fn collection_row(&mut self, row: &Value, add: bool) {
+        if !self.cyclic {
+            self.adjust(crate::collection::Collection::index_bytes(1), add);
+            self.slot(row, add);
+        }
+    }
+
     pub(in crate::vm) fn mutation(&mut self, owner: &Value, old: &Value, new: &Value) {
         // Only an installed back edge can make simple edge counts insufficient.
         // In that exceptional case use tracing for the rest of this invocation.
@@ -172,7 +179,7 @@ fn children(mut v: &Value, mut f: impl FnMut(&str, &Value)) {
     }
     match v {
         Value::Collection(c) => {
-            for child in &c.rows {
+            for child in &c.borrow().rows {
                 f("", child)
             }
         }
@@ -196,6 +203,10 @@ fn children(mut v: &Value, mut f: impl FnMut(&str, &Value)) {
         _ => unreachable!(),
     }
 }
+pub(in crate::vm) fn references(value: &Value, owner: &Value) -> bool {
+    reaches(value, container(owner).unwrap())
+}
+
 fn reaches(value: &Value, target: Id) -> bool {
     if container(value).is_none() {
         return false;

@@ -834,6 +834,38 @@ operation emits one `CANDIDATE_PRUNED` semantic event with the removed source
 indices and before/after counts. A filter that removes no rows emits no event.
 The fixed comparison functions remain available with their existing behavior.
 
+## Maps and sets
+
+Use a mutable `let` binding as the first argument of a modifying operation.
+Aliases share changes. For an empty literal, specify the collection type
+so the compiler can check the arguments. Membership tests also accept
+read-only values such as function parameters.
+
+| Operation | Returns true when |
+|---|---|
+| `map.insert(m, key, value)` | A new key was appended. An existing key keeps its value. |
+| `map.remove(m, key)` | The key existed and was removed. |
+| `map.contains(m, key)` | The key is present, regardless of its value. |
+| `set.add(s, item)` | A new element was appended. |
+| `set.remove(s, item)` | The element existed and was removed. |
+| `set.contains(s, item)` | The element is present. |
+
+A false result leaves the collection unchanged. Adding a removed entry
+again places it last. Use index assignment to replace an existing map value.
+
+```reasonscript
+let scores: map<string, int> = map {
+}
+let tags: set<string> = set {
+}
+map.insert(scores, "Ada", 91)
+set.add(tags, "review")
+if map.contains(scores, "Ada") {
+  scores["Ada"] = 95
+  set.remove(tags, "review")
+}
+```
+
 ## Array builders
 
 Use a transient builder for bulk construction:

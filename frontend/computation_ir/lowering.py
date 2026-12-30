@@ -666,7 +666,10 @@ def _lower_for(statement: ForStatementNode, builder: _BlockBuilder) -> None:
     declared_functions = builder.declared_functions
     values_local = f"__for_values_{builder.counter + 1}__"
     index_local = f"__for_index_{builder.counter + 1}__"
-    builder.emit({"op": "assign", "target": values_local, "expr": _lower_expression(statement.iterable, declared_functions)})
+    sequence = _lower_expression(statement.iterable, declared_functions)
+    if isinstance(declared_functions.collection_types.get(id(statement.iterable)), (MapTypeNode, SetTypeNode)):
+        sequence = declared_functions.call_helper("rows", sequence)
+    builder.emit({"op": "assign", "target": values_local, "expr": sequence})
     builder.emit({"op": "assign", "target": index_local, "expr": {"op": "const", "kind": "int", "value": 0}})
 
     cond_block = builder.new_block("for_cond")
@@ -888,6 +891,12 @@ def _lower_expression(value: Any, declared_functions: _Scope) -> dict[str, Any]:
 
 
 def _lower_call(value: CallExpressionNode, declared_functions: _Scope) -> dict[str, Any]:
+    from frontend.language_surface.validation import collection_operation
+    operation = collection_operation(value)
+    if operation:
+        return {"op": "call_function", "native_collection": True,
+                "name": f"__native.collections::{operation}",
+                "arguments": [_lower_expression(arg, declared_functions) for arg in value.arguments]}
     if (
         isinstance(value.callee, MemberAccessNode)
         and isinstance(value.callee.object, IdentifierNode)

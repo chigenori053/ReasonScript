@@ -403,7 +403,8 @@ def _inline_expr(expr: dict[str, Any], templates, resolver=lambda _name: None) -
         )
         for key, value in expr.items()
     }
-    if expr.get("op") != "call_function":
+    # The compatibility body of a native call may omit VM storage effects.
+    if expr.get("op") != "call_function" or expr.get("native_collection"):
         return expr
     name = expr.get("name")
     template = templates.get(name) or resolver(name)

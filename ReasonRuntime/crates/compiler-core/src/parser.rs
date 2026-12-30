@@ -75,6 +75,7 @@ pub(crate) enum Statement<'a> {
         annotation: Option<Type>,
         value: Expr<'a>,
     },
+    Eval(Expr<'a>),
     Update(Token<'a>, Expr<'a>, Expr<'a>),
     Exit(Token<'a>, Expr<'a>),
     If(
@@ -93,7 +94,7 @@ pub(crate) enum Expr<'a> {
     Collection(Token<'a>, Vec<Expr<'a>>),
     Struct(Token<'a>, Vec<(Token<'a>, Expr<'a>)>),
     Member(Box<Expr<'a>>, Token<'a>),
-    ArrayCall(Token<'a>, Vec<Expr<'a>>, (usize, usize)),
+    BuiltinCall(Token<'a>, Token<'a>, Vec<Expr<'a>>, (usize, usize)),
     Float(f64),
     String(&'a str),
     Call(Vec<Token<'a>>, Token<'a>, Vec<Expr<'a>>, (usize, usize)),
@@ -414,6 +415,16 @@ impl<'s> Parser<'_, 's> {
             }
             Statement::Exit(token, self.expression(1, &mut 64)?)
         } else {
+            if self.collection_call_start() {
+                let expr = self.expression(1, &mut 64)?;
+                if !matches!(expr, Expr::BuiltinCall(..)) {
+                    return Err(token.error(
+                        "PAR-0001",
+                        "ST-060 ExpressionStatementNode root must be CallExpressionNode",
+                    ));
+                }
+                return Ok(Statement::Eval(expr));
+            }
             let declare = self.eat("let");
             let name = self.name()?;
             if !declare && matches!(self.current().value, "[" | ".") {
@@ -541,8 +552,19 @@ impl<'s> Parser<'_, 's> {
         Ok(base)
     }
 
+    fn collection_call_start(&self) -> bool {
+        matches!(self.current().value, "map" | "set")
+            && self.tokens.get(self.at + 1).is_some_and(|t| t.value == ".")
+    }
+
     fn reference(&mut self, remaining: &mut usize) -> Result<Expr<'s>, Diagnostic> {
-        let first = self.namespace_name()?;
+        let first = if self.collection_call_start() {
+            let token = self.current();
+            self.at += 1;
+            token
+        } else {
+            self.namespace_name()?
+        };
         // A brace following a condition or iterable starts its block.
         if self.current().value == "{" {
             let mut look = self.tokens[self.at + 1..]
@@ -557,7 +579,7 @@ impl<'s> Parser<'_, 's> {
                 ));
             }
         }
-        let builtin = first.value == "array"
+        let builtin = matches!(first.value, "array" | "map" | "set")
             && self.tokens.get(self.at + 2).is_some_and(|t| t.value == "(")
             && self.eat(".");
         let mut module = Vec::new();
@@ -593,7 +615,7 @@ impl<'s> Parser<'_, 's> {
             }
         }
         if builtin {
-            Ok(Expr::ArrayCall(name, args, self.span))
+            Ok(Expr::BuiltinCall(first, name, args, self.span))
         } else {
             Ok(Expr::Call(module, name, args, self.span))
         }
@@ -656,6 +678,8 @@ impl<'s> Parser<'_, 's> {
                 }
             }
             Expr::Collection(token, elements)
+        } else if self.collection_call_start() {
+            self.reference(remaining)?
         } else if self.eat("map") || self.eat("set") {
             self.expect("{")?;
             self.end_line()?;

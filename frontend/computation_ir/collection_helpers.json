@@ -36,5 +36,8 @@
     {"id": "fn.__native.collections::same.next", "instructions": [{"expr": {"left": {"name": "i", "op": "local"}, "op": "binary", "operator": "Add", "right": {"kind": "int", "op": "const", "value": 1}}, "op": "assign", "target": "i"}], "terminator": {"kind": "jump", "target": "fn.__native.collections::same.outer"}},
     {"id": "fn.__native.collections::same.done", "instructions": [], "terminator": {"kind": "return", "value": {"kind": "bool", "op": "const", "value": true}}},
     {"id": "fn.__native.collections::same.fail", "instructions": [], "terminator": {"kind": "return", "value": {"kind": "bool", "op": "const", "value": false}}}
+  ]},
+  {"entry_block": "fn.__native.collections::rows.entry", "id": "fn.__native.collections::rows", "parameters": ["xs"], "blocks": [
+    {"id": "fn.__native.collections::rows.entry", "instructions": [], "terminator": {"kind": "return", "value": {"op": "local", "name": "xs"}}}
   ]}
 ]

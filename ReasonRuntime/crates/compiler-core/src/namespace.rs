@@ -289,7 +289,7 @@ impl<'n> Scope<'n> {
                     return Err(t.error("NATIVE-UNSUPPORTED", "expected a calculation reference"));
                 }
             }
-            Expr::Collection(_, args) | Expr::ArrayCall(_, args, _) => {
+            Expr::Collection(_, args) | Expr::BuiltinCall(_, _, args, _) => {
                 for arg in args {
                     self.expression(arg)?;
                 }
@@ -335,9 +335,9 @@ impl<'n> Scope<'n> {
     {
         for stmt in body {
             match stmt {
-                Statement::Assign { value, .. } | Statement::Exit(_, value) => {
-                    self.expression(value)?
-                }
+                Statement::Assign { value, .. }
+                | Statement::Eval(value)
+                | Statement::Exit(_, value) => self.expression(value)?,
                 Statement::Update(_, target, value) => {
                     self.expression(target)?;
                     self.expression(value)?;

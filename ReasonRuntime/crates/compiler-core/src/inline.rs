@@ -21,7 +21,7 @@ fn callees<'a>(expr: &Expr<'a>, names: &mut HashSet<&'a str>) {
                 callees(arg, names);
             }
         }
-        Expr::ArrayCall(..) => {
+        Expr::BuiltinCall(..) => {
             names.insert("array.builtin");
         }
         Expr::Struct(_, fields) => {
@@ -139,9 +139,12 @@ impl<'a> Templates<'a> {
                     .map(|(name, value)| Ok((*name, child(value)?)))
                     .collect::<Result<_, Diagnostic>>()?,
             ),
-            Expr::ArrayCall(t, args, span) => {
-                Expr::ArrayCall(*t, args.iter().map(child).collect::<Result<_, _>>()?, *span)
-            }
+            Expr::BuiltinCall(ns, t, args, span) => Expr::BuiltinCall(
+                *ns,
+                *t,
+                args.iter().map(child).collect::<Result<_, _>>()?,
+                *span,
+            ),
             Expr::Float(v) => Expr::Float(*v),
             Expr::String(v) => Expr::String(v),
             Expr::Unary(op, e) => Expr::Unary(*op, Box::new(child(e)?)),

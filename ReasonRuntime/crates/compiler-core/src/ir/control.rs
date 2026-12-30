@@ -17,9 +17,9 @@ struct Block {
 }
 
 #[derive(Default, Clone)]
-struct Scope<'a> {
-    bindings: HashMap<&'a str, Type>,
-    immutable: HashSet<&'a str>,
+pub(super) struct Scope<'a> {
+    pub(super) bindings: HashMap<&'a str, Type>,
+    pub(super) immutable: HashSet<&'a str>,
 }
 
 struct Targets {
@@ -145,8 +145,7 @@ impl<'a> Builder<'_, '_, 'a> {
         } else {
             expr
         };
-        self.ctx
-            .expression(expr, self.calculations, &scope.bindings)
+        self.ctx.expression(expr, self.calculations, scope)
     }
     fn condition(&self, at: Token, test: &Expr<'a>, scope: &Scope) -> Result<Value, Diagnostic> {
         let value = self.evaluate(test, scope)?;
@@ -246,6 +245,10 @@ impl<'a> Builder<'_, '_, 'a> {
                     annotation,
                     value,
                 } => self.binding(&mut scope, *name, *declare, annotation.clone(), value)?,
+                Statement::Eval(expr) => {
+                    let eval = self.evaluate(expr, &scope)?;
+                    self.emit(json!({"op":"expr","expr":eval.ir}));
+                }
                 Statement::Update(name, target, value) => {
                     let field = matches!(target, Expr::Member(..));
                     let (code, kind) = if field {
@@ -336,9 +339,7 @@ impl<'a> Builder<'_, '_, 'a> {
                     returns = true;
                 }
                 Statement::Match(at, subject, arms) => {
-                    let value = self
-                        .ctx
-                        .expression(subject, self.calculations, &scope.bindings)?;
+                    let value = self.ctx.expression(subject, self.calculations, &scope)?;
                     let checked = self.ctx.checked_arms(*at, &value.ty, arms, &scope)?;
                     let entry = self.current;
                     let merge = self.block("match_merge");
@@ -348,7 +349,7 @@ impl<'a> Builder<'_, '_, 'a> {
                         let guard = if let Some(test) = &arm.guard {
                             let g = self
                                 .ctx
-                                .expression(test, self.calculations, &inner.bindings)
+                                .expression(test, self.calculations, &inner)
                                 .map_err(|mut e| {
                                     e.message = e.message.replace("CAL-020", "PG-003");
                                     e
@@ -472,6 +473,13 @@ impl<'a> Builder<'_, '_, 'a> {
                     ));
                 }
                 let array = self.evaluate(expr, &scope)?;
+                let iterable = if array.ty.unique().is_some() {
+                    self.ctx
+                        .helpers
+                        .call(super::helpers::Helper::Rows, vec![array.ir])
+                } else {
+                    array.ir
+                };
                 let element = match array.ty {
                     Type::Array(t) | Type::Set(t) => (*t).clone(),
                     Type::Map(k, v) => Type::Tuple(vec![(*k).clone(), (*v).clone()].into()),
@@ -483,7 +491,7 @@ impl<'a> Builder<'_, '_, 'a> {
                 let suffix = self.blocks.len() + 1;
                 let values = format!("__for_values_{suffix}__");
                 let index = format!("__for_index_{suffix}__");
-                self.assign(&values, array.ir);
+                self.assign(&values, iterable);
                 self.assign(&index, Typed::int(0).ir);
                 let collection = json!({"op":"local","name":values});
                 let pos = json!({"op":"local","name":index});

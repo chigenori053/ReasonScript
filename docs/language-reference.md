@@ -150,6 +150,9 @@ let scores: map<string, int> = map {
 
 Use `scores["Ada"]` to read a map value and `scores["Ada"] = 95` to update
 an existing key. An absent key raises `RT-INDEX-002` on either operation.
+To add a new key, call `map.insert(scores, "Kai", 87)`. Use
+`map.contains(scores, "Kai")` before a lookup when the key might be absent.
+The [map and set operations](standard-library.md#maps-and-sets) return Bool.
 Keys and set elements must be homogeneous primitives or enum variants.
 A duplicate literal is a type error. Duplicates discovered during execution
 raise `RT-COLLECTION-001`, including after constant folding.
@@ -160,18 +163,28 @@ Array indices may be computed at runtime. Sets have no index operation.
 
 Arrays, sets, maps and tuples expose `.length`. Iteration visits arrays and
 sets in element order and maps in insertion order, yielding a key/value tuple
-per entry. Comparing two maps or two sets with `==` or `!=` ignores insertion
+per entry. A map or set loop takes a shallow snapshot at entry. Later
+additions are excluded and removed elements remain in that traversal.
+Replacing an existing map value is visible through the shared entry.
+Comparing two maps or two sets with `==` or `!=` ignores insertion
 order. Tuple comparisons preserve position.
 
 Recompile existing programs to enable native storage. The Rust VM keeps
 entries in insertion order and uses a hash index for lookup. With fixed-size
-keys and values, lookup and replacement take expected O(1) time. Construction,
+keys and values, lookup, membership tests and replacement take expected O(1)
+time. Adding an entry takes amortized expected O(1) time. Removal shifts
+the following entries to preserve order and takes O(n) time on average.
+Recording changes in a state trace can also visit the whole collection.
+Construction,
 duplicate checking and unordered equality take expected O(n) time. Hashing
 strings and comparing composite values also depend on their size. Positive
 and negative floating-point zero identify the same key.
 
 The VM charges one instruction per native collection operation and one per
-entry visited during construction or unordered comparison. It checks
+entry visited during construction, iteration snapshotting or unordered
+comparison. Removal charges for each shifted entry before editing the
+collection. A loop snapshot costs one array header and one slot per row.
+The VM checks
 cancellation and deadlines at each charge. Indexing typed inputs also costs
 one instruction per entry. Checkpoints preserve ordered entries and aliases.
 Resume rebuilds the index without repeating execution charges. Older IR

@@ -9,6 +9,7 @@ pub(super) enum Helper {
     UniqueKeys,
     UniqueItems,
     SameItems,
+    Rows,
 }
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ impl Helper {
     fn name(self) -> &'static str {
         // The extra namespace component cannot collide with a source identifier.
         match self {
+            Self::Rows => "__native.collections::rows",
             Self::Pair => "__native.collections::pair",
             Self::UniqueKeys => "__native.collections::keys",
             Self::UniqueItems => "__native.collections::items",
