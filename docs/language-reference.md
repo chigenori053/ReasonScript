@@ -175,8 +175,8 @@ keys and values, lookup, membership tests and replacement take expected O(1)
 time. With unshared storage, adding and removing entries take amortized
 expected O(1) time. Removal releases the entry and leaves its slot vacant.
 When at least half the slots are vacant, the VM compacts the rows in
-insertion order and updates the index in O(n) time. Recording changes in
-a state trace can also visit the whole collection. Construction, duplicate
+insertion order and updates the index in O(n) time. Delta tracing also
+updates positional hashes for rows after a removal. Construction, duplicate
 checking and unordered equality take expected O(n) time. Hashing
 strings and comparing composite values also depend on their size. Positive
 and negative floating-point zero identify the same key.
@@ -502,6 +502,15 @@ incremental state hashes; checkpoints periodically retain a full visible state.
 Changes between loops and after the final loop are included in the journal.
 `reason run --trace=full` selects the earlier loop-snapshot format. Semantic
 reasoning steps are measured separately from loop iterations.
+
+In delta and sampled modes, a successful native map or set insertion or
+removal records edits to the affected row at each visible alias. A failed
+membership change produces no collection edits. Appending or removing the
+last row avoids hashing other rows. After a middle removal, the VM updates
+hashes and alias paths for the shifted suffix. With vacancies, locating the
+visible index can also visit vacant slots after the removed row. Repeated
+front removals can still require quadratic hashing. Initial bindings,
+periodic checkpoints and full snapshots can visit the entire collection.
 
 RU is a minimal Reason Unit, RUS a non-spatial Reason Unit Structure, and RUO
 a three-dimensional Reason Unit Object. RUS and RUO are different structure

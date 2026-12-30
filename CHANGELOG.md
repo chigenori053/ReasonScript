@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Record native map and set structural edits by row in delta and sampled
+  state traces. Removing a row now emits ordered removals instead of
+  replacements for shifted rows. Replay and positional hashes are preserved.
+  Event sizes and trace budget cutoffs can change.
+
 - Build native maps and sets directly from literal operands and typed inputs.
   Dense loop snapshots share rows until a structural edit. Removal now
   compacts storage periodically. Instruction and managed memory charges

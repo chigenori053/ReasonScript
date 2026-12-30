@@ -279,3 +279,30 @@ result = (total, xs, {kind}.contains(alias, 4))""")
         parent = config["output"]
     assert parent and result.calculation_results == whole.calculation_results
     assert result.metadata == whole.metadata
+
+
+@pytest.mark.parametrize("mode", ["delta", "sampled", "full", "off"])
+def test_collection_trace_storage_and_admission(mode, tmp_path):
+    from frontend.computation_ir.rust_bridge import restore_trace_file
+
+    ir = program(EDITS)
+
+    def execute(**config):
+        return run_ir(ir, cwd=tmp_path, trace_enabled=True, filesystem_write=True,
+                      trace_config={"mode": mode, "checkpoint_interval": 0, **config})
+
+    inline = execute()
+    assert inline.ok, inline.error_message
+    assert inline.calculation_results["Answer"] == [6, [4, 5, 6], [["b", 21], ["c", 4], ["a", 11]], 21]
+    if mode == "off":
+        assert not inline.metadata["loop_trace"]
+        return
+    saved = execute(output="edits.jsonl", format="compact")
+    assert saved.ok, saved.error_message
+    restored = restore_trace_file(tmp_path / "edits.jsonl", saved.metadata)
+    assert restored["loop_trace"] == inline.metadata["loop_trace"]
+    size = inline.metadata["runtime_metrics"]["trace_bytes"]
+    assert execute(max_bytes=size).metadata["loop_trace"] == restored["loop_trace"]
+    limited = execute(max_bytes=size - 1)
+    assert limited.ok and limited.calculation_results == inline.calculation_results
+    assert [d["code"] for d in limited.metadata["trace_diagnostics"]] == ["TRACE-BUDGET-001"]

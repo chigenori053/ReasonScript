@@ -461,3 +461,68 @@ def test_removed_structure_modes_are_rejected(mode):
     outcome = run_ir(ir, binary=HOST, reason_units=mode)
     assert not outcome.ok
     assert "reason_units must be off, ru, rus, or rus_with_state" in outcome.error_message
+
+
+@pytest.mark.parametrize("kind,baseline", [("map", 2048), ("set", 1024)])
+def test_native_removal_records_only_the_removed_row(kind, baseline):
+    rows = "\n".join(f"{i}: {i}" if kind == "map" else str(i) for i in range(1024))
+    outcome = execute(f"""
+        let xs = {kind} {{
+          {rows}
+        }}
+        let i = 0
+        while i < 4 {{
+            {kind}.remove(xs, i)
+            {kind}.remove(xs, i)
+            i = i + 1
+        }}
+        result = xs.length
+    """, checkpoint_interval=0)
+    events = outcome.metadata["loop_trace"]
+    state, = verify_trace(events).values()
+    assert len(state["xs"]) == 1020
+    expected = ["/xs/0/1", "/xs/0/0", "/xs/0"] if kind == "map" else ["/xs/0"]
+    for event in events[:4]:
+        changes = event["changes"]
+        assert len(changes) * 100 <= baseline
+        assert [c["path"] for c in changes] == expected + ["/i"]
+        assert all(c["operation"] == "remove" for c in changes[:-1])
+
+
+def test_nested_collection_delta_in_suspended_caller(monkeypatch):
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    outcome = execute("""
+        let shared = set {
+            0
+        }
+        let xs = map {
+            0: shared
+            1: shared
+            2: shared
+            3: shared
+            4: shared
+            5: shared
+        }
+        let alias = xs
+        let i = 0
+        while i < 3 {
+            Edit(alias, i)
+            i = i + 1
+        }
+        map.insert(xs, 1, shared)
+        set.remove(shared, 0)
+        result = xs
+    """, checkpoint_interval=2, declarations="""
+        fn Edit(m: map<int, set<int>>, i: int) -> int {
+            let local = m
+            map.remove(local, i + 1)
+            let inner = m[0]
+            set.add(inner, i + 1)
+            return m.length
+        }
+    """)
+    expected = [[i, [1, 2, 3]] for i in [0, 4, 5, 1]]
+    assert outcome.calculation_results == {"Answer": expected}
+    state, = verify_trace(outcome.metadata["loop_trace"]).values()
+    assert state["xs"] == state["alias"] == expected
+    assert state["shared"] == [1, 2, 3]

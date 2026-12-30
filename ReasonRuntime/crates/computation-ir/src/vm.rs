@@ -1954,24 +1954,31 @@ impl<'a> Vm<'a> {
                 if extra != 0 {
                     self.reserve_edit(extra)?;
                 }
-                let trace = |after| {
-                    if !self.trace_suppressed.get() {
-                        for state in self.trace_states.borrow_mut().iter_mut().flatten() {
-                            state.collection_edit(owner, after);
-                        }
-                    }
-                };
-                trace(false);
+                let tracing = !self.trace_suppressed.get();
                 let row = match position {
-                    Some(i) => c.borrow_mut().remove(i)?,
-                    None => c.borrow_mut().append(key, rest.first())?,
+                    Some(i) => {
+                        if tracing {
+                            for state in self.trace_states.borrow_mut().iter_mut().flatten() {
+                                state.collection_remove(owner, i, &self.budget.control)?;
+                            }
+                        }
+                        c.borrow_mut().remove(i)?
+                    }
+                    None => {
+                        let row = c.borrow_mut().append(key, rest.first())?;
+                        if tracing {
+                            for state in self.trace_states.borrow_mut().iter_mut().flatten() {
+                                state.collection_append(owner, &row);
+                            }
+                        }
+                        row
+                    }
                 };
                 if let Some(ledger) = &self.budget.ledger {
                     ledger
                         .borrow_mut()
                         .collection_row(&row, add, before, &c.borrow().rows, shared);
                 }
-                trace(true);
                 return Ok(Value::Bool(true));
             }
             (Some("pair"), [Value::Collection(c), key]) => return c.borrow().pair(key),
@@ -2598,6 +2605,38 @@ mod tests {
             assert_eq!(rows[i as usize], Some(Value::Int(i)));
         }
         assert_eq!(c.borrow().rows.capacity(), 0);
+    }
+
+    #[test]
+    fn trace_suffix_checks_cancellation_and_deadline_before_removal() {
+        let values: Vec<_> = (0..8).map(Value::Int).collect();
+        let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
+        let owner = Value::Collection(Rc::new(RefCell::new(set)));
+        let mut state = TraceState::new([("s", &owner)]);
+        let original = state.hash();
+        let mut control = ExecutionControl::default();
+        let token = CancellationToken::default();
+        token.cancel();
+        control.token = Some(token);
+        assert_eq!(
+            state
+                .collection_remove(&owner, 0, &control)
+                .unwrap_err()
+                .code,
+            "RT-CANCEL-001"
+        );
+        control.token = None;
+        control.started.set(Some(Instant::now()));
+        control.timeout = Some(Duration::ZERO);
+        assert_eq!(
+            state
+                .collection_remove(&owner, 0, &control)
+                .unwrap_err()
+                .code,
+            "RT-DEADLINE-001"
+        );
+        assert_eq!(state.hash(), original);
+        assert_eq!(state.checkpoint()["s"], to_json(&owner));
     }
 
     #[test]

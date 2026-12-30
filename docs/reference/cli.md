@@ -194,8 +194,13 @@ The default checkpoint interval is 1,000 events, and the first event in each
 function frame includes a checkpoint. An interval of `0` disables subsequent
 periodic checkpoints. Checkpoints represent the resulting visible state of the
 event. Delta paths are JSON Pointers and changes use ordered `add`, `remove`, or
-`replace` operations; container creation/removal uses empty containers followed
-by child edits. A `state_finalize` event flushes writes after the last loop.
+`replace` operations. Add an empty container before its children. Remove its
+children before removing the empty container. Apply array edits in order
+using dense indices. Removing the first map entry emits removals at
+`/m/0/1`, `/m/0/0`, then
+`/m/0`. The last removal shifts later entries automatically. A set removal
+at `/s/0` needs one edit. Internal vacant slots never appear in paths.
+A `state_finalize` event flushes writes after the last loop.
 `frame_id` identifies each function frame, and `parent_event_id` connects its
 previous recorded event. Hashes describe visible serialized values, including
 opaque handle representations, rather than opaque Tensor/builder payloads.

@@ -8,7 +8,7 @@ use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
 
 use crate::value::{to_json, Value};
-use crate::vm::{managed_memory::encoded, RuntimeError};
+use crate::vm::{managed_memory::encoded, ExecutionControl, RuntimeError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceMode {
@@ -266,17 +266,116 @@ impl TraceState {
         self.register_children(value, path, add);
     }
 
-    pub(crate) fn collection_edit(&mut self, owner: &Value, after: bool) {
-        let paths = identity(owner)
+    pub(crate) fn collection_append(&mut self, owner: &Value, row: &Value) {
+        let Some(paths) = identity(owner)
             .and_then(|id| self.aliases.get(&id))
             .cloned()
-            .unwrap_or_default();
+        else {
+            return;
+        };
         for path in paths {
-            if after {
-                self.replace(&path, to_json(owner));
-            }
-            self.register_children(owner, &path, after);
+            let index = self.trace_rows(&path).len();
+            let child = row_path(&path, index);
+            self.register(row, &child, true);
+            let value = to_json(row);
+            let mut delta = length_delta(&path, index, index + 1);
+            hash_tree(&child, &value, &mut delta);
+            xor(&mut self.digest, &delta);
+            self.record_row(&child, &value, true, index > 0);
+            self.trace_rows(&path).push(value);
         }
+    }
+
+    // Run after budget admission, while the physical slot still exists.
+    // The trace uses dense ordinals even when the VM holds vacant slots.
+    pub(crate) fn collection_remove(
+        &mut self,
+        owner: &Value,
+        slot: usize,
+        control: &ExecutionControl,
+    ) -> Result<(), RuntimeError> {
+        let Some(paths) = identity(owner)
+            .and_then(|id| self.aliases.get(&id))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Value::Collection(c) = owner else {
+            unreachable!()
+        };
+        let c = c.borrow();
+        let suffix = &c.rows[slot + 1..];
+        let len = c.len();
+        let mut index = len - 1;
+        if len == c.rows.len() {
+            index = slot;
+        } else {
+            for item in suffix {
+                control.check()?;
+                index -= usize::from(item.is_some());
+            }
+        }
+        for path in paths {
+            let child = row_path(&path, index);
+            let mut delta = length_delta(&path, len, len - 1);
+            let rows = self.trace_rows(&path);
+            debug_assert_eq!(rows.len(), len);
+            hash_tree(&child, &rows[index], &mut delta);
+            // Positional hashes change for shifted rows, but replay needs
+            // just one logical deletion. Never walk the unchanged prefix.
+            for (i, row) in rows.iter().enumerate().skip(index + 1) {
+                control.check()?;
+                hash_tree(&row_path(&path, i), row, &mut delta);
+                hash_tree(&row_path(&path, i - 1), row, &mut delta);
+            }
+            let old = rows.remove(index);
+            xor(&mut self.digest, &delta);
+            self.record_row(&child, &old, false, len > 1);
+            if c.map {
+                self.register(c.rows[slot].as_ref().unwrap(), &child, false);
+                // Move left to right so repeated references cannot overwrite
+                // a still-live alias. Set keys have no mutable descendants.
+                for (offset, row) in suffix.iter().flatten().enumerate() {
+                    control.check()?;
+                    self.register(row, &row_path(&path, index + offset + 1), false);
+                    self.register(row, &row_path(&path, index + offset), true);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn trace_rows(&mut self, path: &Path) -> &mut Vec<Json> {
+        self.state
+            .get_mut(&path[0])
+            .unwrap()
+            .pointer_mut(&pointer(&path[1..]))
+            .and_then(Json::as_array_mut)
+            .expect("registered collection path")
+    }
+
+    fn record_row(&mut self, child: &Path, row: &Json, add: bool, comma: bool) {
+        let start = self.changes.len();
+        if self.previous_hash.is_some() {
+            diff(
+                (!add).then_some(row),
+                add.then_some(row),
+                child,
+                &mut self.changes,
+            );
+        }
+        if let Some((state, changes)) = self.charges.get() {
+            let bytes = encoded(row) + u64::from(comma);
+            let state = if add { state + bytes } else { state - bytes };
+            self.update_charges(state, changes, start);
+        }
+    }
+
+    fn update_charges(&self, state: u64, mut changes: u64, start: usize) {
+        for (i, change) in self.changes.iter().enumerate().skip(start) {
+            changes += encoded(change) + u64::from(i > 0);
+        }
+        self.charges.set(Some((state, changes)));
     }
 
     fn register_children(&mut self, value: &Value, path: &Path, add: bool) {
@@ -341,19 +440,30 @@ impl TraceState {
         if self.previous_hash.is_some() {
             diff(old.as_ref(), Some(current), path, &mut self.changes);
         }
-        if let Some((mut state, mut changes)) = self.charges.get() {
+        if let Some((mut state, changes)) = self.charges.get() {
             state += encoded(current);
             if let Some(old) = old.as_ref() {
                 state -= encoded(old);
             } else {
                 state += encoded(&path[0]) + 1 + u64::from(self.state.len() > 1);
             }
-            for (i, change) in self.changes.iter().enumerate().skip(start) {
-                changes += encoded(change) + u64::from(i > 0);
-            }
-            self.charges.set(Some((state, changes)));
+            self.update_charges(state, changes, start);
         }
     }
+}
+
+fn row_path(path: &[String], index: usize) -> Path {
+    let mut child = path.to_vec();
+    child.push(index.to_string());
+    child
+}
+
+fn length_delta(path: &[String], before: usize, after: usize) -> [u8; 32] {
+    let mut delta = [0; 32];
+    for len in [before, after] {
+        hash_leaf(path, &json!({"array_length": len}), &mut delta);
+    }
+    delta
 }
 
 fn xor(target: &mut [u8; 32], value: &[u8; 32]) {
@@ -362,21 +472,23 @@ fn xor(target: &mut [u8; 32], value: &[u8; 32]) {
     }
 }
 
-fn hash_tree(path: &[String], value: &Json, result: &mut [u8; 32]) {
-    // Stream the leaf encoding straight into the hasher; the bytes match
-    // serializing `(path, marker)` to a buffer first.
+#[cfg(test)]
+thread_local! {
+    static HASHED_LEAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn hash_leaf(path: &[String], marker: &Json, result: &mut [u8; 32]) {
+    #[cfg(test)]
+    HASHED_LEAVES.with(|n| n.set(n.get() + 1));
     let mut hasher = Sha256::new();
-    match value {
-        Json::Array(items) => {
-            serde_json::to_writer(&mut hasher, &(path, json!({"array_length": items.len()})))
-        }
-        Json::Object(_) => serde_json::to_writer(&mut hasher, &(path, json!({"object": true}))),
-        scalar => serde_json::to_writer(&mut hasher, &(path, scalar)),
-    }
-    .expect("JSON state leaf");
+    serde_json::to_writer(&mut hasher, &(path, marker)).expect("JSON state leaf");
     xor(result, &hasher.finalize().into());
+}
+
+fn hash_tree(path: &[String], value: &Json, result: &mut [u8; 32]) {
     match value {
         Json::Array(items) => {
+            hash_leaf(path, &json!({"array_length": items.len()}), result);
             for (index, item) in items.iter().enumerate() {
                 let mut child = path.to_vec();
                 child.push(index.to_string());
@@ -384,13 +496,14 @@ fn hash_tree(path: &[String], value: &Json, result: &mut [u8; 32]) {
             }
         }
         Json::Object(fields) => {
+            hash_leaf(path, &json!({"object": true}), result);
             for (name, item) in fields {
                 let mut child = path.to_vec();
                 child.push(name.clone());
                 hash_tree(&child, item, result);
             }
         }
-        _ => {}
+        scalar => hash_leaf(path, scalar, result),
     }
 }
 
@@ -482,6 +595,56 @@ fn children(value: &Json, path: &[String], changes: &mut Vec<Json>, add: bool) {
             diff(None, Some(value), &child, changes);
         } else {
             diff(Some(value), None, &child, changes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collection::Collection;
+    use std::cell::RefCell;
+
+    #[test]
+    fn tail_edits_only_visit_the_new_row_and_length_markers() {
+        for map in [false, true] {
+            for n in [1, 1024] {
+                let mut c = Collection::build(map, &[], || Ok(())).unwrap();
+                for i in 0..n {
+                    c.append(&Value::Int(i), map.then_some(&Value::Int(0)))
+                        .unwrap();
+                }
+                let c = Rc::new(RefCell::new(c));
+                let owner = Value::Collection(c.clone());
+                let mut state = TraceState::new([("xs", &owner)]);
+                let original = state.hash();
+                state.begin("loop", 1);
+                state.managed_bytes();
+                // Any attempt to serialize or re-register the first pair will fail.
+                let first = c.borrow().rows[0].clone().unwrap();
+                let guard = match &first {
+                    Value::MapEntry(pair) => Some(pair.borrow_mut()),
+                    _ => None,
+                };
+                HASHED_LEAVES.with(|count| count.set(0));
+                let row = c
+                    .borrow_mut()
+                    .append(&Value::Int(n), map.then_some(&Value::Int(1)))
+                    .unwrap();
+                state.collection_append(&owner, &row);
+                assert_eq!(state.managed_bytes(), state.scan_managed_bytes());
+                state
+                    .collection_remove(&owner, n as usize, &ExecutionControl::default())
+                    .unwrap();
+                drop(guard); // The VM may compact the storage after tracing.
+                c.borrow_mut().remove(n as usize).unwrap();
+                assert_eq!(state.hash(), original);
+                assert_eq!(state.managed_bytes(), state.scan_managed_bytes());
+                assert_eq!(
+                    HASHED_LEAVES.with(|count| count.get()),
+                    if map { 10 } else { 6 }
+                );
+            }
         }
     }
 }
