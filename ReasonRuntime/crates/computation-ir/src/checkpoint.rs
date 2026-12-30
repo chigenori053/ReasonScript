@@ -15,6 +15,9 @@ mod values;
 
 #[path = "checkpoint_delta.rs"]
 mod delta;
+#[path = "checkpoint_events.rs"]
+mod events;
+const INCREMENTAL_FORMAT: &str = "reasonscript-checkpoint/4.0";
 const SHARED_FORMAT: &str = "reasonscript-checkpoint/3.0";
 const STACK_FORMAT: &str = "reasonscript-checkpoint/2.0";
 // Keep the original request fingerprint domain for version 1 readers' files.
@@ -251,7 +254,9 @@ fn checksum(
 
 impl Vm<'_> {
     fn checkpoint_format(&self) -> &'static str {
-        if self.trace_config.shared_checkpoints {
+        if self.trace_config.incremental_checkpoints {
+            INCREMENTAL_FORMAT
+        } else if self.trace_config.shared_checkpoints {
             SHARED_FORMAT
         } else {
             STACK_FORMAT
@@ -443,7 +448,10 @@ impl Vm<'_> {
             return Ok((0, vec![]));
         };
         let bad = || invalid("invalid checkpoint data");
-        let snap = self.load_chain(s, path, file)?;
+        let mut snap = self.load_chain(s, path, file)?;
+        if self.trace_config.incremental_checkpoints {
+            events::convert(&mut snap.loop_trace, true, &self.budget.control)?;
+        }
         if let Some(profile) = snap.execution_profile {
             if profile != self.execution_profile() {
                 return Err(invalid("checkpoint execution profile mismatch: restore the original device policy, precision and optimization settings"));
@@ -668,6 +676,10 @@ impl Vm<'_> {
             .zip(self.active_calculations.borrow().iter())
             .map(|(k, v)| Ok((k.clone(), encoder.add(v)?)))
             .collect::<Result<_, RuntimeError>>()?;
+        let mut loop_trace = self.loop_trace.take();
+        if self.trace_config.incremental_checkpoints {
+            events::convert(&mut loop_trace, false, control)?;
+        }
         let snap = Snapshot {
             execution_profile: Some(self.execution_profile()),
             callers,
@@ -685,7 +697,7 @@ impl Vm<'_> {
             loop_frames: self.loop_frames.take(),
             console_events: self.console_events.take(),
             sampled_tail: self.sampled_tail.take(),
-            loop_trace: self.loop_trace.take(),
+            loop_trace,
             tensor_trace: self.tensor_trace.take(),
             complex_trace: self.complex_trace.take(),
             vision_trace: self.vision_trace.take(),

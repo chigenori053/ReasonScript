@@ -68,7 +68,7 @@ def _build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--out")
         if name == "run":
             sub.add_argument("--trace", nargs="?", const="delta", choices=["off", "delta", "full", "sampled"], default=None)
-            sub.add_argument("--trace-checkpoint-format", choices=["dense", "shared"])
+            sub.add_argument("--trace-checkpoint-format", choices=["dense", "shared", "incremental"])
             sub.add_argument("--trace-state-hash", choices=["positional", "keyed"])
             sub.add_argument("--trace-checkpoint-interval", type=int)
             sub.add_argument("--trace-max-bytes", type=int)

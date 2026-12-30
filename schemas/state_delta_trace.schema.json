@@ -22,9 +22,15 @@
       "type": "object",
       "required": ["schema", "bindings", "collections", "links"],
       "properties": {
-        "schema": {"const": "reasonscript-state-checkpoint/1.0"},
+        "schema": {"enum": ["reasonscript-state-checkpoint/1.0", "reasonscript-state-checkpoint/2.0"]},
+        "frame_depth": {"type": "integer", "minimum": 1},
+        "durable": {"type": "boolean"},
+        "base_event_id": {"type": "integer", "minimum": 1},
         "bindings": {"type": "object"},
-        "collections": {"type": "array", "items": {"type": "array"}},
+        "collections": {"type": "array", "items": {"oneOf": [
+          {"type": "array"},
+          {"type": "object", "required": ["reuse"], "properties": {"reuse": {"type": "integer", "minimum": 1}}, "additionalProperties": false}
+        ]}},
         "links": {
           "type": "array",
           "items": {
@@ -39,6 +45,18 @@
           }
         }
       },
+      "allOf": [
+        {
+          "if": {"properties": {"schema": {"const": "reasonscript-state-checkpoint/2.0"}}},
+          "then": {"required": ["durable", "frame_depth"]},
+          "else": {"not": {"anyOf": [{"required": ["frame_depth"]}, {"required": ["durable"]}, {"required": ["base_event_id"]}]}}
+        },
+        {
+          "if": {"properties": {"collections": {"contains": {"type": "object"}}}},
+          "then": {"required": ["base_event_id"]},
+          "else": {"not": {"required": ["base_event_id"]}}
+        }
+      ],
       "additionalProperties": false
     },
     "changes": {

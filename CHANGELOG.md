@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add `--trace-checkpoint-format incremental` for delta and sampled
+  traces. Reuse unchanged collection bodies across checkpoints and
+  resume with version 4 execution saves. Python readers can resolve
+  the stream using `iter_resolved_state_events`.
+
 - Add `--trace-checkpoint-format shared` for delta and sampled traces.
   Checkpoint events store one body per native collection, and version 3
   execution checkpoints reuse saved VM locals across trace bindings.

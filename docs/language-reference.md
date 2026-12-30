@@ -539,6 +539,12 @@ limit counts the selected representation. Link tables may increase size
 when few aliases exist. Checkpoint timing, edit paths and state hashes
 are unchanged.
 
+With [incremental checkpoints](reference/cli.md#reuse-unchanged-collections-across-state-checkpoints),
+unchanged collection bodies can refer to a previous checkpoint in the
+same frame. Read events in order. Managed memory includes the base
+fingerprints and lookup slots. State hashes still describe the expanded
+visible state, independent of checkpoint storage.
+
 A write inside an ordinary array can rehash that array in keyed mode.
 Initial bindings, compaction, periodic checkpoints and full snapshots
 can visit the entire collection. A value with multiple visible aliases

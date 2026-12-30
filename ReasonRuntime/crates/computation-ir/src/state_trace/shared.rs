@@ -11,6 +11,8 @@ pub(super) const COLLECTION_HEADER: u64 = 24;
 
 #[derive(Default)]
 pub(super) struct Store {
+    // Only clean bodies retain their index in the last durable snapshot.
+    pub clean: HashMap<String, usize>,
     pub data: BTreeMap<String, Json>,
     pub links: BTreeMap<Path, String>,
     owners: HashMap<String, Identity>,
@@ -45,6 +47,7 @@ impl TraceState {
     }
 
     pub(super) fn target(&mut self, path: &Path) -> &mut Json {
+        self.store.clean.remove(&path[0]);
         let root = self
             .store
             .data
@@ -108,6 +111,7 @@ impl TraceState {
                 if let Some((state, changes)) = self.charges.get() {
                     self.charges.set(Some((state - NULL_BYTES, changes)));
                 }
+                self.store.clean.remove(&root);
                 self.store.data.remove(&root).unwrap()
             };
             *self.target(path) = row;

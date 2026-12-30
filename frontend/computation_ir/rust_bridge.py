@@ -356,3 +356,72 @@ def expand_state_checkpoint(event: dict[str, Any], *, max_nodes: int = 1_000_000
     if len(used) != len(edges) or len(set(edges.values())) != len(bodies):
         raise ValueError("unreachable checkpoint reference or collection")
     return result
+
+
+def iter_resolved_state_events(events):
+    """Resolve incremental loop events in order to shared 1.0 events.
+
+    Treat the yielded bodies as read-only. Use expand_state_checkpoint
+    for detached bindings. Only the last durable table per frame is needed.
+    """
+    bases = {}
+    last_id = 0
+    for event in events:
+        if not isinstance(event, dict):
+            raise ValueError("invalid state event")
+        snapshot = event.get("shared_checkpoint")
+        if "shared_checkpoint" not in event or (
+            isinstance(snapshot, dict) and snapshot.get("schema") == "reasonscript-state-checkpoint/1.0"
+        ):
+            yield event
+            continue
+        fields = {"schema", "bindings", "links", "collections", "durable", "frame_depth"}
+        if (not isinstance(snapshot, dict) or "checkpoint" in event
+                or set(snapshot) not in (fields, fields | {"base_event_id"})
+                or snapshot["schema"] != "reasonscript-state-checkpoint/2.0"
+                or not isinstance(snapshot["collections"], list)
+                or not isinstance(snapshot["bindings"], dict)
+                or not isinstance(snapshot["links"], list)
+                or type(snapshot["durable"]) is not bool):
+            raise ValueError("invalid incremental snapshot")
+        frame, current = event.get("frame_id"), event.get("event_id")
+        if type(frame) is not int or frame < 1 or type(current) is not int or current <= last_id:
+            raise ValueError("invalid checkpoint order")
+        last_id = current
+        # A new sibling can replace a callee without a caller event.
+        level = snapshot["frame_depth"]
+        if type(level) is not int or level < 1:
+            raise ValueError("invalid checkpoint frame depth")
+        while bases and next(reversed(bases)) > level:
+            bases.popitem()
+        if level in bases and bases[level][0] != frame:
+            del bases[level]
+        depth = 0
+        prior = []
+        if "base_event_id" in snapshot:
+            base = snapshot["base_event_id"]
+            if type(base) is not int or level not in bases or bases[level][:2] != (frame, base):
+                raise ValueError("missing or stale checkpoint base")
+            _, _, prior, depth = bases[level]
+            depth += 1
+            if depth > 31:
+                raise ValueError("checkpoint chain too deep")
+        bodies = []
+        reused = False
+        for body in snapshot["collections"]:
+            if isinstance(body, list):
+                bodies.append(body)
+            elif (isinstance(body, dict) and set(body) == {"reuse"}
+                  and type(body["reuse"]) is int and 1 <= body["reuse"] <= len(prior)):
+                bodies.append(prior[body["reuse"] - 1])
+                reused = True
+            else:
+                raise ValueError("invalid collection reuse")
+        if reused != ("base_event_id" in snapshot):
+            raise ValueError("unused checkpoint base")
+        if snapshot["durable"]:
+            bases[level] = frame, current, bodies, depth
+        yield {**event, "shared_checkpoint": {
+            "schema": "reasonscript-state-checkpoint/1.0", "bindings": snapshot["bindings"],
+            "links": snapshot["links"], "collections": bodies,
+        }}

@@ -281,6 +281,47 @@ The helper rejects invalid links, cycles, unreachable bodies and nesting
 deeper than 256. Its `max_nodes` argument defaults to one million expanded
 objects, arrays and scalars combined. File readers leave sharing intact.
 
+### Reuse unchanged collections across state checkpoints
+
+```sh
+./reason run program.rsn --trace=delta --trace-checkpoint-interval 1 \
+  --trace-checkpoint-format incremental --json
+```
+
+Use `incremental` with delta or sampled tracing when large maps or sets
+stay unchanged between checkpoints. A changed body is written in full.
+Bindings and links are always current, so changing a nested collection
+can leave the outer body reusable. Frequent mutations or small collections
+can make the extra metadata cost more than it saves.
+
+Read the loop events in order, including when using JSONL. For example,
+given the runtime's `metadata["loop_trace"]` array, use
+
+```python
+from frontend.computation_ir.rust_bridge import (
+    expand_state_checkpoint, iter_resolved_state_events,
+)
+
+for event in iter_resolved_state_events(metadata["loop_trace"]):
+    if "shared_checkpoint" in event:
+        bindings = expand_state_checkpoint(event)
+```
+
+The iterator retains one reference table per active frame depth. Treat
+the returned shared 1.0 bodies as read-only. Expansion is optional.
+In `reasonscript-state-checkpoint/2.0`, a `{"reuse": N}` entry
+in `collections` takes array N (one-based) from the resolved table at
+`base_event_id` in the same frame. All links use the current table.
+The base must be the last checkpoint marked `durable` for that frame.
+Replace the table at `frame_depth` only for durable checkpoints and
+discard deeper tables when returning to a caller. Temporary samples can
+be evicted and never serve as bases. A checkpoint without a base can be
+read independently. After 31 dependent levels the next checkpoint stores
+all bodies again. Missing bases or invalid indices cause a reader error.
+
+This trace option works independently of `--incremental`, which controls
+whether an execution checkpoint file depends on a parent file.
+
 ### Stream a trace to disk
 
 Use `--trace-output run.jsonl --allow-write` for standalone VM calculations
@@ -737,7 +778,10 @@ use `reasonscript-checkpoint/2.0` by default. The runtime can also read
 compatible version 1 root checkpoints. Shared state checkpoints select
 `reasonscript-checkpoint/3.0`, which requires a version 3 reader. Each
 frame rebuilds its live trace from the saved VM locals and checks its
-digest. Keep the same trace settings on resume and throughout an
+digest. Incremental state tracing selects `reasonscript-checkpoint/4.0`.
+It also saves the per-frame collection fingerprints and packs repeated
+inline event fields. Use a version 4 reader for these files.
+Keep the same trace settings on resume and throughout an
 incremental chain.
 On a private native `--serve` pipe, omit `after_steps` and send a single
 line like `{"schema":"reasonscript-runtime-pause/1.0","request_id":"run-1"}`

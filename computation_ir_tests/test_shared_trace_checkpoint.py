@@ -9,7 +9,9 @@ import pytest
 from computation_ir_tests.test_native_collections import program
 from computation_ir_tests.test_relation_state_runtime import verify_trace
 from frontend.computation_ir import lower_program
-from frontend.computation_ir.rust_bridge import expand_state_checkpoint, restore_trace_file, run_ir
+from frontend.computation_ir.rust_bridge import (
+    expand_state_checkpoint, iter_resolved_state_events, restore_trace_file, run_ir,
+)
 from frontend.language_surface import parse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,12 +126,13 @@ SOURCE = """module Graph {
 
 @pytest.mark.parametrize("mode", ["sampled", "delta"])
 @pytest.mark.parametrize("state_hash", ["positional", "keyed"])
-def test_nested_sharing_and_incremental_stack(tmp_path, monkeypatch, mode, state_hash):
+@pytest.mark.parametrize("fmt", ["shared", "incremental"])
+def test_nested_sharing_and_incremental_stack(tmp_path, monkeypatch, mode, state_hash, fmt):
     monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
     ir = lower_program(parse(SOURCE))
 
     def run(cp=None, limits=LIMITS, **config):
-        trace = dict(mode=mode, state_hash=state_hash, checkpoint_format="shared", checkpoint_interval=1)
+        trace = dict(mode=mode, state_hash=state_hash, checkpoint_format=fmt, checkpoint_interval=1)
         return run_ir(ir, cwd=tmp_path, checkpoint=cp, trace_enabled=True,
                       trace_config={**trace, **config}, limits=limits)
 
@@ -138,8 +141,11 @@ def test_nested_sharing_and_incremental_stack(tmp_path, monkeypatch, mode, state
     assert whole.ok, whole.error_message
     assert dense.calculation_results == whole.calculation_results
     events = whole.metadata["loop_trace"]
-    assert expanded(events) == dense.metadata["loop_trace"]
-    verify_trace(expanded(events), keyed=state_hash == "keyed")
+    for event in events:
+        SCHEMA.validate(event)
+    resolved = list(iter_resolved_state_events(events))
+    assert expanded(resolved) == dense.metadata["loop_trace"]
+    verify_trace(expanded(resolved), keyed=state_hash == "keyed")
     assert events[-1]["operation"] == "state_finalize"
     assert len(events[-1]["shared_checkpoint"]["collections"]) == 3
     assert run().metadata == whole.metadata
@@ -214,6 +220,7 @@ def test_checkpoint_format_cli_and_invalid_modes(tmp_path):
     assert expanded(shared["trace"]) == dense["trace"]
     assert subprocess.run([*cmd, "--trace-checkpoint-format", "bogus"], cwd=ROOT).returncode != 0
     ir = lower_program(parse(SOURCE))
-    for mode, fmt in [("off", "shared"), ("full", "shared"), ("delta", "invalid"), ("sampled", 1)]:
+    for mode, fmt in [("off", "shared"), ("full", "shared"), ("off", "incremental"),
+                      ("full", "incremental"), ("delta", "invalid"), ("sampled", 1)]:
         r = run_ir(ir, trace_config={"mode": mode, "checkpoint_format": fmt})
         assert r.error_code == "TRACE-DELTA-001"

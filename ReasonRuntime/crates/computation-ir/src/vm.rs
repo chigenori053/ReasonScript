@@ -885,7 +885,7 @@ impl<'a> Vm<'a> {
             }
         }
         let id = event["event_id"].as_u64().unwrap_or(0);
-        let permanent = id <= 100 || id % 100 == 0;
+        let permanent = self.trace_config.mode.permanent(id);
         if permanent && (id <= 100 || self.trace_file.borrow().is_none()) {
             if self.retain_inline("loop_trace", &event)? {
                 self.loop_trace.borrow_mut().push(event);
@@ -908,6 +908,7 @@ impl<'a> Vm<'a> {
             return Ok(());
         }
         let mut states = self.trace_states.borrow_mut();
+        let depth = states.len();
         if let Some(state) = states.last_mut().and_then(Option::as_mut) {
             if let Some(mut event) = state.finish() {
                 let id = self.trace_event_id.get() + 1;
@@ -920,7 +921,8 @@ impl<'a> Vm<'a> {
                 {
                     state.attach_checkpoint(
                         &mut event,
-                        self.trace_config.shared_checkpoints,
+                        depth,
+                        &self.trace_config,
                         &self.budget.control,
                     )?;
                 }
@@ -1727,6 +1729,7 @@ impl<'a> Vm<'a> {
                     let id = self.trace_event_id.get() + 1;
                     self.trace_event_id.set(id);
                     let mut states = self.trace_states.borrow_mut();
+                    let depth = states.len();
                     let state = states.last_mut().and_then(Option::as_mut).ok_or_else(|| {
                         RuntimeError::new("TRACE-DELTA-001", "trace state is missing")
                     })?;
@@ -1743,7 +1746,8 @@ impl<'a> Vm<'a> {
                     {
                         state.attach_checkpoint(
                             &mut event,
-                            self.trace_config.shared_checkpoints,
+                            depth,
+                            &self.trace_config,
                             &self.budget.control,
                         )?;
                     }
@@ -2620,7 +2624,11 @@ mod tests {
         let original = Value::Int(1);
         let changed = Value::Int(2);
         for keyed in [false, true] {
-            let state = TraceState::with_hash([("n", &original)], keyed);
+            let mut state = TraceState::with_hash([("n", &original)], keyed);
+            let config = TraceConfig {
+                shared_checkpoints: true,
+                ..Default::default()
+            };
             let mut control = ExecutionControl::default();
             let token = CancellationToken::default();
             token.cancel();
@@ -2628,7 +2636,7 @@ mod tests {
             let mut event = serde_json::json!({});
             assert_eq!(
                 state
-                    .attach_checkpoint(&mut event, true, &control)
+                    .attach_checkpoint(&mut event, 1, &config, &control)
                     .unwrap_err()
                     .code,
                 "RT-CANCEL-001"
@@ -2638,7 +2646,7 @@ mod tests {
             control.timeout = Some(Duration::ZERO);
             assert_eq!(
                 state
-                    .attach_checkpoint(&mut event, true, &control)
+                    .attach_checkpoint(&mut event, 1, &config, &control)
                     .unwrap_err()
                     .code,
                 "RT-DEADLINE-001"

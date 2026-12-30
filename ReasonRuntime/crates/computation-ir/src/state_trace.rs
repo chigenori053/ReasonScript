@@ -29,6 +29,7 @@ pub struct TraceConfig {
     pub mode: TraceMode,
     pub keyed_hash: bool,
     pub shared_checkpoints: bool,
+    pub incremental_checkpoints: bool,
     pub checkpoint_interval: u64,
     pub max_bytes: usize,
 }
@@ -39,6 +40,7 @@ impl Default for TraceConfig {
             mode: TraceMode::Delta,
             keyed_hash: false,
             shared_checkpoints: false,
+            incremental_checkpoints: false,
             checkpoint_interval: 1_000,
             max_bytes: 104_857_600,
         }
@@ -85,19 +87,19 @@ impl TraceConfig {
             None => false,
             Some(Json::String(name)) if name == "dense" => false,
             Some(Json::String(name))
-                if name == "shared" && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
+                if matches!(name.as_str(), "shared" | "incremental")
+                    && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
             {
                 true
             }
-            _ => {
-                return Err(RuntimeError::new(
-                    "TRACE-DELTA-001",
-                    "checkpoint_format must be dense or shared (delta or sampled only)",
-                ))
-            }
+            _ => return Err(RuntimeError::new(
+                "TRACE-DELTA-001",
+                "checkpoint_format must be dense, shared or incremental (delta or sampled only)",
+            )),
         };
         let mut config = Self {
             shared_checkpoints,
+            incremental_checkpoints: value["checkpoint_format"] == "incremental",
             keyed_hash,
             mode,
             ..Self::default()
@@ -158,6 +160,8 @@ struct LoopFrame {
 pub struct TraceState {
     state: BTreeMap<String, Json>,
     digest: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<snapshot::Base>,
     #[serde(skip)]
     aliases: HashMap<Identity, BTreeSet<Path>>,
     // Derived from the fingerprinted trace config and restored VM bindings.
@@ -194,7 +198,7 @@ impl TraceState {
         // The shared checkpoint refers to this frame's restored locals.
         // Validate the reconstructed state without expanding each alias.
         let valid = if shared {
-            self.state.is_empty() && self.digest == new.digest
+            self.state.is_empty() && self.digest == new.digest && self.valid_base()
         } else {
             new.matches_dense(&self.state)
         };
@@ -228,10 +232,10 @@ impl TraceState {
             self.charges.set(Some(sizes));
             sizes
         });
-        state + changes + self.store.bytes + self.slot_bytes
+        state + changes + self.store.bytes + self.slot_bytes + self.base_bytes()
     }
     pub(crate) fn scan_managed_bytes(&self) -> u64 {
-        let mut total = encoded(&self.state) + encoded(&self.changes);
+        let mut total = encoded(&self.state) + encoded(&self.changes) + self.base_bytes();
         for (name, value) in &self.store.data {
             let path = vec![name.clone()];
             total += shared::COLLECTION_HEADER;

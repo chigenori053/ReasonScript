@@ -82,7 +82,7 @@
             {
               "if": {"anyOf": [
                 {"required": ["state_hash"], "properties": {"state_hash": {"const": "keyed"}}},
-                {"required": ["checkpoint_format"], "properties": {"checkpoint_format": {"const": "shared"}}}
+                {"required": ["checkpoint_format"], "properties": {"checkpoint_format": {"enum": ["shared", "incremental"]}}}
               ]},
               "then": {
                 "anyOf": [
@@ -107,7 +107,7 @@
             "max_file_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
             "mode": {"enum": ["off", "delta", "full", "sampled"]},
             "state_hash": {"enum": ["positional", "keyed"], "default": "positional"},
-            "checkpoint_format": {"enum": ["dense", "shared"], "default": "dense"},
+            "checkpoint_format": {"enum": ["dense", "shared", "incremental"], "default": "dense"},
             "checkpoint_interval": {"type": "integer", "minimum": 0},
             "max_bytes": {"type": "integer", "minimum": 0}
           },
