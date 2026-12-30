@@ -28,7 +28,8 @@ impl Gpu {
         bytes: u64,
         load: impl FnOnce() -> Option<([u8; 32], Vec<usize>, Vec<f64>)> + Send + 'static,
     ) {
-        if bytes == 0
+        if self.budget.is_some()
+            || bytes == 0
             || bytes > self.device.limits().max_storage_buffer_binding_size as u64
             || bytes > 40_000_000 + 65536
             || self.pending_files.borrow().iter().any(|p| p.path == path)

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Limit live GPU tensor storage and compute dispatches with
+  `max_gpu_resident_bytes` and `max_gpu_dispatches`. Both settings are
+  optional. Checkpoint resume retains dispatch consumption and peak bytes.
+
+- Evaluate Rust VM expression trees and relation predicates on an explicit
+  stack. Optional `max_expression_depth` and `max_expression_steps` limits
+  track peak depth and cumulative node evaluations across checkpoint resume.
+
+- Track live VM storage incrementally under `max_managed_bytes`. Shared
+  values retain a single payload charge across frames and checkpoint
+  restores. Set `REASONSCRIPT_VERIFY_MANAGED_BYTES=1` to compare each
+  metered check with the full scan during development.
+
 - Pause native VM calculations at any call depth with
   `--checkpoint-output PATH --pause-after-steps N`. Resume a trusted
   checkpoint with `--resume PATH`. The new `execute_checkpoint` operation

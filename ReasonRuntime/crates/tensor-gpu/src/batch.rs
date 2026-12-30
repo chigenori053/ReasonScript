@@ -459,7 +459,7 @@ impl Gpu {
                 if self.resident_bytes() + bytes > RESIDENT_LIMIT {
                     return Err("GPU residency budget exceeded".into());
                 }
-                let mut out = self.track(self.storage(bytes, None));
+                let mut out = self.track(self.storage(bytes, None)?);
                 out.half_len = Some(count);
                 self.half_bytes.set(self.half_bytes.get() + bytes);
                 self.activation_saved
@@ -472,7 +472,7 @@ impl Gpu {
                 if self.resident_bytes() + count as u64 * 4 > RESIDENT_LIMIT {
                     return Err("GPU residency budget exceeded".into());
                 }
-                self.track(self.storage(count as u64 * 4, None))
+                self.track(self.storage(count as u64 * 4, None)?)
             };
         if matches!(op, Op::SampleData { mode: 0, .. }) {
             output.order_size = Some(count);
@@ -564,6 +564,7 @@ impl Gpu {
                 .into());
         }
         let (mut encoder, status) = self.encode_batch(commands)?;
+        self.check_submission()?;
         let buffer = self.stage_status(&mut encoder, &status);
         self.queue.submit([encoder.finish()]);
         self.async_submissions.set(self.async_submissions.get() + 1);
@@ -1261,6 +1262,9 @@ impl Gpu {
         grid: (usize, usize),
         uniform: &wgpu::Buffer,
     ) {
+        if !self.admit_dispatch() {
+            return;
+        }
         let group = self.bind_group(pipeline, buffers, uniform);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: None,
@@ -1363,6 +1367,7 @@ impl StepGroup {
         let (encoder, status) = self
             .gpu
             .append_batch(self.encoder.take().unwrap(), commands)?;
+        self.gpu.check_submission()?;
         self.statuses
             .push((status, commands.iter().any(Command::scale_node)));
         self.encoder = Some(encoder);

@@ -517,6 +517,10 @@ max_loop_iterations = 100000   # optional positive integer; default 10000 block 
 max_execution_ms = 5000       # optional five-second VM deadline
 max_managed_bytes = 67108864   # optional 64 MiB of live logical VM storage
 max_vm_instructions = 1000000  # optional total across calls and calculations
+max_expression_depth = 64      # optional depth per IR expression, root at 1
+max_expression_steps = 5000000 # optional total IR expression nodes evaluated
+max_gpu_resident_bytes = 134217728 # optional 128 MiB of live GPU tensor buffers
+max_gpu_dispatches = 10000     # optional compute dispatches across the request
 max_output_bytes = 10485760    # optional compact native success response bytes
 max_input_elements = 5000000   # optional 1..10000000; default 100000 typed input nodes
 max_input_bytes = 536870912    # optional 1..1073741824; compact inputs JSON bytes
@@ -541,6 +545,12 @@ An expired deadline returns `RT-DEADLINE-001` at the next cooperative check.
 Compilation and response generation are outside the VM deadline. Allow extra
 time for those stages in the bridge watchdog. If the watchdog fires first,
 it terminates the process and reports `RTH-TIMEOUT-001`.
+
+To diagnose memory accounting in a metered project, run
+`REASONSCRIPT_VERIFY_MANAGED_BYTES=1 ./reason run --json`. This development
+setting checks the incremental total against a full scan at every budget
+check and asserts on a mismatch. Leave it unset for performance measurements
+and normal operation. It has no effect without `max_managed_bytes`.
 
 Input limits apply to typed `--entry`/`--inputs` calls. The byte limit is checked
 following transport parsing, before VM input construction. It does not bound

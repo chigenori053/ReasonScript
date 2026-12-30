@@ -101,86 +101,38 @@ fn visit_pattern(pattern: &Pattern, layout: &mut SlotLayout) {
     }
 }
 
-fn visit_exprs(exprs: &[Expr], layout: &mut SlotLayout) {
-    for expr in exprs {
-        visit_expr(expr, layout);
-    }
-}
-
 fn visit_expr(expr: &Expr, layout: &mut SlotLayout) {
-    match expr {
-        Expr::Local { name, slot, .. } => slot.set(layout.intern(name)),
-        Expr::RelationFilter {
-            source,
-            binding,
-            binding_slot,
-            predicate,
-            ..
-        } => {
-            visit_expr(source, layout);
-            binding_slot.set(layout.intern(binding));
-            visit_expr(predicate, layout);
+    let mut stack = Vec::new();
+    let mut current = expr;
+    loop {
+        if let Expr::Local { name, slot, .. } = current {
+            slot.set(layout.intern(name));
         }
-        Expr::Array { elements, .. } => visit_exprs(elements, layout),
-        Expr::Struct { fields, .. } => {
-            for field in fields.values() {
-                visit_expr(field, layout);
+        let mut children = current.children();
+        if let Some(first) = children.next() {
+            stack.push((current, children));
+            current = first;
+            continue;
+        }
+        loop {
+            let Some((parent, children)) = stack.last_mut() else {
+                return;
+            };
+            if let Some(next) = children.next() {
+                // The filter binding comes after the source and before the predicate.
+                if let Expr::RelationFilter {
+                    binding,
+                    binding_slot,
+                    ..
+                } = parent
+                {
+                    binding_slot.set(layout.intern(binding));
+                }
+                current = next;
+                break;
             }
+            stack.pop();
         }
-        Expr::Unary { operand, .. } => visit_expr(operand, layout),
-        Expr::Binary { left, right, .. }
-        | Expr::Comparison { left, right, .. }
-        | Expr::Logical { left, right, .. }
-        | Expr::CallArrayConcat { left, right, .. } => {
-            visit_expr(left, layout);
-            visit_expr(right, layout);
-        }
-        Expr::Index {
-            collection, index, ..
-        } => {
-            visit_expr(collection, layout);
-            visit_expr(index, layout);
-        }
-        Expr::Member { object, .. } => visit_expr(object, layout),
-        Expr::CallTensor { arguments, .. }
-        | Expr::CallVision { arguments, .. }
-        | Expr::CallRuo { arguments, .. }
-        | Expr::CallOptimizer { arguments, .. }
-        | Expr::CallRelation { arguments, .. }
-        | Expr::CallSemanticEvent { arguments, .. }
-        | Expr::CallReasoning { arguments, .. }
-        | Expr::CallString { arguments, .. }
-        | Expr::CallFoundation { arguments, .. }
-        | Expr::CallConsole { arguments, .. }
-        | Expr::CallFunction { arguments, .. } => visit_exprs(arguments, layout),
-        Expr::CallArrayBuilder {
-            builder, arguments, ..
-        } => {
-            visit_expr(builder, layout);
-            visit_exprs(arguments, layout);
-        }
-        Expr::CallArrayAppend {
-            collection, item, ..
-        }
-        | Expr::CallArrayPrepend {
-            collection, item, ..
-        } => {
-            visit_expr(collection, layout);
-            visit_expr(item, layout);
-        }
-        Expr::CallCast { argument, .. } => visit_expr(argument, layout),
-        Expr::OptionalSome { value, .. } => visit_expr(value, layout),
-        Expr::Assert { condition, .. } => visit_expr(condition, layout),
-        Expr::AssertEq {
-            actual, expected, ..
-        } => {
-            visit_expr(actual, layout);
-            visit_expr(expected, layout);
-        }
-        Expr::Const { .. }
-        | Expr::ArrayBuilder { .. }
-        | Expr::EnumValue { .. }
-        | Expr::OptionalNone { .. } => {}
     }
 }
 
@@ -211,20 +163,51 @@ impl SlotLayout {
     }
 }
 
-#[derive(Clone)]
+use crate::vm::managed_memory::{Shared, SLOT};
 pub(crate) struct Frame {
+    ledger: Option<Shared>,
     layout: Rc<SlotLayout>,
     slots: Vec<Option<Value>>,
     extra: HashMap<String, Value>,
 }
 
+// Predicate scopes and checkpoint copies are not additional live VM frames.
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            slots: self.slots.clone(),
+            extra: self.extra.clone(),
+            ledger: None,
+        }
+    }
+}
+
 impl Frame {
+    pub(crate) fn attach(&mut self, ledger: &Shared) {
+        self.ledger = Some(ledger.clone());
+        self.account(ledger, true);
+    }
+    pub(crate) fn detach(&mut self) {
+        if let Some(ledger) = self.ledger.take() {
+            self.account(&ledger, false)
+        }
+    }
+    fn account(&self, ledger: &Shared, add: bool) {
+        let mut ledger = ledger.borrow_mut();
+        ledger.adjust(self.storage_bytes(), add);
+        for value in self.values() {
+            ledger.payload(value, add);
+        }
+    }
+
     pub(crate) fn storage_bytes(&self) -> u64 {
         (self.slots.len() + self.extra.len()) as u64 * crate::vm::managed_memory::SLOT
     }
 
     pub(crate) fn new(layout: Rc<SlotLayout>) -> Self {
         Frame {
+            ledger: None,
             slots: vec![None; layout.names.len()],
             layout,
             extra: HashMap::new(),
@@ -250,23 +233,47 @@ impl Frame {
     /// Binds `name` through its resolved slot, returning the previous value.
     pub(crate) fn set_slot(&mut self, slot: u32, name: &str, value: Value) -> Option<Value> {
         match self.slots.get_mut(slot as usize) {
-            Some(entry) => entry.replace(value),
+            Some(entry) => {
+                if let Some(l) = &self.ledger {
+                    l.borrow_mut().replace(entry.as_ref(), Some(&value));
+                }
+                entry.replace(value)
+            }
             None => self.insert(name, value),
         }
     }
 
     pub(crate) fn insert(&mut self, name: &str, value: Value) -> Option<Value> {
         match self.layout.slot_of(name) {
-            Some(slot) => self.slots[slot as usize].replace(value),
-            None => self.extra.insert(name.to_owned(), value),
+            Some(slot) => self.set_slot(slot, name, value),
+            None => {
+                if let Some(l) = &self.ledger {
+                    let mut l = l.borrow_mut();
+                    let old = self.extra.get(name);
+                    if old.is_none() {
+                        l.adjust(SLOT, true);
+                    }
+                    l.replace(old, Some(&value));
+                }
+                self.extra.insert(name.to_owned(), value)
+            }
         }
     }
 
     pub(crate) fn remove(&mut self, name: &str) -> Option<Value> {
-        match self.layout.slot_of(name) {
+        let slot = self.layout.slot_of(name);
+        let old = match slot {
             Some(slot) => self.slots[slot as usize].take(),
             None => self.extra.remove(name),
+        };
+        if let (Some(l), Some(value)) = (&self.ledger, &old) {
+            let mut l = l.borrow_mut();
+            if slot.is_none() {
+                l.adjust(SLOT, false);
+            }
+            l.payload(value, false);
         }
+        old
     }
 
     /// Every bound name, in no particular order (callers that need an

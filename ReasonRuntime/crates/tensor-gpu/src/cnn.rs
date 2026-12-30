@@ -22,9 +22,9 @@ impl Gpu {
         {
             return Err("invalid convolution training graph or memory budget".into());
         }
-        let weights = self.track(self.storage(n as u64 * 4, None));
+        let weights = self.track(self.storage(n as u64 * 4, None)?);
         let (z, forward) = self.prepare(Op::Conv2d { window, groups: 1 }, x, &weights)?;
-        let dy = self.track(self.storage(y.len() as u64 * 4, None));
+        let dy = self.track(self.storage(y.len() as u64 * 4, None)?);
         let (dw, reverse) = self.prepare(
             Op::ConvGrad {
                 window,
@@ -34,8 +34,8 @@ impl Gpu {
             &dy,
             x,
         )?;
-        let m = self.track(self.storage(n as u64 * 4, None));
-        let v = self.track(self.storage(n as u64 * 4, None));
+        let m = self.track(self.storage(n as u64 * 4, None)?);
+        let v = self.track(self.storage(n as u64 * 4, None)?);
         let mut initializing = true;
         let mut first = 1;
         loop {

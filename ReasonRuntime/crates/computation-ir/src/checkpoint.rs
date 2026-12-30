@@ -96,7 +96,6 @@ struct Live {
     replay: VecDeque<Option<Value>>,
     continuing: bool,
     shadow: Vec<(String, Option<Value>)>,
-    predicate: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Caller {
@@ -124,6 +123,12 @@ struct Snapshot {
     locals: Vec<(String, usize)>,
     results: Vec<(String, usize)>,
     steps: u64,
+    #[serde(default)]
+    expression_steps: u64,
+    #[serde(default)]
+    expression_peak: u64,
+    #[serde(default)]
+    gpu_usage: (u64, u64),
     peak: u64,
     peak_frames: usize,
     loop_frames: HashMap<String, Vec<(i64, Json)>>,
@@ -408,6 +413,9 @@ impl Vm<'_> {
             .push_back(Restored(snap.position, bindings(snap.locals)?, vec![]));
         s.base = snap.steps;
         self.budget.used.set(snap.steps);
+        self.budget.expression.used.set(snap.expression_steps);
+        self.budget.expression.peak.set(snap.expression_peak);
+        self.budget.restore_gpu(snap.gpu_usage.0, snap.gpu_usage.1);
         self.budget.peak.set(snap.peak);
         self.budget.peak_frames.set(snap.peak_frames);
         self.loop_frames.replace(snap.loop_frames);
@@ -479,19 +487,17 @@ impl Vm<'_> {
     pub(super) fn shadow_bindings(&self, depth: u32, shadow: Vec<(String, Option<Value>)>) {
         self.checkpoint.borrow_mut().as_mut().unwrap().live[depth as usize].shadow = shadow;
     }
-    pub(super) fn record_operands(&self, depth: u32, enabled: bool) {
-        self.checkpoint.borrow_mut().as_mut().unwrap().live[depth as usize].predicate = !enabled;
-    }
-    pub(super) fn enter_expression(&self, depth: u32) -> (Option<usize>, Option<Value>) {
+    // Both completed values and open ancestors were charged in the
+    // original process. Only newly entered nodes consume additional steps.
+    pub(super) fn enter_expression(&self, depth: u32) -> (Option<usize>, Option<Value>, bool) {
         let mut session = self.checkpoint.borrow_mut();
         let frame = &mut session.as_mut().unwrap().live[depth as usize];
-        if frame.predicate {
-            return (None, None);
-        }
         let mark = frame.frontier.len();
-        let completed = frame.replay.pop_front().flatten();
+        let entry = frame.replay.pop_front();
+        let replay = entry.is_some();
+        let completed = entry.flatten();
         frame.frontier.push(completed.clone());
-        (Some(mark), completed)
+        (Some(mark), completed, replay)
     }
     pub(super) fn complete_expression(&self, depth: u32, mark: usize, value: &Value) {
         let mut session = self.checkpoint.borrow_mut();
@@ -531,6 +537,11 @@ impl Vm<'_> {
             return Ok(false);
         }
         control.check()?;
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = self.gpu.as_ref().filter(|_| self.budget.gpu.enabled()) {
+            gpu.flush()?;
+            self.budget.check_gpu()?;
+        }
         if !self.tensor_metadata().is_empty() {
             return Err(invalid("live tensors cannot be checkpointed"));
         }
@@ -592,6 +603,9 @@ impl Vm<'_> {
             locals,
             results,
             steps,
+            expression_steps: self.budget.expression.used.get(),
+            expression_peak: self.budget.expression.peak.get(),
+            gpu_usage: self.budget.gpu_usage(),
             peak: self.budget.peak.get(),
             peak_frames: self.budget.peak_frames.get(),
             loop_frames: self.loop_frames.take(),

@@ -80,7 +80,7 @@ impl Gpu {
                 if self.resident_bytes() + bytes > RESIDENT_LIMIT {
                     return Err("recovery exceeds GPU memory budget".to_owned().into());
                 }
-                let mut t = self.track(self.storage(bytes, None));
+                let mut t = self.track(self.storage(bytes, None)?);
                 t.half_len = half_len;
                 if half_len.is_some() {
                     self.half_bytes.set(self.half_bytes.get() + bytes);

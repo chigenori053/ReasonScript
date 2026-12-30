@@ -33,6 +33,10 @@
             "max_execution_ms": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_managed_bytes": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_vm_instructions": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_expression_depth": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_expression_steps": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+            "max_gpu_resident_bytes": {"type": "integer", "minimum": 1, "maximum": 536870912},
+            "max_gpu_dispatches": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_output_bytes": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
             "max_input_elements": {"type": "integer", "minimum": 1, "maximum": 10000000},
             "max_input_bytes": {"type": "integer", "minimum": 1, "maximum": 1073741824}

@@ -155,6 +155,7 @@ impl StoredTensor {
 pub struct TensorStore {
     refs: HashMap<String, StoredTensor>,
     managed_limit: Option<u64>,
+    managed_bytes: u64,
     next_id: u64,
     pub autograd: Autograd,
     numeric_mode: NumericMode,
@@ -205,6 +206,7 @@ impl TensorStore {
             refs: HashMap::new(),
             next_id: 1,
             managed_limit: None,
+            managed_bytes: 0,
             autograd: Autograd::default(),
             numeric_mode: NumericMode::default(),
             policy: TensorPolicy::default(),
@@ -282,12 +284,29 @@ impl TensorStore {
 
     /// Logical tensor payloads, including handles retained by autograd.
     pub fn managed_bytes(&self) -> u64 {
-        self.refs.values().fold(0u64, |sum, tensor| {
-            let bytes =
-                (product(&tensor.shape) as u64).saturating_mul(tensor.dtype.byte_width() as u64);
-            sum.saturating_add(bytes)
-                .saturating_add(24 + tensor.shape.len() as u64 * 8)
-        })
+        self.managed_bytes
+    }
+
+    fn charge(tensor: &StoredTensor) -> u64 {
+        (product(&tensor.shape) as u64)
+            .saturating_mul(tensor.dtype.byte_width() as u64)
+            .saturating_add(24 + tensor.shape.len() as u64 * 8)
+    }
+
+    #[doc(hidden)]
+    pub fn scan_managed_bytes(&self) -> u64 {
+        self.refs.values().map(Self::charge).sum()
+    }
+
+    fn retain_live(&mut self, roots: &std::collections::HashSet<String>) {
+        self.refs.retain(|id, tensor| {
+            if roots.contains(id) {
+                true
+            } else {
+                self.managed_bytes -= Self::charge(tensor);
+                false
+            }
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -298,14 +317,14 @@ impl TensorStore {
     /// cloning the reachable set and scanning every retained node twice.
     pub fn collect_frame(&mut self, roots: &mut std::collections::HashSet<String>) {
         self.autograd.mark_reachable(roots);
-        self.refs.retain(|id, _| roots.contains(id));
+        self.retain_live(roots);
     }
 
     pub fn collect(&mut self, roots: &std::collections::HashSet<String>) -> usize {
         let mut reachable = self.autograd.live_tensor_ids();
         reachable.extend(roots.iter().cloned());
         let before = self.refs.len();
-        self.refs.retain(|id, _| reachable.contains(id));
+        self.retain_live(&reachable);
         before - self.refs.len()
     }
 
@@ -454,6 +473,7 @@ impl TensorStore {
     fn register(&mut self, tensor: StoredTensor) -> String {
         let id = format!("tensor_{:04}", self.next_id);
         self.next_id += 1;
+        self.managed_bytes += Self::charge(&tensor);
         self.refs.insert(id.clone(), tensor);
         id
     }
@@ -633,4 +653,21 @@ fn validate_finite(data: &[f64]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    #[test]
+    fn tensor_charge_tracks_both_collection_paths() {
+        let mut store = TensorStore::default();
+        let a = store.insert(vec![4], Dtype::F32, vec![0.; 4]).unwrap();
+        store.insert(vec![2, 2], Dtype::F64, vec![0.; 4]).unwrap();
+        assert_eq!(store.managed_bytes(), store.scan_managed_bytes());
+        assert_eq!(store.managed_bytes(), 120);
+        store.collect_frame(&mut [a].into_iter().collect());
+        assert_eq!(store.managed_bytes(), 48);
+        store.collect(&Default::default());
+        assert_eq!(store.managed_bytes(), 0);
+    }
 }

@@ -485,8 +485,30 @@ struct EvidenceView<'a> {
     source_ru: &'a str,
 }
 
+// Each journal batch appends immutable records. Include JSON array
+// punctuation only for non-empty batches, exactly as the wire encoder does.
+#[derive(Default)]
+struct RowCost(std::cell::Cell<(usize, u64)>);
+impl RowCost {
+    fn bytes<T: Serialize>(&self, rows: &[T]) -> u64 {
+        let (start, mut bytes) = self.0.get();
+        for (i, row) in rows.iter().enumerate().skip(start) {
+            bytes += crate::vm::managed_memory::encoded(row) + if i == 0 { 2 } else { 1 };
+        }
+        self.0.set((rows.len(), bytes));
+        bytes
+    }
+}
+#[derive(Default)]
+struct Charges {
+    evidence: RowCost,
+    executable_evidence: RowCost,
+    rows: [RowCost; 7],
+    completed: std::cell::Cell<(usize, u64)>,
+}
 #[derive(Default)]
 pub struct ReasonStructure {
+    charges: Charges,
     pub(crate) history: crate::vm::checkpoint::History,
     journal: Option<Box<reason_journal::Journal>>,
     pub(crate) pool: EvidencePool,
@@ -1122,6 +1144,39 @@ impl ReasonStructure {
 
     pub(crate) fn managed_bytes(&self) -> u64 {
         use crate::vm::managed_memory::encoded;
+        let c = &self.charges;
+        let mut bytes = self.pool.bytes
+            + self.journal.as_ref().map_or(0, |j| j.live_bytes)
+            + c.evidence.bytes(&self.evidence)
+            + c.executable_evidence.bytes(&self.executable_evidence);
+        for (cost, rows) in c.rows.iter().zip([
+            &self.units,
+            &self.execution_states,
+            &self.execution_bindings,
+            &self.execution_relations,
+            &self.executable_relations,
+            &self.executable_sequence,
+            &self.executable_lifecycle,
+        ]) {
+            bytes += cost.bytes(rows);
+        }
+        // Cache only the immutable prefix. An ACTIVE unit can still change
+        // its output, status and evidence during a later VM callback.
+        let (mut end, mut total) = c.completed.get();
+        for (index, unit) in self.executable_units.iter().enumerate().skip(end) {
+            let n = encoded(&unit_view(unit, &self.pool, true));
+            if index == end && unit.status == "COMPLETED" {
+                total += n;
+                end += 1;
+            } else {
+                bytes += n;
+            }
+        }
+        c.completed.set((end, total));
+        bytes + total + self.state_causality.managed_bytes() + self.reasoning_state.managed_bytes()
+    }
+    pub(crate) fn scan_managed_bytes(&self) -> u64 {
+        use crate::vm::managed_memory::encoded;
         let mut bytes = self
             .pool
             .bytes
@@ -1148,8 +1203,8 @@ impl ReasonStructure {
             bytes = bytes.saturating_add(encoded(&unit_view(unit, &self.pool, true)));
         }
         bytes
-            .saturating_add(self.state_causality.managed_bytes())
-            .saturating_add(self.reasoning_state.managed_bytes())
+            .saturating_add(self.state_causality.scan_managed_bytes())
+            .saturating_add(self.reasoning_state.scan_managed_bytes())
     }
 
     pub fn metrics(&self, vm_instruction_count: u64) -> serde_json::Value {

@@ -47,6 +47,10 @@ def execute_rust_program(
     max_execution_ms: int | None = None,
     max_managed_bytes: int | None = None,
     max_vm_instructions: int | None = None,
+    max_expression_depth: int | None = None,
+    max_expression_steps: int | None = None,
+    max_gpu_resident_bytes: int | None = None,
+    max_gpu_dispatches: int | None = None,
     max_output_bytes: int | None = None,
 ) -> dict[str, Any]:
     from frontend.computation_ir import LoweringError
@@ -76,6 +80,10 @@ def execute_rust_program(
         max_execution_ms=max_execution_ms,
         max_managed_bytes=max_managed_bytes,
         max_vm_instructions=max_vm_instructions,
+        max_expression_depth=max_expression_depth,
+        max_expression_steps=max_expression_steps,
+        max_gpu_resident_bytes=max_gpu_resident_bytes,
+        max_gpu_dispatches=max_gpu_dispatches,
         max_output_bytes=max_output_bytes,
     )
 
@@ -97,6 +105,10 @@ def execute_rust_ir(
     max_execution_ms: int | None = None,
     max_managed_bytes: int | None = None,
     max_vm_instructions: int | None = None,
+    max_expression_depth: int | None = None,
+    max_expression_steps: int | None = None,
+    max_gpu_resident_bytes: int | None = None,
+    max_gpu_dispatches: int | None = None,
     max_output_bytes: int | None = None,
     entry: str | None = None,
     inputs: dict[str, Any] | None = None,
@@ -140,6 +152,10 @@ def execute_rust_ir(
             ("max_execution_ms", max_execution_ms),
             ("max_managed_bytes", max_managed_bytes),
             ("max_vm_instructions", max_vm_instructions),
+            ("max_expression_depth", max_expression_depth),
+            ("max_expression_steps", max_expression_steps),
+            ("max_gpu_resident_bytes", max_gpu_resident_bytes),
+            ("max_gpu_dispatches", max_gpu_dispatches),
             ("max_output_bytes", max_output_bytes),
         )
         if value is not None

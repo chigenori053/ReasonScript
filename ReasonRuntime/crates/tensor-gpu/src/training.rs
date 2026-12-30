@@ -246,7 +246,7 @@ impl Gpu {
         {
             return Err("invalid GPU training dimensions or budget".into());
         }
-        let out = self.track(self.storage((k * n * 4) as u64, None));
+        let out = self.track(self.storage((k * n * 4) as u64, None)?);
         let status = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {

@@ -8,7 +8,7 @@ use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
 
 use crate::value::{to_json, Value};
-use crate::vm::RuntimeError;
+use crate::vm::{managed_memory::encoded, RuntimeError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceMode {
@@ -120,6 +120,9 @@ pub struct TraceState {
     loops: HashMap<String, Vec<LoopFrame>>,
     previous_hash: Option<String>,
     changes: Vec<Json>,
+    // Lazily enabled only by a metered execution. Restore starts cold.
+    #[serde(skip)]
+    charges: std::cell::Cell<Option<(u64, u64)>>,
     pub previous_event_id: Option<u64>,
     pub frame_id: u64,
 }
@@ -129,7 +132,14 @@ impl TraceState {
         self.aliases = std::mem::take(&mut new.aliases);
     }
     pub(crate) fn managed_bytes(&self) -> u64 {
-        use crate::vm::managed_memory::encoded;
+        let (state, changes) = self.charges.get().unwrap_or_else(|| {
+            let sizes = (encoded(&self.state), encoded(&self.changes));
+            self.charges.set(Some(sizes));
+            sizes
+        });
+        state + changes
+    }
+    pub(crate) fn scan_managed_bytes(&self) -> u64 {
         encoded(&self.state).saturating_add(encoded(&self.changes))
     }
 
@@ -184,6 +194,9 @@ impl TraceState {
     }
 
     fn flush(&mut self) -> Json {
+        if let Some((state, _)) = self.charges.get() {
+            self.charges.set(Some((state, 2)));
+        }
         let resulting = self.hash();
         let previous = self.previous_hash.replace(resulting.clone());
         json!({
@@ -299,8 +312,21 @@ impl TraceState {
         }
         hash_tree(path, current, &mut contribution);
         xor(&mut self.digest, &contribution);
+        let start = self.changes.len();
         if self.previous_hash.is_some() {
             diff(old.as_ref(), Some(current), path, &mut self.changes);
+        }
+        if let Some((mut state, mut changes)) = self.charges.get() {
+            state += encoded(current);
+            if let Some(old) = old.as_ref() {
+                state -= encoded(old);
+            } else {
+                state += encoded(&path[0]) + 1 + u64::from(self.state.len() > 1);
+            }
+            for (i, change) in self.changes.iter().enumerate().skip(start) {
+                changes += encoded(change) + u64::from(i > 0);
+            }
+            self.charges.set(Some((state, changes)));
         }
     }
 }

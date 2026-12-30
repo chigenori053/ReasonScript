@@ -4,6 +4,10 @@ use super::{ByteCounter, RuntimeError, Value, Vm};
 use std::collections::HashSet;
 use std::rc::Rc;
 
+#[path = "memory_ledger.rs"]
+mod ledger;
+pub(super) use ledger::transaction_bytes;
+pub(crate) use ledger::Shared;
 pub(crate) const SLOT: u64 = 32;
 const HEADER: u64 = 24;
 
@@ -141,7 +145,83 @@ impl Vm<'_> {
             .min(usize::try_from(remaining / SLOT).unwrap_or(usize::MAX))
     }
 
+    // Rebuild from actual roots after restoring a checkpoint. Never persist
+    // allocation identities, cached charges, or Rust reference counts.
+    pub(super) fn initialize_ledger(&self) {
+        let Some(shared) = &self.budget.ledger else {
+            return;
+        };
+        let mut l = shared.borrow_mut();
+        *l = Default::default();
+        for v in self
+            .active_calculations
+            .borrow()
+            .iter()
+            .chain(self.reason_objects.borrow().values())
+            .chain(self.reasoning_bindings.values())
+        {
+            l.slot(v, true);
+        }
+        l.snapshot_bytes = self
+            .loop_frames
+            .borrow()
+            .values()
+            .flatten()
+            .map(|(_, v)| encoded(v))
+            .sum();
+    }
+
     fn live_bytes(&self, result: Option<&Value>) -> u64 {
+        let mut l = self.budget.ledger.as_ref().unwrap().borrow_mut();
+        if l.cyclic {
+            return self.scan_live_bytes(result);
+        }
+        l.result(result);
+        let events = self.console_events.borrow();
+        for event in &events[l.console_len..] {
+            l.console_bytes += encoded(event);
+        }
+        l.console_len = events.len();
+        let file = self.trace_file.borrow();
+        let graph = if file.as_ref().is_some_and(|f| f.graph.is_some()) {
+            crate::causal::disk_graph::CACHE_BYTES
+        } else {
+            0
+        };
+        let trace = self
+            .trace_bytes
+            .get()
+            .saturating_sub(self.shared_trace_bytes.get())
+            .saturating_sub(file.as_ref().map_or(0, |s| s.released));
+        let live = l.bytes
+            + l.console_bytes
+            + l.snapshot_bytes
+            + self.budget.frame_bytes.get()
+            + if result.is_some() { SLOT } else { 0 }
+            + self.tensors.borrow().managed_bytes()
+            + graph
+            + trace as u64
+            + 16 * self.semantic_indices.borrow().len() as u64
+            + self
+                .trace_states
+                .borrow()
+                .iter()
+                .flatten()
+                .map(|s| s.managed_bytes())
+                .sum::<u64>()
+            + self.reason_structure.borrow().managed_bytes();
+        if self.budget.verify_memory {
+            assert_eq!(
+                live,
+                self.scan_live_bytes(result),
+                "managed byte ledger diverged at instruction {}",
+                self.vm_instruction_count.get()
+            );
+        }
+        live
+    }
+
+    fn scan_live_bytes(&self, result: Option<&Value>) -> u64 {
         let mut storage = Storage::default();
         storage.add(self.budget.frame_bytes.get());
         for frame in self.active_frames.borrow().iter() {
@@ -166,7 +246,7 @@ impl Vm<'_> {
             storage.add(SLOT);
             storage.payload(value);
         }
-        storage.add(self.tensors.borrow().managed_bytes());
+        storage.add(self.tensors.borrow().scan_managed_bytes());
         if self
             .trace_file
             .borrow()
@@ -185,7 +265,7 @@ impl Vm<'_> {
         // Semantic event position and payload index.
         storage.add(16 * self.semantic_indices.borrow().len() as u64);
         for state in self.trace_states.borrow().iter().flatten() {
-            storage.add(state.managed_bytes());
+            storage.add(state.scan_managed_bytes());
         }
         for frames in self.loop_frames.borrow().values() {
             for (_, snapshot) in frames {
@@ -195,7 +275,7 @@ impl Vm<'_> {
         for event in self.console_events.borrow().iter() {
             storage.add(encoded(event));
         }
-        storage.add(self.reason_structure.borrow().managed_bytes());
+        storage.add(self.reason_structure.borrow().scan_managed_bytes());
         storage.finish()
     }
 }

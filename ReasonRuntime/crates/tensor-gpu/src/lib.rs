@@ -1,5 +1,7 @@
 //! Resident f32 kernels. The VM retains ownership of host tensors and the gradient tape.
 mod batch;
+mod budget;
+pub use budget::{Budget, Exhausted};
 mod pipeline;
 mod pool;
 mod resident;
@@ -16,6 +18,7 @@ use std::{cell::Cell, rc::Rc};
 use wgpu::{util::DeviceExt, BufferUsages as Usage};
 
 pub struct Gpu {
+    budget: Option<Rc<Budget>>,
     pending_files: std::cell::RefCell<Vec<stream::Pending>>,
     pub prefetch_hits: Cell<u64>,
     pub prefetch_started: Cell<u64>,
@@ -607,6 +610,7 @@ impl Gpu {
             names.push((p.clone(), "simd_matmul"));
         }
         Ok(Rc::new(Self {
+            budget: None,
             simd,
             simd_dispatches: Cell::new(0),
             force_simd: std::env::var("REASONSCRIPT_GPU_SIMD").as_deref() == Ok("1"),
@@ -803,6 +807,7 @@ impl Gpu {
 
     fn account_peak(&self) {
         let bytes = self.resident_bytes();
+        self.observe_resident(bytes);
         self.peak.set(self.peak.get().max(bytes));
         self.interval_peak.set(self.interval_peak.get().max(bytes));
     }
@@ -854,7 +859,7 @@ impl Gpu {
         if bits.len() % 2 != 0 {
             bits.push(0);
         }
-        let mut tensor = self.track(self.storage(bytes, Some(bytemuck::cast_slice(&bits))));
+        let mut tensor = self.track(self.storage(bytes, Some(bytemuck::cast_slice(&bits)))?);
         tensor.half_len = Some(values.len());
         self.half_bytes.set(self.half_bytes.get() + bytes);
         self.uploads.set(self.uploads.get() + 1);
@@ -868,7 +873,7 @@ impl Gpu {
             return Err("invalid GPU input size".into());
         }
         let floats: Vec<f32> = values.iter().map(|&v| v as f32).collect();
-        let buffer = self.storage(values.len() as u64 * 4, Some(bytemuck::cast_slice(&floats)));
+        let buffer = self.storage(values.len() as u64 * 4, Some(bytemuck::cast_slice(&floats)))?;
         self.uploads.set(self.uploads.get() + 1);
         let mut t = self.track(buffer);
         if self.native_half
@@ -911,6 +916,7 @@ impl Gpu {
         mut encoder: wgpu::CommandEncoder,
         sources: &[&wgpu::Buffer],
     ) -> Result<Vec<u32>, String> {
+        self.check_submission()?;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: sources.iter().map(|b| b.size()).sum(),

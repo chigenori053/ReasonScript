@@ -194,7 +194,9 @@ impl Gpu {
                     // Charge a live view conservatively even if the plan is
                     // evicted while the caller still owns the tensor.
                     let bytes = bound.storage[i].size();
-                    if self.resident_bytes() + self.cache_bytes.get() + bytes > RESIDENT_LIMIT {
+                    if self.resident_bytes() + self.cache_bytes.get() + bytes
+                        > self.resident_limit()
+                    {
                         continue;
                     }
                     let mut t = self.track(bound.storage[i].clone());
@@ -232,7 +234,7 @@ impl Gpu {
         samplers: &[bool],
         starts: &[Vec<usize>],
     ) -> Result<bool, String> {
-        if count == 0 || count > 256 || tape.len() > 128 || !self.reuse {
+        if self.budget.is_some() || count == 0 || count > 256 || tape.len() > 128 || !self.reuse {
             return Ok(false);
         }
         if tape
@@ -645,7 +647,7 @@ impl Gpu {
             let storage = slots[..logical]
                 .iter()
                 .map(|b| self.storage(b.size(), None))
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             schedule.bound = Some(Bound {
                 storage,
                 inputs,
@@ -669,7 +671,7 @@ impl Gpu {
                 if self.resident_bytes() + s.input.size() > RESIDENT_LIMIT {
                     return Ok(false);
                 }
-                alternate.push(self.track(self.storage(s.input.size(), None)));
+                alternate.push(self.track(self.storage(s.input.size(), None)?));
             }
             (None, &[][..], &mut [][..], &mut [][..], &mut transient)
         };

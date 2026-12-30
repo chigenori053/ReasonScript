@@ -46,6 +46,7 @@ pub(crate) struct Session {
     pipeline: bool,
     asynchronous: bool,
     automatic: bool,
+    budget: Rc<reasonscript_tensor_gpu::Budget>,
     adapter: OnceCell<Result<Rc<Gpu>, String>>,
     combined: Cell<u64>,
     joined: Cell<u64>,
@@ -92,11 +93,20 @@ fn prefer_gpu(op: Op, elements: usize, resident: bool) -> bool {
 }
 
 impl Session {
+    #[cfg(test)]
     pub fn new(automatic: bool) -> Result<Self, String> {
+        Self::with_budget(automatic, Rc::default())
+    }
+
+    pub fn with_budget(
+        automatic: bool,
+        budget: Rc<reasonscript_tensor_gpu::Budget>,
+    ) -> Result<Self, String> {
         let session = Self {
             automatic,
             request: RefCell::new(None),
             executed: Cell::new(false),
+            budget: budget.clone(),
             compile: std::env::var("REASONSCRIPT_GPU_COMPILE").as_deref() != Ok("0"),
             group: Default::default(),
             width: std::env::var("REASONSCRIPT_GPU_STEPS")
@@ -110,7 +120,8 @@ impl Session {
             steps: Default::default(),
             pipelined: Cell::new(0),
             pipeline: std::env::var("REASONSCRIPT_GPU_PIPELINE").as_deref() != Ok("0"),
-            asynchronous: std::env::var("REASONSCRIPT_GPU_ASYNC").as_deref() != Ok("0"),
+            asynchronous: !budget.enabled()
+                && std::env::var("REASONSCRIPT_GPU_ASYNC").as_deref() != Ok("0"),
             adapter: OnceCell::new(),
             combined: Cell::new(0),
             joined: Cell::new(0),
@@ -119,7 +130,7 @@ impl Session {
         if !automatic {
             session
                 .adapter
-                .get_or_init(Gpu::for_request)
+                .get_or_init(|| Gpu::for_budget(&budget))
                 .as_ref()
                 .map_err(Clone::clone)?;
         }
@@ -134,7 +145,7 @@ impl Session {
         extra_bytes: u64,
     ) -> Result<Option<&Rc<Gpu>>, String> {
         if !self.automatic || prefer_gpu(op, elements, resident) {
-            if let Ok(gpu) = self.adapter.get_or_init(Gpu::for_request) {
+            if let Ok(gpu) = self.adapter.get_or_init(|| Gpu::for_budget(&self.budget)) {
                 if !gpu.supports_dispatch(op, elements) {
                     if self.automatic {
                         self.cpu.set(self.cpu.get() + 1);
@@ -227,47 +238,56 @@ impl Session {
         } = instruction
         {
             fn supported(name: &str, arguments: &[Expr]) -> bool {
-                matches!(
-                    name.strip_prefix("tensor.").unwrap_or(name),
-                    "matmul"
-                        | "subtract"
-                        | "add"
-                        | "multiply"
-                        | "sum"
-                        | "mean"
-                        | "log"
-                        | "negate"
-                        | "relu"
-                        | "softmax"
-                        | "linear"
-                        | "conv2d"
-                        | "max_pool2d"
-                        | "avg_pool2d"
-                        | "random_normal"
-                        | "random_permutation"
-                        | "gather"
-                        | "narrow"
-                        | "transpose"
-                ) && arguments.iter().all(|arg| match arg {
-                    Expr::Local { .. } | Expr::Const { .. } => true,
-                    Expr::CallFoundation {
-                        function_id,
-                        arguments,
-                        ..
-                    } if name == "tensor.narrow" && function_id == "math.min" => {
-                        arguments.iter().all(Session::metadata)
+                let mut pending = vec![(name, arguments)];
+                while let Some((name, arguments)) = pending.pop() {
+                    if !matches!(
+                        name.strip_prefix("tensor.").unwrap_or(name),
+                        "matmul"
+                            | "subtract"
+                            | "add"
+                            | "multiply"
+                            | "sum"
+                            | "mean"
+                            | "log"
+                            | "negate"
+                            | "relu"
+                            | "softmax"
+                            | "linear"
+                            | "conv2d"
+                            | "max_pool2d"
+                            | "avg_pool2d"
+                            | "random_normal"
+                            | "random_permutation"
+                            | "gather"
+                            | "narrow"
+                            | "transpose"
+                    ) || !arguments.iter().all(|arg| match arg {
+                        Expr::Local { .. } | Expr::Const { .. } => true,
+                        Expr::CallFoundation {
+                            function_id,
+                            arguments,
+                            ..
+                        } if name == "tensor.narrow" && function_id == "math.min" => {
+                            arguments.iter().all(Session::metadata)
+                        }
+                        Expr::Binary { .. } if name == "tensor.narrow" => Session::metadata(arg),
+                        Expr::Array { elements, .. } => elements
+                            .iter()
+                            .all(|e| matches!(e, Expr::Const { .. } | Expr::Local { .. })),
+                        Expr::CallTensor {
+                            function_id,
+                            arguments,
+                            ..
+                        } => {
+                            pending.push((function_id.as_str(), arguments.as_slice()));
+                            true
+                        }
+                        _ => false,
+                    }) {
+                        return false;
                     }
-                    Expr::Binary { .. } if name == "tensor.narrow" => Session::metadata(arg),
-                    Expr::Array { elements, .. } => elements
-                        .iter()
-                        .all(|e| matches!(e, Expr::Const { .. } | Expr::Local { .. })),
-                    Expr::CallTensor {
-                        function_id,
-                        arguments,
-                        ..
-                    } => supported(function_id, arguments),
-                    _ => false,
-                })
+                }
+                true
             }
             if supported(function_id, arguments) {
                 let mut batch = self.batch.borrow_mut();
@@ -287,26 +307,18 @@ impl Session {
 
     // Only cross control flow with no host tensor reads or external calls.
     pub fn metadata(expr: &Expr) -> bool {
-        match expr {
-            Expr::Const { .. } | Expr::Local { .. } => true,
-            Expr::Binary { left, right, .. } | Expr::Comparison { left, right, .. } => {
-                Self::metadata(left) && Self::metadata(right)
-            }
-            Expr::Index {
-                collection, index, ..
-            } => Self::metadata(collection) && Self::metadata(index),
-            Expr::CallTensor {
-                function_id,
-                arguments,
-                ..
-            } => {
-                matches!(
-                    function_id.strip_prefix("tensor.").unwrap_or(function_id),
-                    "cast" | "parameter" | "detach"
-                ) && arguments.iter().all(Self::metadata)
-            }
+        expr.all_nodes(|node| match node {
+            Expr::Const { .. }
+            | Expr::Local { .. }
+            | Expr::Binary { .. }
+            | Expr::Comparison { .. }
+            | Expr::Index { .. } => true,
+            Expr::CallTensor { function_id, .. } => matches!(
+                function_id.strip_prefix("tensor.").unwrap_or(function_id),
+                "cast" | "parameter" | "detach"
+            ),
             _ => false,
-        }
+        })
     }
 
     pub fn starting_backward(&self) -> bool {

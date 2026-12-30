@@ -351,7 +351,10 @@ fn run_request(request: &serde_json::Value, token: Option<CancellationToken>) ->
         settings.max_call_depth,
         settings.max_loop_iterations,
     );
-    if let Err(message) = configure_gpu(&mut vm) {
+    if let Err(message) = vm
+        .configure_gpu_budget(settings.gpu_bytes, settings.gpu_dispatches)
+        .and_then(|_| configure_gpu(&mut vm))
+    {
         return fail_request(request_id, "RT-GPU-001", &message);
     }
     vm.configure_execution_control(
@@ -360,6 +363,7 @@ fn run_request(request: &serde_json::Value, token: Option<CancellationToken>) ->
     );
     vm.configure_memory_budget(settings.memory);
     vm.configure_instruction_budget(settings.instructions);
+    vm.configure_expression_budget(settings.expression_depth, settings.expression_steps);
     vm.configure_foundation_limits(settings.foundation.0, settings.foundation.1);
     let semantic_events = request
         .pointer("/context/reasoning/semantic_events")
@@ -802,6 +806,10 @@ struct RequestLimits {
     max_call_depth: u32,
     max_loop_iterations: u64,
     instructions: Option<u64>,
+    expression_depth: Option<u64>,
+    expression_steps: Option<u64>,
+    gpu_bytes: Option<u64>,
+    gpu_dispatches: Option<u64>,
     memory: Option<u64>,
     execution_ms: Option<u64>,
     output: Option<u64>,
@@ -879,6 +887,10 @@ impl RequestLimits {
             max_call_depth,
             max_loop_iterations,
             instructions,
+            expression_depth: positive_limit(limits, "max_expression_depth", i64::MAX as u64)?,
+            gpu_bytes: positive_limit(limits, "max_gpu_resident_bytes", 512u64 << 20)?,
+            gpu_dispatches: positive_limit(limits, "max_gpu_dispatches", i64::MAX as u64)?,
+            expression_steps: positive_limit(limits, "max_expression_steps", i64::MAX as u64)?,
             memory,
             execution_ms,
             output,

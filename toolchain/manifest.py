@@ -30,6 +30,10 @@ RUNTIME_LIMITS = {
     "max_execution_ms": 2**63 - 1,
     "max_managed_bytes": 2**63 - 1,
     "max_vm_instructions": 2**63 - 1,
+    "max_expression_depth": 2**63 - 1,
+    "max_expression_steps": 2**63 - 1,
+    "max_gpu_resident_bytes": 512 * 1024 * 1024,
+    "max_gpu_dispatches": 2**63 - 1,
     "max_output_bytes": 2**63 - 1,
     "max_input_elements": 10_000_000,
     "max_input_bytes": 1_073_741_824,
@@ -80,6 +84,10 @@ class Manifest:
     max_execution_ms: int | None = None
     max_managed_bytes: int | None = None
     max_vm_instructions: int | None = None
+    max_expression_depth: int | None = None
+    max_expression_steps: int | None = None
+    max_gpu_resident_bytes: int | None = None
+    max_gpu_dispatches: int | None = None
     max_output_bytes: int | None = None
 
     @staticmethod
@@ -244,6 +252,10 @@ class Manifest:
             max_execution_ms=runtime.get("max_execution_ms"),
             max_managed_bytes=runtime.get("max_managed_bytes"),
             max_vm_instructions=runtime.get("max_vm_instructions"),
+            max_expression_depth=runtime.get("max_expression_depth"),
+            max_expression_steps=runtime.get("max_expression_steps"),
+            max_gpu_resident_bytes=runtime.get("max_gpu_resident_bytes"),
+            max_gpu_dispatches=runtime.get("max_gpu_dispatches"),
             max_output_bytes=runtime.get("max_output_bytes"),
             dependencies=dict(dependencies),
             identifier=pkg_identifier,

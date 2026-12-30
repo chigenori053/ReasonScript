@@ -211,6 +211,9 @@ impl Gpu {
                 pass.params = params;
             }
             if let Some(compute) = &mut merged {
+                if !self.admit_dispatch() {
+                    break;
+                }
                 let group = self.bind_group(&pass.pipeline, &buffers, &pass.uniform);
                 compute.set_pipeline(&pass.pipeline);
                 compute.set_bind_group(0, &group, &[]);

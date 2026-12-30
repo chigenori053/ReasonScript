@@ -89,6 +89,7 @@ struct RuntimeStateRelation {
 /// It owns no reasoning state: it only records transitions and relations.
 #[derive(Default)]
 pub struct StateCausality {
+    transition_bytes: std::cell::Cell<(usize, u64)>,
     mode: StateCausalityMode,
     transitions: Vec<RuntimeStateTransition>,
     relations: Vec<RuntimeStateRelation>,
@@ -97,6 +98,14 @@ pub struct StateCausality {
 
 impl StateCausality {
     pub(crate) fn managed_bytes(&self) -> u64 {
+        let (start, mut bytes) = self.transition_bytes.get();
+        for t in &self.transitions[start..] {
+            bytes += t.managed_bytes();
+        }
+        self.transition_bytes.set((self.transitions.len(), bytes));
+        bytes + self.relations.len() as u64 * 16
+    }
+    pub(crate) fn scan_managed_bytes(&self) -> u64 {
         self.transitions
             .iter()
             .fold(self.relations.len() as u64 * 16, |n, transition| {

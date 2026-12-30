@@ -263,7 +263,7 @@ pub(crate) fn dispatch(
         #[cfg(feature = "gpu")]
         let budget = if let Some(g) = gpu.and_then(|s| s.active()) {
             budget.min(
-                reasonscript_tensor_gpu::RESIDENT_LIMIT
+                g.resident_limit()
                     .saturating_sub(g.resident_bytes() + g.graph_bytes() + g.cache_bytes.get()),
             )
         } else {

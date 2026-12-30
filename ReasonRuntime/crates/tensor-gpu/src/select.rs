@@ -40,7 +40,10 @@ impl Gpu {
         encoder: &mut wgpu::CommandEncoder,
         status: &wgpu::Buffer,
     ) {
-        if !self.native_half || self.simd.is_none() {
+        if (self.budget.is_some() && self.cache_limit() == 0)
+            || !self.native_half
+            || self.simd.is_none()
+        {
             return;
         }
         for (slot, c) in commands.iter().enumerate() {
@@ -210,7 +213,8 @@ impl Gpu {
         if let Some((_, choice)) = self.choices.borrow().iter().find(|(key, _)| key == &p) {
             return *choice;
         }
-        if grid.0 > 32767
+        if self.budget.is_some()
+            || grid.0 > 32767
             || grid.1 > 32767
             || std::env::var("REASONSCRIPT_GPU_AUTOTUNE").as_deref() != Ok("1")
             || inputs.iter().map(|b| b.size()).sum::<u64>() + len as u64 * 4 > 32 << 20

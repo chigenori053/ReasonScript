@@ -137,6 +137,8 @@ def test_worker_output_boundary_and_recovery():
 
 
 @pytest.mark.parametrize("key,code", [("max_vm_instructions", "RT-BUDGET-001"),
+                                       ("max_expression_steps", "RT-BUDGET-005"),
+                                       ("max_expression_depth", "RT-BUDGET-004"),
                                        ("max_output_bytes", "RT-BUDGET-002"),
                                        ("max_managed_bytes", "RT-BUDGET-003")])
 def test_project_run(tmp_path, key, code):
@@ -146,7 +148,7 @@ def test_project_run(tmp_path, key, code):
    result = 1
  }
  calculation B {
-   result = 2
+   result = A + 1
  }
 }
 """)
@@ -342,3 +344,50 @@ def test_prior_results_and_temporaries_share_storage():
     assert peak(program) > 6400
     assert metered(program, 5000).error_code == "RT-BUDGET-003"
     assert metered(program, 8000).ok
+
+
+@pytest.mark.parametrize("mode", ["off", "full", "delta", "sampled"])
+def test_incremental_accounting_matches_reference_at_every_check(monkeypatch, mode, tmp_path):
+    program = lower("""
+ struct Box { values: [int] }
+ fn Grow(input: Box, n: int) -> int {
+  let box = input
+  let old = box.values
+  box.values = sequence.range(0, n, 1)
+  let i = 0
+  while i < 2 {
+   box.values[i] = 100 + n
+   i = i + 1
+  }
+  print(n)
+  reasoning.event("HYPOTHESIS_VERIFIED", n, "計測")
+  return old.length + box.values.length
+ }
+ calculation Answer {
+  let box = Box { values: [1, 2] }
+  let alias = box
+  let log = array.builder()
+  for n in [10, 5, 30, 8] {
+   let size = Grow(alias, n)
+   log.append([size, n])
+  }
+  result = log.finish().length + box.values.length
+ }
+""")
+    opts = dict(cwd=tmp_path, trace_config={"mode": mode}, trace_enabled=mode != "off",
+                reason_units="rus_with_state", executable_reason_units="full",
+                state_causality="full")
+    monkeypatch.delenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", raising=False)
+    normal = metered(program, **opts)
+    assert normal.calculation_results == {"Answer": 12}, normal.error_message
+    expected = normal.metadata["runtime_metrics"]["peak_managed_bytes"]
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    exact = metered(program, expected, **opts)
+    assert exact.ok and exact.metadata["runtime_metrics"]["peak_managed_bytes"] == expected
+    assert metered(program, expected - 1, **opts).error_code == "RT-BUDGET-003"
+    paused = metered(program, expected, checkpoint={"output": "resume", "after_steps": 20}, **opts)
+    assert paused.metadata["checkpoint"]["frames"] == 2
+    restored = metered(program, expected, checkpoint={"resume": "resume"}, **opts)
+    assert restored.calculation_results == normal.calculation_results
+    assert restored.metadata["runtime_metrics"]["peak_managed_bytes"] == expected
+    assert restored.console_output == normal.console_output

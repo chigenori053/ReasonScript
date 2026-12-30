@@ -57,7 +57,12 @@ impl Gpu {
         }
     }
 
-    pub(super) fn storage(&self, size: u64, contents: Option<&[u8]>) -> wgpu::Buffer {
+    pub(super) fn storage(
+        &self,
+        size: u64,
+        contents: Option<&[u8]>,
+    ) -> Result<wgpu::Buffer, String> {
+        self.check_storage(size)?;
         let room = self.cache_room(size);
         if self.graph_held.get() > room {
             if let Ok(mut graphs) = self.graphs.try_borrow_mut() {
@@ -80,7 +85,7 @@ impl Gpu {
             if let Some(bytes) = contents {
                 self.queue.write_buffer(&buffer, 0, bytes);
             }
-            return buffer;
+            return Ok(buffer);
         }
         pool.misses += 1;
         while pool.bytes + self.graph_held.get() > room {
@@ -91,7 +96,7 @@ impl Gpu {
             self.memory_evictions.set(self.memory_evictions.get() + 1);
         }
         let usage = Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST;
-        match contents {
+        Ok(match contents {
             Some(contents) => self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -105,6 +110,6 @@ impl Gpu {
                 usage,
                 mapped_at_creation: false,
             }),
-        }
+        })
     }
 }

@@ -286,6 +286,7 @@ impl ReasonStructure {
                 j.evidence_ids.push(evidence.id);
             }
         }
+        self.charges = Default::default();
         self.units.clear();
         self.evidence.clear();
         self.execution_states.clear();

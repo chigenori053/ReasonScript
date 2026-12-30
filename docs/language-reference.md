@@ -662,11 +662,52 @@ Set these optional positive integers under `[runtime]` in a project or in
 | `max_execution_ms` | unset | 2^63 − 1 | `RT-DEADLINE-001` |
 | `max_managed_bytes` | unset | 2^63 − 1 | `RT-BUDGET-003` |
 | `max_vm_instructions` | unset | 2^63 − 1 | `RT-BUDGET-001` |
+| `max_expression_depth` | unset | 2^63 − 1 | `RT-BUDGET-004` |
+| `max_expression_steps` | unset | 2^63 − 1 | `RT-BUDGET-005` |
+| `max_gpu_resident_bytes` | unset | 536,870,912 | `RT-BUDGET-006` |
+| `max_gpu_dispatches` | unset | 2^63 − 1 | `RT-BUDGET-007` |
 | `max_output_bytes` | unset | 2^63 − 1 | `RT-BUDGET-002` |
 
 The VM keeps suspended function calls on a heap-backed stack. The depth
 limit counts calls below the root calculation or input entry. A caller resumes
 after its callee returns, preserving argument order and in-flight operands.
+
+The Rust VM evaluates expressions on an explicit heap stack. Each IR
+expression starts at depth 1. Child operands and filter predicates increase
+the depth by one. A callee starts its own expression stack. The step limit
+counts entered IR nodes across all calls and calculations, including
+constants, local reads and each evaluation of a row predicate. Short-circuited
+operands cost nothing. Checkpoint resume preserves both counters and skips
+charges for nodes already entered.
+
+Setting either expression limit adds `expression_steps` and
+`peak_expression_depth` to `runtime_metrics`. These counts reflect the IR
+after optimization. VM instruction accounting stays independent. Source
+parsing, JSON decoding and nested value processing have separate nesting
+constraints.
+
+GPU limits apply to a single execution across all functions and calculations.
+They do not select a device. CPU work consumes neither limit. In automatic
+mode the usual placement rules apply. Once GPU work is selected, exhausting
+a configured budget stops the request, including in automatic mode.
+
+- `max_gpu_resident_bytes` caps the live tensor buffers reported by
+  `runtime_metrics.gpu.resident_bytes`. The VM checks the allocation size
+  before obtaining storage. Shared handles count once, queued references
+  keep buffers live and packed FP16 values include padding. The peak is
+  `peak_resident_bytes`. This excludes kernel scratch, staging, uniforms,
+  driver allocations and other processes. The existing 512 MiB backend
+  ceiling still applies.
+- `max_gpu_dispatches` counts compute dispatches after fusion, including
+  graph replays and retries. A command buffer that would exceed the limit
+  is discarded before submission. Check `runtime_metrics.gpu.dispatches`
+  for consumption. Checkpoints preserve this count and the resident peak.
+  The existing restriction on checkpointing live tensors still applies.
+
+With either GPU limit set, the runtime isolates the device from the worker
+cache and disables asynchronous submission, compiled loop replay, prefetch
+and autotuning. A resident byte cap also disables the storage pool and
+packed operand cache. These choices can increase startup and execution time.
 
 Set `max_managed_bytes` to limit **live logical VM storage** across all
 calculations in the request. Successful metered responses report
@@ -688,7 +729,15 @@ A retained result or suspended caller keeps its values live.
 Checks run on frame entry, expression results and instruction boundaries.
 Typed input admission checks minimum slot costs. Range creation and Tensor
 shape checks also use the remaining budget before allocating large outputs.
-Live-set scans add overhead. The limit excludes transport JSON, compiled IR,
+During metered execution the VM updates a ledger on binding changes,
+container writes, frame entry and exit, and changes to temporary roots.
+It charges shared payloads on the first live reference and releases them
+on the last. New or released collections may require walking their children.
+Inserting a container can require checking for a back edge. If a write creates
+a cycle, the VM uses a full reachability scan for the rest of that invocation.
+Resume rebuilds the ledger from restored roots and preserves the prior peak.
+
+The limit excludes the accounting tables, transport JSON, compiled IR,
 allocator overhead, transient native kernel scratch space, device caches and
 response serialization. Some operations construct a value before its size
 can be checked. Keep external process and device memory limits in place.

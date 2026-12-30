@@ -91,20 +91,14 @@ fn offset(
     }
 }
 fn forward(e: &Expr, available: &HashSet<&str>, targets: &HashSet<&str>, counter: &str) -> bool {
-    match e {
+    e.all_nodes(|node| match node {
         Expr::Const { .. } => true,
         Expr::Local { name, .. } => {
             name != counter
                 && (available.contains(name.as_str()) || !targets.contains(name.as_str()))
         }
-        Expr::Array { elements, .. } => elements
-            .iter()
-            .all(|v| forward(v, available, targets, counter)),
-        Expr::CallTensor {
-            function_id,
-            arguments,
-            ..
-        } => {
+        Expr::Array { .. } => true,
+        Expr::CallTensor { function_id, .. } => {
             matches!(
                 function_id.as_str(),
                 "tensor.gather"
@@ -120,12 +114,10 @@ fn forward(e: &Expr, available: &HashSet<&str>, targets: &HashSet<&str>, counter
                     | "tensor.sum"
                     | "tensor.max_pool2d"
                     | "tensor.avg_pool2d"
-            ) && arguments
-                .iter()
-                .all(|v| forward(v, available, targets, counter))
+            )
         }
         _ => false,
-    }
+    })
 }
 
 pub(super) fn recognize<'a>(
@@ -432,21 +424,15 @@ pub(super) fn recognize<'a>(
         private.insert(name);
     }
     fn safe(e: &Expr, private: &HashSet<&str>) -> bool {
-        match e {
+        e.all_nodes(|node| match node {
             Expr::Local { name, .. } => !private.contains(name.as_str()),
-            Expr::Const { .. } => true,
-            Expr::Array { elements, .. }
-            | Expr::CallTensor {
-                arguments: elements,
-                ..
-            }
-            | Expr::CallOptimizer {
-                arguments: elements,
-                ..
-            } => elements.iter().all(|e| safe(e, private)),
-            Expr::Binary { left, right, .. } => safe(left, private) && safe(right, private),
+            Expr::Const { .. }
+            | Expr::Array { .. }
+            | Expr::CallTensor { .. }
+            | Expr::CallOptimizer { .. }
+            | Expr::Binary { .. } => true,
             _ => false,
-        }
+        })
     }
     if !exit.instructions.iter().all(|i| match i {
         Instruction::Assign { expr, .. } | Instruction::Expr { expr } => safe(expr, &private),

@@ -423,6 +423,10 @@ pub enum Expr {
     },
 }
 
+#[path = "expr_children.rs"]
+mod expr_children;
+pub(crate) use expr_children::Children;
+
 impl Expr {
     pub fn source_span(&self) -> Option<&serde_json::Value> {
         match self {
@@ -466,11 +470,22 @@ impl Expr {
 pub fn decode(source: &str) -> Result<Program, serde_json::Error> {
     let program: Program = serde_json::from_str(source)?;
     // 0.1 remains the explicitly supported pre-enum wire format.
-    if !matches!(program.schema.as_str(), SCHEMA | "reason-computation-ir/0.1") {
-        return Err(<serde_json::Error as serde::de::Error>::custom("unsupported computation IR schema"));
+    if !matches!(
+        program.schema.as_str(),
+        SCHEMA | "reason-computation-ir/0.1"
+    ) {
+        return Err(<serde_json::Error as serde::de::Error>::custom(
+            "unsupported computation IR schema",
+        ));
     }
-    if program.runtime_abi.as_deref().is_some_and(|abi| abi != RUNTIME_ABI) {
-        return Err(<serde_json::Error as serde::de::Error>::custom("incompatible runtime ABI"));
+    if program
+        .runtime_abi
+        .as_deref()
+        .is_some_and(|abi| abi != RUNTIME_ABI)
+    {
+        return Err(<serde_json::Error as serde::de::Error>::custom(
+            "incompatible runtime ABI",
+        ));
     }
     Ok(program)
 }

@@ -487,6 +487,7 @@ type Fields = [ReasonStateValue; ReasonStateField::COUNT];
 
 #[derive(Clone, Debug)]
 pub struct RuntimeReasoningState {
+    charge: std::cell::Cell<Option<u64>>,
     mode: ReasoningStateMode,
     revision: u64,
     fields: Fields,
@@ -501,6 +502,7 @@ impl Default for RuntimeReasoningState {
         fields[ReasonStateField::ActiveConstraintCount.index()] = ReasonStateValue::Int(0);
         fields[ReasonStateField::GoalStatus.index()] = ReasonStateValue::Goal(GoalStatus::Active);
         Self {
+            charge: Default::default(),
             mode: ReasoningStateMode::Off,
             revision: 0,
             initial_fields: fields.clone(),
@@ -523,6 +525,13 @@ fn field_bytes(fields: &[ReasonStateValue]) -> u64 {
 
 impl RuntimeReasoningState {
     pub(crate) fn managed_bytes(&self) -> u64 {
+        self.charge.get().unwrap_or_else(|| {
+            let bytes = self.scan_managed_bytes();
+            self.charge.set(Some(bytes));
+            bytes
+        })
+    }
+    pub(crate) fn scan_managed_bytes(&self) -> u64 {
         if self.mode == ReasoningStateMode::Off {
             return 0;
         }
@@ -530,6 +539,7 @@ impl RuntimeReasoningState {
     }
 
     pub fn set_mode(&mut self, mode: ReasoningStateMode) {
+        self.charge.set(None);
         self.mode = mode;
     }
 
@@ -597,6 +607,7 @@ impl RuntimeReasoningState {
         for (field, value) in values {
             self.fields[field.index()] = value.clone();
         }
+        self.charge.set(None);
         self.initial_fields = self.fields.clone();
         Ok(())
     }
@@ -673,6 +684,7 @@ impl RuntimeReasoningState {
             self.metrics.reasoning_state_noop_update_count += 1;
             return None;
         }
+        self.charge.set(None);
         let mut before = Fields::default();
         let mut after = Fields::default();
         for (index, value) in wanted.iter().enumerate() {
