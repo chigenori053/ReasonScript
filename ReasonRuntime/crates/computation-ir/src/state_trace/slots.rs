@@ -134,16 +134,13 @@ impl TraceState {
         path
     }
 
-    // Keep public event order lexicographic in dense JSON Pointer segments.
+    // A mutation can have multiple physical targets. Logical ordering
+    // is applied after expanding their shared parent bindings.
     pub(super) fn paths(&self, owner: &super::Value) -> Vec<Path> {
-        let Some(paths) = super::identity(owner).and_then(|id| self.aliases.get(&id)) else {
-            return Vec::new();
-        };
-        let mut paths: Vec<_> = paths.iter().cloned().collect();
-        if paths.len() > 1 && !self.sparse.is_empty() {
-            paths.sort_by_cached_key(|p| self.wire_path(p));
-        }
-        paths
+        super::identity(owner)
+            .and_then(|id| self.aliases.get(&id))
+            .map(|paths| paths.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub(super) fn install(&mut self, path: &Path, slots: Slots) {
@@ -160,29 +157,29 @@ impl TraceState {
     // Materialize only the requested subtree. Compact descendants before
     // their parents, while physical paths still point to the right rows.
     pub(super) fn dense_at<'a>(&'a self, path: &Path) -> Cow<'a, Json> {
-        let mut result = Cow::Borrowed(self.state[&path[0]].pointer(&pointer(&path[1..])).unwrap());
-        let nested = self
-            .sparse
+        let mut result = Cow::Borrowed(self.root(&path[0]).pointer(&pointer(&path[1..])).unwrap());
+        for (p, root) in self
+            .store
+            .links
             .range(path.clone()..)
             .take_while(|(p, _)| p.starts_with(path))
-            .collect::<Vec<_>>();
-        for (p, slots) in nested.into_iter().rev() {
-            slots.compact(
-                result
-                    .to_mut()
-                    .pointer_mut(&pointer(&p[path.len()..]))
-                    .unwrap()
-                    .as_array_mut()
-                    .unwrap(),
-            );
+        {
+            let child = self.dense_at(&vec![root.clone()]).into_owned();
+            *result
+                .to_mut()
+                .pointer_mut(&pointer(&p[path.len()..]))
+                .unwrap() = child;
+        }
+        if let Some(slots) = self.sparse.get(path) {
+            slots.compact(result.to_mut().as_array_mut().unwrap());
         }
         result
     }
 
     pub(crate) fn into_dense(mut self) -> Self {
-        for (path, slots) in std::mem::take(&mut self.sparse).into_iter().rev() {
-            slots.compact(self.trace_rows(&path));
-        }
+        self.state = self.expanded();
+        self.store = Default::default();
+        self.sparse.clear();
         self.slot_bytes = 0;
         self
     }

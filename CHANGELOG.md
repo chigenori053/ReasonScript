@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Share live native map and set JSON across aliases in each delta or
+  sampled trace frame. Managed memory counts shared bodies once and
+  accounts for each reference. Trace events and checkpoints keep their
+  expanded representation.
+
 - Keep native collection rows and aliases in stable slots between
   compactions in delta and sampled traces. Events, hashes and saved
   checkpoints retain dense indices. Managed memory now includes sparse

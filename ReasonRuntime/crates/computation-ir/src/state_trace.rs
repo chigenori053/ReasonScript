@@ -2,6 +2,7 @@
 //! retain hashes and changes, never a copy of the whole environment.
 
 mod keyed;
+mod shared;
 mod slots;
 use slots::Slots;
 
@@ -144,9 +145,7 @@ pub struct TraceState {
     #[serde(skip)]
     keyed: bool,
     #[serde(skip)]
-    native: BTreeSet<Path>,
-    #[serde(skip)]
-    native_bytes: u64,
+    store: shared::Store,
     #[serde(skip)]
     sparse: BTreeMap<Path, Slots>,
     #[serde(skip)]
@@ -169,26 +168,20 @@ pub struct TraceState {
 
 impl TraceState {
     pub(crate) fn restore_aliases(&mut self, new: &mut Self) -> Result<(), RuntimeError> {
-        // Execution checkpoints retain the dense wire representation.
-        // Restore sparse parents first, then their physical descendants.
-        for (path, slots) in &new.sparse {
-            let rows = self
-                .state
-                .get_mut(&path[0])
-                .and_then(|v| v.pointer_mut(&pointer(&path[1..])))
-                .and_then(Json::as_array_mut)
-                .filter(|rows| rows.len() == slots.live)
-                .ok_or_else(|| {
-                    RuntimeError::new("RT-CHECKPOINT-001", "invalid trace collection rows")
-                })?;
-            slots.expand(rows);
+        // Checkpoints carry dense JSON. Rebuild identity links from the
+        // restored VM values, never by comparing serialized values.
+        if !new.matches_dense(&self.state) {
+            return Err(RuntimeError::new(
+                "RT-CHECKPOINT-001",
+                "trace bindings differ from restored frame",
+            ));
         }
+        self.state = std::mem::take(&mut new.state);
+        self.store = std::mem::take(&mut new.store);
         self.sparse = std::mem::take(&mut new.sparse);
         self.slot_bytes = new.slot_bytes;
         self.aliases = std::mem::take(&mut new.aliases);
         self.keyed = new.keyed;
-        self.native = std::mem::take(&mut new.native);
-        self.native_bytes = new.native_bytes;
         Ok(())
     }
     pub(crate) fn managed_bytes(&self) -> u64 {
@@ -199,25 +192,36 @@ impl TraceState {
                 .values()
                 .map(|s| (s.len - s.live) as u64)
                 .sum::<u64>();
-            let sizes = (encoded(&self.state) - 5 * holes, encoded(&self.changes));
+            let sizes = (
+                encoded(&self.state) + self.store.data.values().map(encoded).sum::<u64>()
+                    - 5 * holes,
+                encoded(&self.changes),
+            );
             self.charges.set(Some(sizes));
             sizes
         });
-        state + changes + self.native_bytes + self.slot_bytes
+        state + changes + self.store.bytes + self.slot_bytes
     }
     pub(crate) fn scan_managed_bytes(&self) -> u64 {
-        let dense = if self.sparse.is_empty() {
-            encoded(&self.state)
-        } else {
-            encoded(&self.checkpoint())
-        };
-        dense.saturating_add(encoded(&self.changes))
+        let mut total = encoded(&self.state) + encoded(&self.changes);
+        for (name, value) in &self.store.data {
+            let path = vec![name.clone()];
+            total += shared::COLLECTION_HEADER;
+            if let Some(slots) = self.sparse.get(&path) {
+                let mut rows = value.as_array().unwrap().clone();
+                slots.compact(&mut rows);
+                total += encoded(&rows) + encoded(&path) + slots.extra();
+            } else {
+                total += encoded(value);
+            }
+        }
+        total
             + self
-                .sparse
-                .iter()
-                .map(|(p, s)| encoded(p) + s.extra())
+                .store
+                .links
+                .keys()
+                .map(|p| encoded(p) + crate::vm::managed_memory::SLOT)
                 .sum::<u64>()
-            + self.native.iter().map(encoded).sum::<u64>()
     }
 
     pub fn new<'v>(env: impl IntoIterator<Item = (&'v str, &'v Value)>) -> Self {
@@ -249,17 +253,7 @@ impl TraceState {
     }
 
     pub fn checkpoint(&self) -> Json {
-        let mut state = json!(self.state);
-        for (p, slots) in self.sparse.iter().rev() {
-            slots.compact(
-                state
-                    .pointer_mut(&pointer(p))
-                    .unwrap()
-                    .as_array_mut()
-                    .unwrap(),
-            );
-        }
-        state
+        Json::Object(self.expanded().into_iter().collect())
     }
 
     pub fn begin(&mut self, loop_id: &str, iteration: i64) {
@@ -314,12 +308,17 @@ impl TraceState {
         if !visible(name) {
             return;
         }
-        let path = vec![name.to_owned()];
+        if matches!(value, Value::Collection(_)) && previous.and_then(identity) == identity(value) {
+            return;
+        }
+        let path = vec![shared::binding(name)];
         if let Some(previous) = previous {
             self.register(previous, &path, false);
         }
-        self.replace(&path, to_json(value));
+        let mut edits = Vec::new();
+        self.replace(&path, value, &mut edits);
         self.register(value, &path, true);
+        self.emit_edits(edits);
     }
 
     /// A mutable object can be reachable through several bindings, nested
@@ -332,13 +331,29 @@ impl TraceState {
         previous: Option<&Value>,
         value: &Value,
     ) {
+        let mut edits = Vec::new();
         for mut path in self.paths(owner) {
             path.extend_from_slice(suffix);
             if let Some(previous) = previous {
                 self.register(previous, &path, false);
             }
-            self.replace(&path, to_json(value));
+            self.replace(&path, value, &mut edits);
             self.register(value, &path, true);
+        }
+        self.emit_edits(edits);
+    }
+
+    fn emit_edits(&mut self, mut edits: Vec<(Path, Vec<Json>)>) {
+        if edits.is_empty() {
+            return;
+        }
+        edits.sort_by(|a, b| a.0.cmp(&b.0));
+        let start = self.changes.len();
+        for (_, mut group) in edits {
+            self.changes.append(&mut group);
+        }
+        if let Some((state, changes)) = self.charges.get() {
+            self.update_charges(state, changes, start);
         }
     }
 
@@ -359,31 +374,39 @@ impl TraceState {
             } else {
                 return;
             }
+            if matches!(value, Value::Collection(_)) {
+                self.share(value, id, path, add);
+                return;
+            }
         }
         self.register_children(value, path, add);
     }
 
     pub(crate) fn collection_append(&mut self, owner: &Value, row: &Value) {
-        for path in self.paths(owner) {
+        if let Some(path) = self.collection_root(owner) {
             let slot = self.trace_rows(&path).len();
             let index = self.sparse.get(&path).map_or(slot, |s| s.live);
-            let child = row_path(&self.wire_path(&path), index);
             let value = to_json(row);
-            let scope = self.scope(&path);
-            let mut delta = match &scope {
-                Some(s) if s.direct() => {
-                    let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
-                    let rows = self.trace_rows(&path);
-                    keyed::edit(&s.path, index + 1, &value, prev.map(|i| &rows[i]), None)
-                }
-                Some(s) => s.enclosing_hash(self),
-                None => {
-                    let mut delta = length_delta(&child[..child.len() - 1], index, index + 1);
-                    hash_tree(&child, &value, &mut delta);
-                    delta
-                }
-            };
-            self.record_row(&child, &value, true, index > 0);
+            let views = self.views(&path);
+            let mut delta = [0; 32];
+            for view in &views {
+                let child = row_path(&view.wire, index);
+                let change = match &view.scope {
+                    Some(s) if s.direct() => {
+                        let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
+                        let rows = self.trace_rows(&path);
+                        keyed::edit(&s.path, index + 1, &value, prev.map(|i| &rows[i]), None)
+                    }
+                    Some(s) => s.enclosing_hash(self),
+                    None => {
+                        let mut delta = length_delta(&child[..child.len() - 1], index, index + 1);
+                        hash_tree(&child, &value, &mut delta);
+                        delta
+                    }
+                };
+                xor(&mut delta, &change);
+            }
+            self.record_row(&views, index, &value, true, index > 0);
             self.trace_rows(&path).push(value);
             if let Some(slots) = self.sparse.get_mut(&path) {
                 self.slot_bytes -= slots.extra();
@@ -391,7 +414,11 @@ impl TraceState {
                 self.slot_bytes += slots.extra();
             }
             self.register(row, &row_path(&path, slot), true);
-            if let Some(s) = scope.filter(|s| !s.direct()) {
+            for s in views
+                .iter()
+                .filter_map(|v| v.scope.as_ref())
+                .filter(|s| !s.direct())
+            {
                 xor(&mut delta, &s.enclosing_hash(self));
             }
             xor(&mut self.digest, &delta);
@@ -417,12 +444,10 @@ impl TraceState {
         };
         let c = c.borrow();
         let len = c.len();
-        for path in self.paths(owner) {
+        if let Some(path) = self.collection_root(owner) {
             control.check()?;
-            let wire = self.wire_path(&path);
             let index = self.sparse.get(&path).map_or(slot, |s| s.rank(slot));
-            let child = row_path(&wire, index);
-            let scope = self.scope(&path);
+            let views = self.views(&path);
             // Detach the removed subtree in dense form for hashing and replay.
             if c.map {
                 self.register(
@@ -431,55 +456,64 @@ impl TraceState {
                     false,
                 );
             }
-            let mut delta = match &scope {
-                Some(s) if s.direct() => {
-                    let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
-                    let next = (index + 1 < len).then(|| self.physical(&path, index + 1));
-                    let rows = self.trace_rows(&path);
-                    keyed::edit(
-                        &s.path,
-                        len,
-                        &rows[slot],
-                        prev.map(|i| &rows[i]),
-                        next.map(|i| &rows[i]),
-                    )
-                }
-                Some(s) => s.enclosing_hash(self),
-                None => {
-                    let mut delta = length_delta(&wire, len, len - 1);
-                    let rows = self.state[&path[0]]
-                        .pointer(&pointer(&path[1..]))
-                        .unwrap()
-                        .as_array()
-                        .unwrap();
-                    hash_tree(&child, &rows[slot], &mut delta);
-                    let mut ordinal = index;
-                    let has_nested = self
-                        .sparse
-                        .range((
-                            std::ops::Bound::Excluded(path.clone()),
-                            std::ops::Bound::Unbounded,
-                        ))
-                        .next()
-                        .is_some_and(|(p, _)| p.starts_with(&path));
-                    for (i, item) in c.rows[slot + 1..].iter().enumerate() {
-                        control.check()?;
-                        if item.is_none() {
-                            continue;
-                        }
-                        let physical = slot + 1 + i;
-                        ordinal += 1;
-                        let row = if !has_nested {
-                            std::borrow::Cow::Borrowed(&rows[physical])
-                        } else {
-                            self.dense_at(&row_path(&path, physical))
-                        };
-                        hash_tree(&row_path(&wire, ordinal), &row, &mut delta);
-                        hash_tree(&row_path(&wire, ordinal - 1), &row, &mut delta);
+            let mut delta = [0; 32];
+            for view in &views {
+                control.check()?;
+                let wire = &view.wire;
+                let child = row_path(wire, index);
+                let change = match &view.scope {
+                    Some(s) if s.direct() => {
+                        let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
+                        let next = (index + 1 < len).then(|| self.physical(&path, index + 1));
+                        let rows = self.trace_rows(&path);
+                        keyed::edit(
+                            &s.path,
+                            len,
+                            &rows[slot],
+                            prev.map(|i| &rows[i]),
+                            next.map(|i| &rows[i]),
+                        )
                     }
-                    delta
-                }
-            };
+                    Some(s) => s.enclosing_hash(self),
+                    None => {
+                        let mut delta = length_delta(&wire, len, len - 1);
+                        let rows = self
+                            .root(&path[0])
+                            .pointer(&pointer(&path[1..]))
+                            .unwrap()
+                            .as_array()
+                            .unwrap();
+                        hash_tree(&child, &rows[slot], &mut delta);
+                        let mut ordinal = index;
+                        let has_nested = self
+                            .store
+                            .links
+                            .range((
+                                std::ops::Bound::Excluded(path.clone()),
+                                std::ops::Bound::Unbounded,
+                            ))
+                            .next()
+                            .is_some_and(|(p, _)| p.starts_with(&path));
+                        for (i, item) in c.rows[slot + 1..].iter().enumerate() {
+                            control.check()?;
+                            if item.is_none() {
+                                continue;
+                            }
+                            let physical = slot + 1 + i;
+                            ordinal += 1;
+                            let row = if !has_nested {
+                                std::borrow::Cow::Borrowed(&rows[physical])
+                            } else {
+                                self.dense_at(&row_path(&path, physical))
+                            };
+                            hash_tree(&row_path(&wire, ordinal), &row, &mut delta);
+                            hash_tree(&row_path(&wire, ordinal - 1), &row, &mut delta);
+                        }
+                        delta
+                    }
+                };
+                xor(&mut delta, &change);
+            }
             let old = self.trace_rows(&path)[slot].take();
             if c.needs_compaction() {
                 let mut slots = self.detach(&path).unwrap_or_else(|| Slots::dense(len));
@@ -493,11 +527,15 @@ impl TraceState {
                 slots.remove(slot);
                 self.install(&path, slots);
             }
-            if let Some(s) = scope.filter(|s| !s.direct()) {
+            for s in views
+                .iter()
+                .filter_map(|v| v.scope.as_ref())
+                .filter(|s| !s.direct())
+            {
                 xor(&mut delta, &s.enclosing_hash(self));
             }
             xor(&mut self.digest, &delta);
-            self.record_row(&child, &old, false, len > 1);
+            self.record_row(&views, index, &old, false, len > 1);
         }
         Ok(())
     }
@@ -510,15 +548,9 @@ impl TraceState {
         slot: usize,
         control: &ExecutionControl,
     ) -> Result<(), RuntimeError> {
-        // Unregister before moving JSON, then register the relocated
-        // subtrees. Nested sparse collections follow their parent.
-        for add in [false, true] {
-            if add {
-                slots.compact(self.trace_rows(path));
-            }
-            if !c.map {
-                continue;
-            }
+        // Move left to right, retargeting links without ever materializing
+        // nested collection payloads in the relocated rows.
+        if c.map {
             let mut dense = 0;
             for (i, item) in c.rows.iter().enumerate() {
                 control.check()?;
@@ -526,17 +558,17 @@ impl TraceState {
                 if i == slot {
                     continue;
                 }
-                if dense != i {
-                    let child = row_path(path, if add { dense } else { i });
-                    self.register(row, &child, add);
+                if i != dense {
+                    self.relocate(row, &row_path(path, i), dense);
                     #[cfg(test)]
-                    if add {
+                    {
                         self.rebound += 1;
                     }
                 }
                 dense += 1;
             }
         }
+        slots.compact(self.trace_rows(path));
         #[cfg(test)]
         {
             self.moved += slots.live;
@@ -545,23 +577,29 @@ impl TraceState {
     }
 
     fn trace_rows(&mut self, path: &Path) -> &mut Vec<Json> {
-        self.state
-            .get_mut(&path[0])
-            .unwrap()
-            .pointer_mut(&pointer(&path[1..]))
-            .and_then(Json::as_array_mut)
+        self.target(path)
+            .as_array_mut()
             .expect("registered collection path")
     }
 
-    fn record_row(&mut self, child: &Path, row: &Json, add: bool, comma: bool) {
+    fn record_row(
+        &mut self,
+        views: &[shared::View],
+        index: usize,
+        row: &Json,
+        add: bool,
+        comma: bool,
+    ) {
         let start = self.changes.len();
         if self.previous_hash.is_some() {
-            diff(
-                (!add).then_some(row),
-                add.then_some(row),
-                child,
-                &mut self.changes,
-            );
+            for view in views {
+                diff(
+                    (!add).then_some(row),
+                    add.then_some(row),
+                    &row_path(&view.wire, index),
+                    &mut self.changes,
+                );
+            }
         }
         if let Some((state, changes)) = self.charges.get() {
             let bytes = encoded(row) + u64::from(comma);
@@ -580,13 +618,6 @@ impl TraceState {
     fn register_children(&mut self, value: &Value, path: &Path, add: bool) {
         match value {
             Value::Collection(c) => {
-                if self.keyed {
-                    if add && self.native.insert(path.clone()) {
-                        self.native_bytes += encoded(path);
-                    } else if !add && self.native.remove(path) {
-                        self.native_bytes -= encoded(path);
-                    }
-                }
                 let c = c.borrow();
                 if add && c.rows.len() != c.len() {
                     let mut slots = Slots::dense(c.rows.len());
@@ -611,81 +642,100 @@ impl TraceState {
                     }
                 }
             }
+            _ => Self::visit_children(value, path, |item, child| self.register(item, child, add)),
+        }
+    }
+
+    fn visit_children(value: &Value, path: &Path, mut visit: impl FnMut(&Value, &Path)) {
+        match value {
             Value::MapEntry(items) | Value::Array(items) => {
                 for (index, item) in items.borrow().iter().enumerate() {
                     let mut child = path.clone();
                     child.push(index.to_string());
-                    self.register(item, &child, add);
+                    visit(item, &child);
                 }
             }
             Value::Struct(value) => {
                 for (name, field) in value.fields.borrow().iter() {
                     let mut child = path.clone();
                     child.extend(["fields".to_owned(), name.clone()]);
-                    self.register(field, &child, add);
+                    visit(field, &child);
                 }
             }
             Value::Optional(Some(value)) => {
                 let mut child = path.clone();
                 child.push("value".to_owned());
-                self.register(value, &child, add);
+                visit(value, &child);
             }
             _ => {}
         }
     }
 
-    fn replace(&mut self, path: &Path, value: Json) {
-        let wire = self.wire_path(path);
-        let scope = self.scope(path);
-        let mut contribution = scope.as_ref().map_or([0; 32], |s| s.enclosing_hash(self));
+    fn replace(&mut self, path: &Path, value: &Value, edits: &mut Vec<(Path, Vec<Json>)>) {
+        let views = self.views(path);
+        let mut contribution = [0; 32];
+        for view in &views {
+            if let Some(s) = &view.scope {
+                if !s.direct() {
+                    xor(&mut contribution, &s.enclosing_hash(self));
+                }
+            }
+        }
+        // A direct alias can hash/diff the shared rows by reference.
+        // Only the link placeholder belongs in the binding table.
+        let reuse = if path.len() == 1 {
+            self.collection_root(value)
+        } else {
+            None
+        };
+        let json = if reuse.is_some() {
+            Json::Null
+        } else {
+            to_json(value)
+        };
         let old = if path.len() == 1 {
-            self.state.insert(path[0].clone(), value)
+            self.state.insert(path[0].clone(), json)
         } else {
-            let root = self.state.get_mut(&path[0]).expect("registered trace root");
-            let target = root
-                .pointer_mut(&pointer(&path[1..]))
-                .expect("registered trace path");
-            Some(std::mem::replace(target, value))
+            Some(std::mem::replace(self.target(path), json))
         };
-        let current = if path.len() == 1 {
-            &self.state[&path[0]]
-        } else {
-            self.state[&path[0]]
-                .pointer(&pointer(&path[1..]))
-                .expect("registered trace path")
-        };
-        if old.as_ref() == Some(current) {
+        let stored = self.root(&path[0]).pointer(&pointer(&path[1..])).unwrap();
+        let shared = reuse.as_ref().map(|p| self.dense_at(p));
+        let current = shared.as_deref().unwrap_or(stored);
+        if shared.is_none() && old.as_ref() == Some(current) {
             return;
         }
-        match scope {
-            Some(s) if !s.direct() => xor(&mut contribution, &s.enclosing_hash(self)),
-            Some(s) => {
-                if let Some(old) = &old {
-                    keyed::tree(&s.path, old, &mut contribution);
+        for view in views {
+            match view.scope {
+                Some(s) if !s.direct() => xor(&mut contribution, &s.enclosing_hash(self)),
+                Some(s) => {
+                    if let Some(old) = &old {
+                        keyed::tree(&s.path, old, &mut contribution);
+                    }
+                    keyed::tree(&s.path, current, &mut contribution);
                 }
-                keyed::tree(&s.path, current, &mut contribution);
-            }
-            None => {
-                if let Some(old) = &old {
-                    hash_tree(&wire, old, &mut contribution);
+                None => {
+                    if let Some(old) = &old {
+                        hash_tree(&view.wire, old, &mut contribution);
+                    }
+                    hash_tree(&view.wire, current, &mut contribution);
                 }
-                hash_tree(&wire, current, &mut contribution);
             }
-        }
-        xor(&mut self.digest, &contribution);
-        let start = self.changes.len();
-        if self.previous_hash.is_some() {
-            diff(old.as_ref(), Some(current), &wire, &mut self.changes);
+            if self.previous_hash.is_some() {
+                let mut group = Vec::new();
+                diff(old.as_ref(), Some(current), &view.wire, &mut group);
+                edits.push((view.wire, group));
+            }
         }
         if let Some((mut state, changes)) = self.charges.get() {
-            state += encoded(current);
+            state += encoded(stored);
             if let Some(old) = old.as_ref() {
                 state -= encoded(old);
             } else {
                 state += encoded(&path[0]) + 1 + u64::from(self.state.len() > 1);
             }
-            self.update_charges(state, changes, start);
+            self.charges.set(Some((state, changes)));
         }
+        xor(&mut self.digest, &contribution);
     }
 }
 
@@ -898,7 +948,8 @@ mod tests {
         };
         for keyed in [true, false] {
             let mut state = TraceState::with_hash([("m", &owner)], keyed);
-            let before = &state.state["m"][129] as *const Json;
+            let root = state.collection_root(&owner).unwrap();
+            let before = &state.root(&root[0])[129] as *const Json;
             // Borrowing the survivor detects any re-registration of its fields.
             let guard = last.borrow_mut();
             let slot = usize::from(!keyed);
@@ -907,8 +958,8 @@ mod tests {
                 .unwrap();
             c.borrow_mut().remove(slot).unwrap();
             drop(guard);
-            assert_eq!(&state.state["m"][129] as *const Json, before);
-            assert_eq!(state.state["m"][129], json!([129, 129]));
+            assert_eq!(&state.root(&root[0])[129] as *const Json, before);
+            assert_eq!(state.root(&root[0])[129], json!([129, 129]));
             assert_eq!((state.moved, state.rebound), (0, 0));
             assert_eq!(state.checkpoint()["m"], to_json(&owner));
         }
@@ -935,7 +986,7 @@ mod tests {
                         .unwrap();
                     work += HASHED_LEAVES.with(|count| count.get());
                     c.borrow_mut().remove(slot).unwrap();
-                    if let Some(slots) = state.sparse.get(&vec!["xs".to_owned()]) {
+                    if let Some(slots) = state.sparse.get(&state.collection_root(&owner).unwrap()) {
                         assert!(slots.len < 2 * slots.live);
                     }
                     if (n - i - 1).is_power_of_two() || i + 1 == n {

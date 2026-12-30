@@ -1,0 +1,271 @@
+//! Per-frame backing store. A link occupies a null slot in its parent.
+//! Only native collection identity can create a link, never JSON equality.
+//! Internal roots are frame-local and never appear on the wire.
+use super::{encoded, identity, keyed::Scope, pointer, Identity, Json, Path, TraceState, Value};
+use crate::vm::managed_memory::SLOT;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+// Charge the in-tree JSON null separately from the link and its path.
+const NULL_BYTES: u64 = 4;
+pub(super) const COLLECTION_HEADER: u64 = 24;
+
+#[derive(Default)]
+pub(super) struct Store {
+    pub data: BTreeMap<String, Json>,
+    pub links: BTreeMap<Path, String>,
+    owners: HashMap<String, Identity>,
+    roots: HashMap<Identity, String>,
+    next: u64,
+    pub bytes: u64,
+}
+
+pub(super) struct View {
+    pub wire: Path,
+    pub scope: Option<Scope>,
+}
+
+pub(super) fn binding(name: &str) -> String {
+    if name.starts_with('\0') {
+        format!("\0{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn public(name: &str) -> &str {
+    name.strip_prefix('\0').unwrap_or(name)
+}
+
+impl TraceState {
+    pub(super) fn root(&self, name: &str) -> &Json {
+        self.store
+            .data
+            .get(name)
+            .unwrap_or_else(|| &self.state[name])
+    }
+
+    pub(super) fn target(&mut self, path: &Path) -> &mut Json {
+        let root = self
+            .store
+            .data
+            .get_mut(&path[0])
+            .or_else(|| self.state.get_mut(&path[0]))
+            .expect("registered trace root");
+        root.pointer_mut(&pointer(&path[1..]))
+            .expect("registered trace path")
+    }
+
+    pub(super) fn collection_root(&self, owner: &Value) -> Option<Path> {
+        self.store
+            .roots
+            .get(&identity(owner)?)
+            .map(|root| vec![root.clone()])
+    }
+
+    pub(super) fn share(&mut self, value: &Value, id: Identity, path: &Path, add: bool) {
+        if add {
+            let row = self.target(path).take();
+            let root = if let Some(root) = self.store.roots.get(&id) {
+                let root = root.clone();
+                if let Some((state, changes)) = self.charges.get() {
+                    self.charges
+                        .set(Some((state + NULL_BYTES - encoded(&row), changes)));
+                }
+                root
+            } else {
+                // Fixed width keeps path charges independent of binding order
+                // and checkpoint reconstruction. No VM address is serialized.
+                self.store.next += 1;
+                let root = format!("\0{:016x}", self.store.next);
+                self.store.roots.insert(id, root.clone());
+                self.store.owners.insert(root.clone(), id);
+                self.store.data.insert(root.clone(), row);
+                self.store.bytes += COLLECTION_HEADER;
+                if let Some((state, changes)) = self.charges.get() {
+                    self.charges.set(Some((state + NULL_BYTES, changes)));
+                }
+                self.register_children(value, &vec![root.clone()], true);
+                root
+            };
+            self.store.bytes += SLOT + encoded(path);
+            self.store.links.insert(path.clone(), root);
+        } else {
+            let root = self.store.links.remove(path).expect("registered link");
+            self.store.bytes -= SLOT + encoded(path);
+            let storage = vec![root.clone()];
+            let row = if self.aliases.contains_key(&id) {
+                let row = self.dense_at(&storage).into_owned();
+                if let Some((state, changes)) = self.charges.get() {
+                    self.charges
+                        .set(Some((state + encoded(&row) - NULL_BYTES, changes)));
+                }
+                row
+            } else {
+                self.register_children(value, &storage, false);
+                self.store.roots.remove(&id);
+                self.store.owners.remove(&root);
+                self.store.bytes -= COLLECTION_HEADER;
+                if let Some((state, changes)) = self.charges.get() {
+                    self.charges.set(Some((state - NULL_BYTES, changes)));
+                }
+                self.store.data.remove(&root).unwrap()
+            };
+            *self.target(path) = row;
+        }
+    }
+
+    // Walk outward through parent links. Materialize path names, never the
+    // shared JSON payload, for edits visible through several bindings.
+    fn project(&self, path: &Path, views: &mut Vec<View>) {
+        let mut wire = self.wire_path(path);
+        let scope = self.scope(path);
+        if let Some(owner) = self.store.owners.get(&path[0]) {
+            let start = views.len();
+            for parent in &self.aliases[owner] {
+                self.project(parent, views);
+            }
+            for view in &mut views[start..] {
+                view.wire.extend_from_slice(&wire[1..]);
+                if let (Some(prefix), Some(local)) = (&mut view.scope, &scope) {
+                    if prefix.direct() {
+                        prefix.path.extend_from_slice(&local.path[1..]);
+                        prefix.enclosing = local.enclosing.clone();
+                    }
+                }
+            }
+        } else {
+            wire[0] = public(&wire[0]).to_owned();
+            let mut scope = scope;
+            if let Some(s) = &mut scope {
+                s.path[0] = wire[0].clone();
+            }
+            views.push(View { wire, scope });
+        }
+    }
+
+    pub(super) fn views(&self, path: &Path) -> Vec<View> {
+        let mut views = Vec::new();
+        self.project(path, &mut views);
+        views.sort_by(|a, b| a.wire.cmp(&b.wire));
+        // Two links can share an enclosing ordinary array. Its before/after
+        // hash covers both edits together, so apply that contribution once.
+        let mut seen = BTreeSet::new();
+        for view in &mut views {
+            if let Some(scope) = &mut view.scope {
+                if !scope.direct() && !seen.insert(scope.path.clone()) {
+                    scope.skip = true;
+                }
+            }
+        }
+        views
+    }
+
+    pub(super) fn relocate(&mut self, value: &Value, old: &Path, ordinal: usize) {
+        if let Some(id) = identity(value) {
+            let paths = self.aliases.get_mut(&id).expect("registered row");
+            let mut new = old.clone();
+            new[1] = ordinal.to_string();
+            paths.remove(old);
+            paths.insert(new.clone());
+            if matches!(value, Value::Collection(_)) {
+                let root = self.store.links.remove(old).expect("registered child");
+                self.store.bytes = self.store.bytes - encoded(old) + encoded(&new);
+                self.store.links.insert(new, root);
+                return;
+            }
+        }
+        Self::visit_children(value, old, |item, child| {
+            self.relocate(item, child, ordinal)
+        });
+    }
+
+    pub(super) fn matches_dense(&self, saved: &BTreeMap<String, Json>) -> bool {
+        saved.len() == self.state.len()
+            && self.state.keys().all(|name| {
+                saved
+                    .get(public(name))
+                    .is_some_and(|value| value == self.dense_at(&vec![name.clone()]).as_ref())
+            })
+    }
+
+    pub(super) fn expanded(&self) -> BTreeMap<String, Json> {
+        self.state
+            .keys()
+            .map(|name| {
+                (
+                    public(name).to_owned(),
+                    self.dense_at(&vec![name.clone()]).into_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collection::Collection;
+    use crate::vm::ExecutionControl;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn sparse_aliases_share_one_body_until_the_last_reference_is_rebound() {
+        let values: Vec<_> = (0..16).map(Value::Int).collect();
+        let make = || {
+            Rc::new(RefCell::new(
+                Collection::build(false, &values, || Ok(())).unwrap(),
+            ))
+        };
+        let c = make();
+        let x = Value::Collection(c.clone());
+        let equal = Value::Collection(make());
+        let mut trace = TraceState::with_hash([("x", &x), ("y", &x), ("other", &equal)], true);
+        assert_eq!(trace.store.data.len(), 2);
+        trace.managed_bytes();
+        trace
+            .collection_remove(&x, 0, &ExecutionControl::default())
+            .unwrap();
+        c.borrow_mut().remove(0).unwrap();
+        let wrapper = Value::Array(Rc::new(RefCell::new(vec![x.clone(), x.clone()])));
+        trace.assign("a", None, &wrapper);
+        assert_eq!(trace.store.links.len(), 5);
+        assert_eq!(trace.sparse.len(), 1);
+        assert_eq!(trace.store.data.len(), 2);
+        assert_eq!(trace.checkpoint()["a"][0], trace.checkpoint()["y"]);
+        assert_ne!(trace.checkpoint()["x"], trace.checkpoint()["other"]);
+        assert_eq!(trace.managed_bytes(), trace.scan_managed_bytes());
+        for name in ["x", "y"] {
+            trace.assign(name, Some(&x), &equal);
+        }
+        assert_eq!(trace.sparse.len(), 1);
+        trace.assign("a", Some(&wrapper), &Value::Null);
+        assert!(trace.sparse.is_empty());
+        assert_eq!(trace.store.data.len(), 1);
+        for name in ["x", "y", "other"] {
+            trace.assign(name, Some(&equal), &Value::Null);
+        }
+        assert!(trace.store.links.is_empty() && trace.store.data.is_empty());
+        assert!(trace.store.owners.is_empty() && trace.store.roots.is_empty());
+        assert!(trace.aliases.is_empty());
+        assert_eq!((trace.slot_bytes, trace.store.bytes), (0, 0));
+        assert_eq!(trace.managed_bytes(), trace.scan_managed_bytes());
+    }
+
+    #[test]
+    fn alias_assignment_reuses_dense_rows_without_revisiting_vm_entries() {
+        let mut c = Collection::build(true, &[], || Ok(())).unwrap();
+        let Value::MapEntry(pair) = c.append(&Value::Int(1), Some(&Value::Int(7))).unwrap() else {
+            unreachable!()
+        };
+        let owner = Value::Collection(Rc::new(RefCell::new(c)));
+        let mut trace = TraceState::new([("first", &owner)]);
+        let _guard = pair.borrow_mut();
+        trace.assign("second", None, &owner);
+        assert_eq!(trace.store.data.len(), 1);
+        assert_eq!(trace.checkpoint()["second"], serde_json::json!([[1, 7]]));
+        assert_eq!(
+            trace.aliases[&identity(&Value::MapEntry(pair.clone())).unwrap()].len(),
+            1
+        );
+    }
+}

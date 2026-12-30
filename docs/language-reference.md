@@ -517,13 +517,23 @@ native map or set takes constant hash work per visible alias, including
 when other rows shift. A sequence of front removals takes linear hash work.
 The default `positional` mode can take quadratic hash work in that case.
 
+Within one traced function frame, aliases of a native map or set share
+one live JSON representation, including its sparse index and map entries.
+This also applies to collections reached through other maps, ordinary
+arrays or struct fields. Equal but independently created collections
+remain separate. Rebinding one variable leaves other references intact.
+The final reference releases the shared trace storage. Suspended callers
+keep their own frame state.
+
 The trace keeps JSON rows and alias paths in physical slots until the
 VM compacts the collection. The first vacancy creates an index with one
 block per 64 slots. Subsequent lookups between physical slots and visible
 indices take O(log n) time. When at least half the slots are vacant,
 compaction moves surviving rows and updates affected aliases. Trace
 events and checkpoints always expose dense indices in insertion order.
-Resuming rebuilds the index from the VM rows.
+Resuming rebuilds the index and sharing relationships from VM identities.
+Events, JSONL records and checkpoints still expand all visible paths.
+Their sizes and the trace byte limit are independent of live sharing.
 
 A write inside an ordinary array can rehash that array in keyed mode.
 Initial bindings, compaction, periodic checkpoints and full snapshots
@@ -818,12 +828,14 @@ A retained result or suspended caller keeps its values live.
 - Trace, console, reasoning records and object data contribute logical
   payload sizes. JSON records use compact serialized bytes. Distinct
   recorded snapshots each count even if they describe the same value.
-  Keyed mode counts the compact JSON size of each registered collection
-  path (an array of strings). In both delta and sampled modes, each sparse
-  trace array also counts its path, a 24-byte index header, 16 bytes per
-  block of up to 64 physical slots and 32 bytes per vacant slot. These
-  charges apply to managed memory. The trace byte budget still uses the
-  dense event payloads.
+  In delta and sampled modes, each frame counts one compact JSON body
+  and a 24-byte header per distinct live native collection. A reference
+  uses a JSON null placeholder in the parent, a 32-byte slot and the
+  compact JSON size of the local path (an array of strings). Nested paths
+  in shared bodies use a fixed-width internal root. Each sparse body also
+  counts its index path, a 24-byte index header, 16 bytes per block of up
+  to 64 physical slots and 32 bytes per vacant slot. Small collections with
+  few aliases may require a larger budget due to reference metadata.
 
 Checks run on frame entry, expression results and instruction boundaries.
 Typed input admission checks minimum slot costs. Range creation and Tensor

@@ -100,7 +100,8 @@ pub(super) struct Scope {
     pub path: Path,
     // An ordinary array may change classification on a write. Recompute
     // that subtree only, never its containing map or sibling bindings.
-    enclosing: Option<Path>,
+    pub enclosing: Option<Path>,
+    pub skip: bool,
 }
 
 impl Scope {
@@ -110,6 +111,9 @@ impl Scope {
 
     pub fn enclosing_hash(&self, state: &TraceState) -> Digest {
         let mut result = [0; 32];
+        if self.skip {
+            return result;
+        }
         if let Some(p) = &self.enclosing {
             tree(&self.path, &state.dense_at(p), &mut result);
         }
@@ -125,12 +129,13 @@ impl TraceState {
         let mut stable = vec![path[0].clone()];
         let mut i = 1;
         if path.len() > 1 {
-            let mut node = &self.state[&path[0]];
+            let mut node = self.root(&path[0]);
             while i < path.len() {
                 if let Json::Array(rows) = node {
-                    if !self.native.contains(&path[..i]) {
+                    if i != 1 || !self.store.data.contains_key(&path[0]) {
                         return Some(Scope {
                             path: stable,
+                            skip: false,
                             enclosing: Some(path[..i].to_vec()),
                         });
                     }
@@ -149,6 +154,7 @@ impl TraceState {
         }
         Some(Scope {
             path: stable,
+            skip: false,
             enclosing: None,
         })
     }

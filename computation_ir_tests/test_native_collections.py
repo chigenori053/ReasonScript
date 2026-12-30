@@ -409,3 +409,92 @@ result = m""")
     external = run(tmp_path, output="history.jsonl")
     restored = restore_trace_file(tmp_path / "history.jsonl", external.metadata)
     assert restored["loop_trace"] == events
+
+
+@pytest.mark.parametrize("kind,baseline", [("map", 332506), ("set", 132592)])
+def test_shared_trace_alias_overhead(kind, baseline):
+    # A zero-trip loop enables state tracking without retaining any events.
+    rows = "\n".join(f"{i}: {i}" if kind == "map" else str(i) for i in range(1024))
+    aliases = "\n".join(f"let a{i} = xs" for i in range(32))
+    ir = program(f"""let xs = {kind} {{
+{rows}
+}}
+{aliases}
+let j = 0
+while j < 0 {{
+  j = j + 1
+}}
+result = xs.length""")
+
+    def execute(enabled, memory=10000000):
+        return run_ir(ir, trace_enabled=enabled, limits={"max_managed_bytes": memory})
+
+    plain, traced = execute(False), execute(True)
+    assert traced.calculation_results == plain.calculation_results == {"Answer": 1024}
+    assert not traced.metadata["loop_trace"]
+    peak = traced.metadata["runtime_metrics"]["peak_managed_bytes"]
+    overhead = peak - plain.metadata["runtime_metrics"]["peak_managed_bytes"]
+    assert 0 < overhead * 10 <= baseline  # Phase 15 release 2c73d27c.
+    assert execute(True, peak).ok
+    assert execute(True, peak - 1).error_code == "RT-BUDGET-003"
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+def test_shared_trace_rebinding_isolation_and_repeated_paths(tmp_path, monkeypatch, keyed):
+    from computation_ir_tests.test_relation_state_runtime import verify_trace
+    from frontend.computation_ir.rust_bridge import restore_trace_file
+
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    ir = program("""let original = map {
+1: 10
+2: 20
+3: 30
+4: 40
+}
+let other = map {
+1: 10
+2: 20
+3: 30
+4: 40
+}
+let keep = original
+let pair = [original, original]
+let i = 0
+while i < 2 {
+  original = other
+  map.remove(keep, i + 1)
+  keep[4] = keep[4] + 1
+  map.insert(keep, i + 5, i)
+  original[1] = 15
+  i = i + 1
+}
+pair[0] = other
+map.remove(other, 3)
+keep[4] = 99
+result = (original, keep, pair)""")
+
+    def execute(checkpoint=None, **opts):
+        return run_ir(ir, cwd=tmp_path, trace_enabled=True, checkpoint=checkpoint,
+                      trace_config={"state_hash": "keyed" if keyed else "positional",
+                                    "checkpoint_interval": 0, **opts},
+                      limits={"max_managed_bytes": 1000000, "max_vm_instructions": 10000,
+                              "max_output_bytes": 1000000})
+
+    whole = execute()
+    left = [[1, 15], [2, 20], [4, 40]]
+    right = [[3, 30], [4, 99], [5, 0], [6, 1]]
+    assert whole.calculation_results == {"Answer": [left, right, [left, right]]}, whole.error_message
+    events = whole.metadata["loop_trace"]
+    state, = verify_trace(events, keyed).values()
+    assert state["original"] == state["other"] == left
+    assert state["keep"] == right and state["pair"] == [left, right]
+    size = whole.metadata["runtime_metrics"]["trace_bytes"]
+    assert execute(max_bytes=size).metadata["loop_trace"] == events
+    assert execute(max_bytes=size-1).metadata["trace_diagnostics"][0]["code"] == "TRACE-BUDGET-001"
+    external = execute(output="shared.jsonl", format="compact")
+    assert restore_trace_file(tmp_path / "shared.jsonl", external.metadata)["loop_trace"] == events
+    step = whole.metadata["runtime_metrics"]["vm_instructions_charged"] // 3
+    assert execute({"output": "base", "after_steps": step}).ok
+    assert execute({"output": "next", "resume": "base", "after_steps": step, "incremental": True}).ok
+    resumed = execute({"resume": "next"})
+    assert resumed.metadata == whole.metadata
