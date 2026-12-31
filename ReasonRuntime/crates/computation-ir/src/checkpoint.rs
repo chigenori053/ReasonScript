@@ -17,6 +17,7 @@ mod values;
 mod delta;
 #[path = "checkpoint_events.rs"]
 mod events;
+const AUTO_FORMAT: &str = "reasonscript-checkpoint/7.0";
 const CHANGE_FORMAT: &str = "reasonscript-checkpoint/6.0";
 const ROW_FORMAT: &str = "reasonscript-checkpoint/5.0";
 const INCREMENTAL_FORMAT: &str = "reasonscript-checkpoint/4.0";
@@ -256,7 +257,9 @@ fn checksum(
 
 impl Vm<'_> {
     fn checkpoint_format(&self) -> &'static str {
-        if self.trace_config.shared_changes {
+        if self.trace_config.auto_changes {
+            AUTO_FORMAT
+        } else if self.trace_config.shared_changes {
             CHANGE_FORMAT
         } else if self.trace_config.row_checkpoints {
             ROW_FORMAT
@@ -455,8 +458,14 @@ impl Vm<'_> {
         };
         let bad = || invalid("invalid checkpoint data");
         let mut snap = self.load_chain(s, path, file)?;
-        if self.trace_config.incremental_checkpoints {
-            events::convert(&mut snap.loop_trace, true, &self.budget.control)?;
+        if self.trace_config.auto_changes || self.trace_config.incremental_checkpoints {
+            events::convert(
+                &mut snap.loop_trace,
+                &mut snap.sampled_tail,
+                self.trace_config.auto_changes,
+                true,
+                &self.budget.control,
+            )?;
         }
         if let Some(profile) = snap.execution_profile {
             if profile != self.execution_profile() {
@@ -684,8 +693,15 @@ impl Vm<'_> {
             .map(|(k, v)| Ok((k.clone(), encoder.add(v)?)))
             .collect::<Result<_, RuntimeError>>()?;
         let mut loop_trace = self.loop_trace.take();
-        if self.trace_config.incremental_checkpoints {
-            events::convert(&mut loop_trace, false, control)?;
+        let mut sampled_tail = self.sampled_tail.take();
+        if self.trace_config.auto_changes || self.trace_config.incremental_checkpoints {
+            events::convert(
+                &mut loop_trace,
+                &mut sampled_tail,
+                self.trace_config.auto_changes,
+                false,
+                control,
+            )?;
         }
         let snap = Snapshot {
             execution_profile: Some(self.execution_profile()),
@@ -703,7 +719,7 @@ impl Vm<'_> {
             peak_frames: self.budget.peak_frames.get(),
             loop_frames: self.loop_frames.take(),
             console_events: self.console_events.take(),
-            sampled_tail: self.sampled_tail.take(),
+            sampled_tail,
             loop_trace,
             tensor_trace: self.tensor_trace.take(),
             complex_trace: self.complex_trace.take(),

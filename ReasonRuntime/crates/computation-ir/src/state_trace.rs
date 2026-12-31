@@ -31,6 +31,7 @@ pub struct TraceConfig {
     pub mode: TraceMode,
     pub keyed_hash: bool,
     pub shared_changes: bool,
+    pub auto_changes: bool,
     pub shared_checkpoints: bool,
     pub incremental_checkpoints: bool,
     pub row_checkpoints: bool,
@@ -44,6 +45,7 @@ impl Default for TraceConfig {
             mode: TraceMode::Delta,
             keyed_hash: false,
             shared_changes: false,
+            auto_changes: false,
             shared_checkpoints: false,
             incremental_checkpoints: false,
             row_checkpoints: false,
@@ -93,14 +95,15 @@ impl TraceConfig {
             None => false,
             Some(Json::String(name)) if name == "expanded" => false,
             Some(Json::String(name))
-                if name == "shared" && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
+                if matches!(name.as_str(), "shared" | "auto")
+                    && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
             {
                 true
             }
             _ => {
                 return Err(RuntimeError::new(
                     "TRACE-DELTA-001",
-                    "change_format must be expanded or shared (delta or sampled only)",
+                    "change_format must be expanded, shared or auto (delta or sampled only)",
                 ))
             }
         };
@@ -121,6 +124,7 @@ impl TraceConfig {
         let mut config = Self {
             shared_checkpoints,
             shared_changes,
+            auto_changes: value["change_format"] == "auto",
             incremental_checkpoints: matches!(
                 value["checkpoint_format"].as_str(),
                 Some("incremental" | "row-delta")
@@ -215,6 +219,8 @@ pub struct TraceState {
     #[serde(skip)]
     pub(crate) shared_changes: bool,
     #[serde(skip)]
+    pub(crate) auto_changes: bool,
+    #[serde(skip)]
     last_paths: Option<usize>,
     // Lazily enabled only by a metered execution. Restore starts cold.
     #[serde(skip)]
@@ -250,6 +256,7 @@ impl TraceState {
         self.aliases = std::mem::take(&mut new.aliases);
         self.keyed = new.keyed;
         self.shared_changes = new.shared_changes;
+        self.auto_changes = new.auto_changes;
         if self.shared_changes {
             self.last_paths = self.changes.iter().rposition(|c| c["paths"].is_array());
         }
@@ -384,7 +391,10 @@ impl TraceState {
             "previous_state_hash": previous,
         });
         let changes = std::mem::take(&mut self.changes);
-        if self.last_paths.take().is_some() {
+        let grouped = self.last_paths.take().is_some();
+        if self.auto_changes && !changes.is_empty() {
+            changes::adaptive(&mut event, changes, grouped);
+        } else if grouped {
             let mut shared = json!({"schema":"reasonscript-state-changes/1.0"});
             shared["groups"] = Json::Array(changes);
             event["shared_changes"] = shared;

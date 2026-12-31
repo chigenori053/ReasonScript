@@ -393,15 +393,21 @@ def expand_state_changes(event: dict[str, Any], *, max_changes: int = 1_000_000,
     """Return detached absolute edits, bounded per event before alias expansion."""
     if any(type(n) is not int or n < 1 for n in (max_changes, max_bytes)):
         raise ValueError("change limits must be positive integers")
-    if not isinstance(event, dict) or ("changes" in event) == ("shared_changes" in event):
+    if not isinstance(event, dict) or sum(k in event for k in ("changes", "shared_changes", "compact_changes")) != 1:
         raise ValueError("expected exactly one state change representation")
     shared = "shared_changes" in event
+    compact = "compact_changes" in event
     if shared:
         data = event["shared_changes"]
         if (not isinstance(data, dict) or set(data) != {"schema", "groups"}
-                or data["schema"] != "reasonscript-state-changes/1.0"):
+                or data["schema"] not in ("reasonscript-state-changes/1.0", "reasonscript-state-changes/2.0")):
             raise ValueError("invalid shared changes")
         groups = data["groups"]
+        compact = data["schema"] == "reasonscript-state-changes/2.0"
+    elif compact:
+        groups = event["compact_changes"]
+        if not groups:
+            raise ValueError("empty compact changes")
     else:
         groups = event["changes"]
     if not isinstance(groups, list):
@@ -418,6 +424,14 @@ def expand_state_changes(event: dict[str, Any], *, max_changes: int = 1_000_000,
     total = 2
     previous_paths = None
     for group in groups:
+        if compact:
+            if not isinstance(group, list) or len(group) not in (2, 4):
+                raise ValueError("invalid compact change")
+            if len(group) == 2 and shared:
+                paths, edits = group
+                if paths is not None and not isinstance(paths, list):
+                    raise ValueError("invalid compact paths")
+                group = {"paths": "previous" if paths is None else paths, "edits": edits}
         grouped = shared and isinstance(group, dict) and set(group) == {"paths", "edits"}
         if grouped:
             paths, edits = group["paths"], group["edits"]
@@ -436,6 +450,10 @@ def expand_state_changes(event: dict[str, Any], *, max_changes: int = 1_000_000,
         count = len(paths) * len(edits)
         if len(result) + count > max_changes:
             raise ValueError("state expansion exceeds max_changes")
+        if compact:
+            if any(not isinstance(edit, list) or len(edit) != 4 for edit in edits):
+                raise ValueError("invalid compact edit")
+            edits = [dict(zip(("operation", "path", "old", "new"), edit)) for edit in edits]
         for edit in edits:
             if (not isinstance(edit, dict) or set(edit) != {"operation", "path", "old", "new"}
                     or edit["operation"] not in ("add", "remove", "replace")
@@ -469,10 +487,11 @@ def iter_resolved_state_events(events, *, max_changes=1_000_000, max_change_byte
     for event in events:
         if not isinstance(event, dict):
             raise ValueError("invalid state event")
-        if "shared_changes" in event:
+        if "shared_changes" in event or "compact_changes" in event:
+            field = "shared_changes" if "shared_changes" in event else "compact_changes"
             changes = expand_state_changes(event, max_changes=max_changes, max_bytes=max_change_bytes)
-            event = {("changes" if k == "shared_changes" else k):
-                     (changes if k == "shared_changes" else v) for k, v in event.items()}
+            event = {("changes" if k == field else k):
+                     (changes if k == field else v) for k, v in event.items()}
         snapshot = event.get("shared_checkpoint")
         if "shared_checkpoint" not in event or (
             isinstance(snapshot, dict) and snapshot.get("schema") == "reasonscript-state-checkpoint/1.0"

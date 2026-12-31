@@ -368,6 +368,7 @@ impl<'a, 'v> FrameGuard<'a, 'v> {
             let id = vm.trace_frame_id.get() + 1;
             vm.trace_frame_id.set(id);
             state.shared_changes = vm.trace_config.shared_changes;
+            state.auto_changes = vm.trace_config.auto_changes;
             state.frame_id = id;
             vm.trace_states.borrow_mut().push(Some(state));
         } else if traced {

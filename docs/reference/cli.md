@@ -258,6 +258,35 @@ trusted events. `iter_resolved_state_events` also expands shared changes,
 using `max_changes` and `max_change_bytes`. Raw JSONL readers preserve the
 wire format. Trace budgets count the selected representation.
 
+### Select change storage automatically
+
+```sh
+./reason run program.rsn --trace=delta --trace-change-format auto \
+  --trace-checkpoint-format row-delta --json
+```
+
+Set `context.trace.change_format` to `auto` in native requests. Use it
+with delta or sampled tracing and any checkpoint format. The default
+remains `expanded`. The VM chooses the smaller compact UTF-8 JSON
+representation for each event, including the field name. It calculates
+the size of repeated paths without expanding the shared edits. A tie
+uses absolute paths. The choice concerns changes only. The
+`checkpoint_format` option still controls state snapshots.
+
+* Empty events retain `"changes":[]`.
+* `compact_changes` holds absolute edits in order. Each edit is an array
+  `[operation, path, old, new]`.
+* `shared_changes` with schema `reasonscript-state-changes/2.0` holds
+  `groups`. Each entry is an absolute edit tuple or a pair
+  `[paths, edits]`. A pair uses relative edit tuples. A null `paths`
+  repeats the previous explicit path list in this event. Apply all edits
+  to each prefix in order, as in version 1.
+
+For example, `[["/a","/b"],[["replace","/0",1,2]]]` replaces the first
+element at both paths. Use `expand_state_changes` or
+`iter_resolved_state_events` as above for either version. The expansion
+limits apply to the reconstructed absolute edits.
+
 ### Keyed state hashes
 
 Use `./reason run program.rsn --trace=delta --trace-state-hash keyed`
@@ -856,6 +885,11 @@ saves preserve pending row edits in each frame, including suspended callers.
 Selecting shared changes with any checkpoint format takes precedence
 and requires a `reasonscript-checkpoint/6.0` reader. Version 6 preserves
 pending edit groups across pauses within an event.
+Automatic change storage selects `reasonscript-checkpoint/7.0`, which
+requires a version 7 reader. It also packs loops between snapshots and
+reuses consecutive identical alias lists in the saved history, including
+the sampled tail. This reuse is private to the execution save. Each
+public event still carries all paths needed to resolve its changes.
 Keep the same trace settings on resume and throughout an
 incremental chain.
 On a private native `--serve` pipe, omit `after_steps` and send a single

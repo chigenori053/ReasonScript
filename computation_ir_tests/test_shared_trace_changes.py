@@ -16,9 +16,9 @@ from frontend.computation_ir.rust_bridge import (
 from frontend.language_surface import parse
 
 
-def source(kind):
+def source(kind, alias_count=64):
     rows = "\n".join(f"{i}: {i}" if kind == "map" else str(i) for i in range(128))
-    aliases = "\n".join(f"let a{i} = xs" for i in range(64))
+    aliases = "\n".join(f"let a{i} = xs" for i in range(alias_count))
     add = "map.insert(xs, i + 128, i)" if kind == "map" else "set.add(xs, i + 128)"
     return program(f"""let xs = {kind} {{
 {rows}
@@ -72,12 +72,13 @@ def test_alias_cost_and_resume(tmp_path, kind):
 
 @pytest.mark.parametrize("fmt", ["dense", "shared", "incremental", "row-delta"])
 @pytest.mark.parametrize("keyed", [True, False])
-def test_nested_aliases_and_suspended_frames(tmp_path, monkeypatch, fmt, keyed):
+@pytest.mark.parametrize("change_format", ["shared", "auto"])
+def test_nested_aliases_and_suspended_frames(tmp_path, monkeypatch, fmt, keyed, change_format):
     monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
     ir = lower_program(parse(SOURCE))
 
     def run(cp=None, limits=LIMITS, **options):
-        config = dict(change_format="shared", checkpoint_format=fmt, checkpoint_interval=1,
+        config = dict(change_format=change_format, checkpoint_format=fmt, checkpoint_interval=1,
                       state_hash="keyed" if keyed else "positional")
         return run_ir(ir, cwd=tmp_path, trace_enabled=True, limits=limits, checkpoint=cp,
                       trace_config={**config, **options})
@@ -119,7 +120,8 @@ def test_nested_aliases_and_suspended_frames(tmp_path, monkeypatch, fmt, keyed):
 
 
 @pytest.mark.parametrize("mode", ["delta", "sampled"])
-def test_streamed_mutations_and_rebinding(tmp_path, mode):
+@pytest.mark.parametrize("change_format", ["shared", "auto"])
+def test_streamed_mutations_and_rebinding(tmp_path, mode, change_format):
     ir = program("""let m = map {
 1: 1
 2: 2
@@ -143,7 +145,7 @@ m[1] = 99
 result = pair""")
 
     def run(cp=None, **config):
-        trace = dict(mode=mode, checkpoint_format="row-delta", change_format="shared", checkpoint_interval=3)
+        trace = dict(mode=mode, checkpoint_format="row-delta", change_format=change_format, checkpoint_interval=3)
         result = run_ir(ir, cwd=tmp_path, limits=LIMITS, trace_enabled=True,
                         checkpoint=cp, trace_config={**trace, **config})
         assert result.ok, result.error_message
@@ -151,11 +153,15 @@ result = pair""")
 
     whole = run()
     events = whole.metadata["loop_trace"]
-    assert "shared_changes" in events[-1] and events[-1]["operation"] == "state_finalize"
+    assert events[-1]["operation"] == "state_finalize"
+    assert "shared_changes" in events[-1] or (change_format == "auto" and "compact_changes" in events[-1])
     expected = run(change_format="expanded").metadata["loop_trace"]
     assert expand_state_changes(events[-1]) == expected[-1]["changes"]
     assert list(iter_resolved_state_events(events)) == list(iter_resolved_state_events(expected))
     steps = whole.metadata["runtime_metrics"]["vm_instructions_charged"] // 3
+    if change_format == "auto":
+        run(dict(output="inline", after_steps=steps * 2))
+        assert run(dict(resume="inline")).metadata == whole.metadata
     stream = dict(output="history", scope="all", format="compact")
     run(dict(output="first", after_steps=steps), **stream)
     run(dict(output="second", resume="first", incremental=True, after_steps=steps), **stream)

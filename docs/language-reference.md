@@ -563,6 +563,12 @@ Separate writes retain their order even when their values match. Expanding
 the groups recovers the same absolute JSON Pointers and state hashes.
 This option is independent of the checkpoint format.
 
+With [automatic change storage](reference/cli.md#select-change-storage-automatically),
+the VM compares compact absolute edits and grouped edits on each event.
+The smaller encoding determines the trace byte charge. A single trace
+can contain both encodings. Expansion preserves edit order and state
+hashes. The default change format remains `expanded`.
+
 RU is a minimal Reason Unit, RUS a non-spatial Reason Unit Structure, and RUO
 a three-dimensional Reason Unit Object. RUS and RUO are different structure
 forms; execution-state revisions are separate. Use ordinary structs and the

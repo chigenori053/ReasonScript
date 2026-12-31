@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `--trace-change-format auto` to choose compact absolute or shared
+  edits per event. Python readers resolve both encodings. Version 7
+  execution checkpoints reuse repeated path lists across saved events.
+
 - Add `--trace-change-format shared` for delta and sampled traces. Store
   repeated edits once per write across aliases. Version 6 execution saves
   preserve pending groups. Python readers can use `expand_state_changes`

@@ -66,6 +66,82 @@ impl TraceState {
     }
 }
 
+// The compact tuple drops the four field names. Compare against the exact
+// expanded UTF-8 size without allocating a changes array for every alias.
+fn tuple(mut edit: Json) -> Json {
+    Json::Array(
+        ["operation", "path", "old", "new"]
+            .map(|k| edit[k].take())
+            .into(),
+    )
+}
+
+pub(super) fn adaptive(event: &mut Json, mut groups: Vec<Json>, grouped: bool) {
+    use super::encoded;
+    // A nonempty tuple sequence always saves more field names than the
+    // "compact_" prefix costs. No alias table can help ungrouped edits.
+    if !grouped {
+        event["compact_changes"] = Json::Array(groups.into_iter().map(tuple).collect());
+        return;
+    }
+    // '[' and ']' minus one trailing comma.
+    let mut expanded = 1u128;
+    let mut count = 0u128;
+    let mut prefixes = 0u128;
+    for group in &mut groups {
+        if group.get("paths").is_none() {
+            *group = tuple(group.take());
+            expanded += encoded(group) as u128 + 1;
+            continue;
+        }
+        let mut paths = group["paths"].take();
+        if let Some(items) = paths.as_array() {
+            count = items.len() as u128;
+            prefixes = items.iter().map(|p| (encoded(p) - 2) as u128).sum();
+        } else {
+            paths = Json::Null;
+        }
+        let mut edits = group["edits"].take();
+        for edit in edits.as_array_mut().unwrap() {
+            *edit = tuple(edit.take());
+            expanded += count * (encoded(edit) as u128 + 1) + prefixes;
+        }
+        *group = Json::Array(vec![paths, edits]);
+    }
+    let mut compact = json!({"schema":"reasonscript-state-changes/2.0"});
+    compact["groups"] = Json::Array(groups);
+    // Include field names, with ties favoring simpler absolute paths.
+    if encoded(&compact) as u128 + ("shared_changes".len() as u128)
+        < expanded + "compact_changes".len() as u128
+    {
+        event["shared_changes"] = compact;
+        return;
+    }
+    let mut changes = Vec::new();
+    let mut previous = Vec::new();
+    for group in compact["groups"].as_array_mut().unwrap() {
+        if group.as_array().unwrap().len() == 4 {
+            changes.push(group.take());
+        } else {
+            if let Json::Array(paths) = group[0].take() {
+                previous = paths;
+            }
+            for path in &previous {
+                for edit in group[1].as_array().unwrap() {
+                    let mut absolute = edit.clone();
+                    absolute[1] = Json::String(format!(
+                        "{}{}",
+                        path.as_str().unwrap(),
+                        edit[1].as_str().unwrap()
+                    ));
+                    changes.push(absolute);
+                }
+            }
+        }
+    }
+    event["compact_changes"] = Json::Array(changes);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
