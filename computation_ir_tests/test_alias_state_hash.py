@@ -55,3 +55,34 @@ result = m.length""")
     resumed = run(dict(resume="second"), **stream)
     assert resumed.calculation_results == whole.calculation_results
     assert restore_trace_file(tmp_path / "history", resumed.metadata)["loop_trace"] == events
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+def test_same_alias_count_with_different_paths(tmp_path, keyed):
+    aliases = "\n".join(f"let a{i} = m" for i in range(130))
+    ir = program(f"""let m = map {{
+0: 0
+}}
+let other = map {{
+0: 0
+}}
+{aliases}
+let z = other
+let i = 0
+while i < 3 {{
+  m[0] = 1
+  a0 = other
+  z = m
+  m[0] = 0
+  z = other
+  a0 = m
+  i = i + 1
+}}
+result = m[0]""")
+    result = run_ir(ir, cwd=tmp_path, limits=LIMITS, trace_enabled=True,
+                    trace_config=dict(mode="delta", change_format="shared",
+                                      state_hash="keyed" if keyed else "positional"))
+    assert result.ok, result.error_message
+    events = result.metadata["loop_trace"]
+    assert len(events) == 3
+    verify_trace(expanded(iter_resolved_state_events(events)), keyed)

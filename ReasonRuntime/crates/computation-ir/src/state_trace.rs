@@ -206,6 +206,8 @@ pub struct TraceState {
     #[serde(skip)]
     store: shared::Store,
     #[serde(skip)]
+    leaf_cache: leaves::Cache,
+    #[serde(skip)]
     sparse: BTreeMap<Path, Slots>,
     #[serde(skip)]
     slot_bytes: u64,
@@ -495,7 +497,7 @@ impl TraceState {
                 control.check()?;
                 xor(&mut delta, &scope.enclosing_hash(self));
             }
-            for (wire, mut out) in leaves::direct(&views) {
+            for (wire, mut out) in leaves::direct(&views, &self.leaf_cache) {
                 control.check()?;
                 if self.keyed {
                     let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
@@ -567,7 +569,7 @@ impl TraceState {
                 xor(&mut delta, &scope.enclosing_hash(self));
             }
             let rows = self.root(&path[0]).as_array().unwrap();
-            for (wire, mut out) in leaves::direct(&views) {
+            for (wire, mut out) in leaves::direct(&views, &self.leaf_cache) {
                 control.check()?;
                 if self.keyed {
                     let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
@@ -802,7 +804,7 @@ impl TraceState {
         if shared.is_none() && old.as_ref() == Some(current) {
             return;
         }
-        for (wire, mut out) in leaves::direct(&views) {
+        for (wire, mut out) in leaves::direct(&views, &self.leaf_cache) {
             let tree = if self.keyed { keyed::tree } else { hash_tree };
             if let Some(old) = &old {
                 tree(wire, old, &mut out);
@@ -985,17 +987,47 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn repeated_alias_writes_hash_only_uncached_values() {
+        for keyed in [false, true] {
+            for n in [256usize, 2050] {
+                let names: Vec<_> = (0..n).map(|i| format!("a{i}")).collect();
+                let mut map = Collection::build(true, &[], || Ok(())).unwrap();
+                let row = map.append(&Value::Int(1), Some(&Value::Int(0))).unwrap();
+                let owner = Value::Collection(Rc::new(RefCell::new(map)));
+                let rebuild = || {
+                    TraceState::with_hash(names.iter().map(|name| (name.as_str(), &owner)), keyed)
+                };
+                let mut state = rebuild();
+                let Value::MapEntry(pair) = &row else {
+                    unreachable!()
+                };
+                let overflow = n.saturating_sub(2048);
+                for (value, expected) in [(1, 2 * n), (2, n + overflow), (1, 2 * overflow)] {
+                    let new = Value::Int(value);
+                    let old = std::mem::replace(&mut pair.borrow_mut()[1], new.clone());
+                    HASHED_LEAVES.with(|count| count.set(0));
+                    state.mutation(&row, &["1".into()], Some(&old), &new);
+                    assert_eq!(HASHED_LEAVES.with(|c| c.get()), expected);
+                    assert_eq!(state.hash(), rebuild().hash());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn aliases_prepare_each_leaf_once_per_batch_and_preserve_path_hashes() {
         let control = ExecutionControl::default();
         for n in [1usize, 2, 65, 128, 129, 257] {
             let names: Vec<_> = (0..n)
                 .map(|i| format!("{}~/{i}", "別名\"\\".repeat(10)))
                 .collect();
-            for (keyed, map, leaves) in [
-                (true, true, 10),
-                (true, false, 8),
-                (false, true, 34),
-                (false, false, 14),
+            // Keyed edits reuse both lengths. Positional map edits reuse
+            // pair lengths. Set shifts evict the two old lengths before append.
+            for (keyed, map, leaves, reused) in [
+                (true, true, 10, 2),
+                (true, false, 8, 2),
+                (false, true, 34, 5),
+                (false, false, 14, 0),
             ] {
                 let mut c = Collection::build(map, &[], || Ok(())).unwrap();
                 for i in 0..5 {
@@ -1019,7 +1051,13 @@ mod tests {
                     .append(&Value::Int(5), map.then_some(&Value::Int(5)))
                     .unwrap();
                 state.collection_append(&owner, &row, &control).unwrap();
-                assert_eq!(HASHED_LEAVES.with(|c| c.get()), leaves * n);
+                let work = HASHED_LEAVES.with(|c| c.get());
+                if n == 2 {
+                    assert_eq!(work, (leaves - reused) * n);
+                } else {
+                    // Singletons and batches of oversized escaped paths bypass reuse.
+                    assert_eq!(work, leaves * n);
+                }
                 assert_eq!(PREPARED_LEAVES.with(|c| c.get()), leaves * n.div_ceil(128));
                 assert_eq!(state.hash(), rebuild().hash());
                 assert_eq!(state.managed_bytes(), state.scan_managed_bytes());

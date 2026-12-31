@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reduce repeated State Trace hashing across native map and set aliases
+  by caching combined leaf contributions within each frame. Existing
+  state hashes, trace formats and execution checkpoints remain compatible.
+
 - Speed up State Trace updates for aliased native maps and sets by
   sharing leaf serialization and reusing path hash prefixes within
   each edit. State hashes and saved trace formats are unchanged.

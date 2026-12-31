@@ -530,7 +530,10 @@ paths in batches of up to 128. It traverses changed rows and encodes leaf
 data once per batch. Each path still contributes its own SHA-256 digest
 to the state hash. In `keyed` mode, paths through ordinary arrays can
 require a separate check because a write can change how the enclosing
-array is classified. No hash prefixes are retained between edits.
+array is classified. For repeated writes, a frame can reuse the combined
+contribution of a batch when the direct paths and encoded leaf match
+exactly. This bounded cache is omitted from execution checkpoints.
+Resuming with an empty cache produces the same hashes.
 
 The trace keeps JSON rows and alias paths in physical slots until the
 VM compacts the collection. The first vacancy creates an index with one

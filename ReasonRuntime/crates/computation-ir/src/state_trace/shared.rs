@@ -141,10 +141,12 @@ impl TraceState {
                 }
             }
         } else {
-            wire[0] = public(&wire[0]).to_owned();
             let mut scope = scope;
-            if let Some(s) = &mut scope {
-                s.path[0] = wire[0].clone();
+            if wire[0].starts_with('\0') {
+                wire[0].remove(0);
+                if let Some(s) = &mut scope {
+                    s.path[0].remove(0);
+                }
             }
             views.push(View { wire, scope });
         }
