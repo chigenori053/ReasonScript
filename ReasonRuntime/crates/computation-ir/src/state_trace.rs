@@ -13,6 +13,7 @@ use slots::Slots;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
@@ -178,9 +179,16 @@ fn identity(value: &Value) -> Option<Identity> {
 }
 
 fn pointer(path: &[String]) -> String {
-    path.iter()
-        .map(|part| format!("/{}", part.replace('~', "~0").replace('/', "~1")))
-        .collect()
+    let mut result = String::with_capacity(path.iter().map(|s| s.len() + 1).sum());
+    for part in path {
+        result.push('/');
+        if part.contains(['~', '/']) {
+            result.push_str(&part.replace('~', "~0").replace('/', "~1"));
+        } else {
+            result.push_str(part);
+        }
+    }
+    result
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -207,6 +215,10 @@ pub struct TraceState {
     store: shared::Store,
     #[serde(skip)]
     leaf_cache: leaves::Cache,
+    #[serde(skip)]
+    projection: Option<Arc<shared::Projection>>,
+    #[serde(skip)]
+    last_projection: Weak<shared::Projection>,
     #[serde(skip)]
     sparse: BTreeMap<Path, Slots>,
     #[serde(skip)]
@@ -395,6 +407,7 @@ impl TraceState {
             "previous_state_hash": previous,
         });
         let changes = std::mem::take(&mut self.changes);
+        self.last_projection = Default::default();
         let grouped = self.last_paths.take().is_some();
         if self.auto_changes && !changes.is_empty() {
             changes::adaptive(&mut event, changes, grouped);
@@ -436,8 +449,9 @@ impl TraceState {
         previous: Option<&Value>,
         value: &Value,
     ) {
-        let mut edits = changes::Edits::default();
-        for mut path in self.paths(owner) {
+        let paths = self.paths(owner);
+        let mut edits = changes::Edits::for_targets(paths.len());
+        for mut path in paths {
             path.extend_from_slice(suffix);
             if let Some(previous) = previous {
                 self.register(previous, &path, false);
@@ -555,6 +569,7 @@ impl TraceState {
             control.check()?;
             let index = self.sparse.get(&path).map_or(slot, |s| s.rank(slot));
             let views = self.views(&path);
+            self.invalidate_rows(&path);
             // Detach the removed subtree in dense form for hashing and replay.
             if c.map {
                 self.register(
@@ -680,7 +695,7 @@ impl TraceState {
 
     fn record_row(
         &mut self,
-        views: &[shared::View],
+        views: &shared::Views,
         index: usize,
         row: &Json,
         add: bool,
@@ -690,13 +705,19 @@ impl TraceState {
         if self.previous_hash.is_some() {
             let old = (!add).then_some(row);
             let new = add.then_some(row);
-            if self.shared_changes && views.len() > 1 {
+            if matches!(views, shared::Views::Cached(_)) || (self.shared_changes && views.len() > 1)
+            {
                 let mut edits = Vec::new();
                 diff(old, new, &[index.to_string()], &mut edits);
-                let paths = views.iter().map(|view| pointer(&view.wire)).collect();
-                self.append_group(paths, edits);
+                match views {
+                    shared::Views::Cached(p) => self.append_projected(p, edits),
+                    shared::Views::Owned(views) => {
+                        let paths = views.iter().map(|view| pointer(&view.wire)).collect();
+                        self.append_group(paths, edits);
+                    }
+                }
             } else {
-                for view in views {
+                for view in views.iter() {
                     diff(old, new, &row_path(&view.wire, index), &mut self.changes);
                 }
             }
@@ -812,15 +833,11 @@ impl TraceState {
             tree(wire, current, &mut out);
             xor(&mut contribution, &out.digest);
         }
-        for view in views {
-            if let Some(scope) = &view.scope {
-                if !scope.direct() {
-                    xor(&mut contribution, &scope.enclosing_hash(self));
-                }
-            }
-            if self.previous_hash.is_some() {
-                edits.record(self.shared_changes, view.wire, old.as_ref(), current);
-            }
+        for scope in enclosing_scopes(&views) {
+            xor(&mut contribution, &scope.enclosing_hash(self));
+        }
+        if self.previous_hash.is_some() {
+            edits.record_views(self.shared_changes, views, old.as_ref(), current);
         }
         if let Some((mut state, changes)) = self.charges.get() {
             state += encoded(stored);
@@ -862,6 +879,9 @@ fn xor(target: &mut [u8; 32], value: &[u8; 32]) {
 
 #[cfg(test)]
 thread_local! {
+    static PATH_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PATH_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PREPARED_LEAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HASHED_LEAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -987,6 +1007,52 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn repeated_writes_build_sort_and_encode_aliases_once() {
+        for (n, shared) in [(256, false), (256, true), (1024, true)] {
+            for keyed in [false, true] {
+                let names: Vec<_> = (0..n).map(|i| format!("a~/{i}")).collect();
+                let mut map = Collection::build(true, &[], || Ok(())).unwrap();
+                let row = map.append(&Value::Int(1), Some(&Value::Int(0))).unwrap();
+                let owner = Value::Collection(Rc::new(RefCell::new(map)));
+                let rebuild = || {
+                    TraceState::with_hash(names.iter().map(|name| (name.as_str(), &owner)), keyed)
+                };
+                let mut state = rebuild();
+                state.shared_changes = shared;
+                let Value::MapEntry(pair) = &row else {
+                    unreachable!()
+                };
+                PROJECTIONS.with(|n| n.set(0));
+                PATH_SORTS.with(|n| n.set(0));
+                PATH_ENCODINGS.with(|n| n.set(0));
+                for iteration in 0..4 {
+                    state.begin("loop", iteration);
+                    for i in 1..=8 {
+                        let new = Value::Int(8 * iteration + i);
+                        let old = std::mem::replace(&mut pair.borrow_mut()[1], new.clone());
+                        state.mutation(&row, &["1".into()], Some(&old), &new);
+                    }
+                    let event = state.end("loop").unwrap();
+                    if shared {
+                        let groups = &event["shared_changes"]["groups"];
+                        assert_eq!(groups[0]["paths"][0], "/a~0~10/0/1");
+                        assert_eq!(groups[7]["paths"], "previous");
+                    } else {
+                        assert_eq!(event["changes"].as_array().unwrap().len(), 8 * n);
+                    }
+                }
+                assert_eq!(PROJECTIONS.with(|n| n.get()), 1);
+                assert_eq!(PATH_SORTS.with(|n| n.get()), 1);
+                assert_eq!(PATH_ENCODINGS.with(|n| n.get()), n);
+                assert_eq!(state.hash(), rebuild().hash());
+                let projection = Arc::downgrade(state.projection.as_ref().unwrap());
+                state.assign(&names[0], Some(&owner), &Value::Int(0));
+                assert!(projection.upgrade().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn repeated_alias_writes_hash_only_uncached_values() {
         for keyed in [false, true] {
             for n in [256usize, 2050] {
@@ -1008,6 +1074,7 @@ mod tests {
                     HASHED_LEAVES.with(|count| count.set(0));
                     state.mutation(&row, &["1".into()], Some(&old), &new);
                     assert_eq!(HASHED_LEAVES.with(|c| c.get()), expected);
+                    assert_eq!(state.projection.is_some(), n <= 2048);
                     assert_eq!(state.hash(), rebuild().hash());
                 }
             }

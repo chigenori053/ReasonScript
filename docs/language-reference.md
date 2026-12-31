@@ -532,8 +532,14 @@ to the state hash. In `keyed` mode, paths through ordinary arrays can
 require a separate check because a write can change how the enclosing
 array is classified. For repeated writes, a frame can reuse the combined
 contribution of a batch when the direct paths and encoded leaf match
-exactly. This bounded cache is omitted from execution checkpoints.
-Resuming with an empty cache produces the same hashes.
+exactly.
+
+For repeated edits to the same collection or map value, each frame can
+reuse one sorted list of visible paths and their JSON Pointers. Changing
+a collection binding or shifting a referenced row invalidates the list.
+The frame keeps at most 2,048 paths and limits their storage. Larger
+lists are rebuilt on demand. These caches are omitted from execution
+checkpoints. Resuming produces the same edits and hashes.
 
 The trace keeps JSON rows and alias paths in physical slots until the
 VM compacts the collection. The first vacancy creates an index with one

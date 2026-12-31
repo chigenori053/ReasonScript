@@ -1,16 +1,53 @@
 //! Keep one relative edit sequence per mutation. Only the VM's identity
 //! index can supply the paths, so equal edits from different writes never
 //! merge. Expansion visits paths first, then edits in their original order.
+use super::shared::{Projection, Views};
 use super::{diff, json, pointer, Json, Path, TraceState};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Edits {
     expanded: Vec<(Path, Vec<Json>)>,
     paths: Vec<Path>,
+    projected: Option<Arc<Projection>>,
+    multiple_targets: bool,
     relative: Vec<Json>,
 }
 
 impl Edits {
+    pub(super) fn for_targets(count: usize) -> Self {
+        Self {
+            multiple_targets: count > 1,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn record_views(
+        &mut self,
+        shared: bool,
+        views: Views,
+        old: Option<&Json>,
+        new: &Json,
+    ) {
+        // Multiple physical targets still need one globally ordered list.
+        match views {
+            Views::Cached(p) if !self.multiple_targets => {
+                diff(old, Some(new), &[], &mut self.relative);
+                self.projected = Some(p);
+            }
+            Views::Cached(p) => {
+                for view in &p.views {
+                    self.record(shared, view.wire.clone(), old, new);
+                }
+            }
+            Views::Owned(views) => {
+                for view in views {
+                    self.record(shared, view.wire, old, new);
+                }
+            }
+        }
+    }
+
     pub(super) fn record(&mut self, shared: bool, path: Path, old: Option<&Json>, new: &Json) {
         if shared {
             // Each physical projection belongs to the same owner and suffix.
@@ -27,9 +64,21 @@ impl Edits {
 
     pub(super) fn emit(mut self, state: &mut TraceState) {
         if !self.relative.is_empty() {
+            if let Some(p) = self.projected {
+                state.append_projected(&p, self.relative);
+                return;
+            }
+            #[cfg(test)]
+            if self.paths.len() > 1 {
+                super::PATH_SORTS.with(|n| n.set(n.get() + 1));
+            }
             self.paths.sort();
             let paths = self.paths.iter().map(|p| pointer(p)).collect();
             state.append_group(paths, self.relative);
+        }
+        #[cfg(test)]
+        if self.expanded.len() > 1 {
+            super::PATH_SORTS.with(|n| n.set(n.get() + 1));
         }
         self.expanded.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, mut group) in self.expanded {
@@ -39,6 +88,26 @@ impl Edits {
 }
 
 impl TraceState {
+    pub(super) fn append_projected(&mut self, p: &Arc<Projection>, edits: Vec<Json>) {
+        if !self.shared_changes {
+            for prefix in &p.pointers {
+                for edit in &edits {
+                    let mut absolute = edit.clone();
+                    let suffix = edit["path"].as_str().unwrap();
+                    absolute["path"] = Json::String(format!("{prefix}{suffix}"));
+                    self.changes.push(absolute);
+                }
+            }
+        } else if self.last_paths.is_some() && self.last_projection.as_ptr() == Arc::as_ptr(p) {
+            let mut group = json!({"paths":"previous"});
+            group["edits"] = Json::Array(edits);
+            self.changes.push(group);
+        } else {
+            self.append_group(p.pointers.clone(), edits);
+            self.last_projection = Arc::downgrade(p);
+        }
+    }
+
     pub(super) fn append_group(&mut self, paths: Vec<String>, mut edits: Vec<Json>) {
         if paths.len() == 1 {
             for edit in &mut edits {
@@ -57,6 +126,7 @@ impl TraceState {
             {
                 group["paths"] = json!("previous");
             } else {
+                self.last_projection = Default::default();
                 self.last_paths = Some(self.changes.len());
                 group["paths"] = paths;
             }

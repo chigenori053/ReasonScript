@@ -86,3 +86,52 @@ result = m[0]""")
     events = result.metadata["loop_trace"]
     assert len(events) == 3
     verify_trace(expanded(iter_resolved_state_events(events)), keyed)
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+def test_cached_nested_paths_follow_parent_row_moves(tmp_path, monkeypatch, keyed):
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    ir = program("""let child = map {
+7: 0
+}
+let other = map {
+7: 0
+}
+let parent = map {
+0: other
+1: other
+2: child
+3: other
+}
+let alias = parent
+let i = 0
+while i < 3 {
+  child[7] = i + 1
+  child[7] = i + 2
+  if i < 2 {
+    map.remove(parent, i)
+  }
+  child[7] = i + 3
+  child[7] = i + 4
+  i = i + 1
+}
+result = alias[2][7]""")
+
+    def run(fmt, checkpoint=None):
+        config = dict(mode="delta", change_format=fmt, checkpoint_interval=2,
+                      state_hash="keyed" if keyed else "positional")
+        result = run_ir(ir, cwd=tmp_path, trace_enabled=True, limits=LIMITS,
+                        checkpoint=checkpoint, trace_config=config)
+        assert result.ok, result.error_message
+        return result
+
+    dense = run("expanded")
+    assert dense.calculation_results == {"Answer": 6}
+    expected = dense.metadata["loop_trace"]
+    verify_trace(expected, keyed)
+    shared = run("shared")
+    events = shared.metadata["loop_trace"]
+    assert list(iter_resolved_state_events(events)) == expected
+    steps = shared.metadata["runtime_metrics"]["vm_instructions_charged"] // 2
+    run("shared", dict(output="pause", after_steps=steps))
+    assert run("shared", dict(resume="pause")).metadata["loop_trace"] == events

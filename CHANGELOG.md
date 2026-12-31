@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Speed up repeated State Trace writes through map and set aliases by
+  reusing sorted paths, JSON Pointers and encoded hash inputs. Trace
+  events and checkpoint formats remain unchanged.
+
 - Reduce repeated State Trace hashing across native map and set aliases
   by caching combined leaf contributions within each frame. Existing
   state hashes, trace formats and execution checkpoints remain compatible.

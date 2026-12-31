@@ -2675,10 +2675,16 @@ mod tests {
     #[test]
     fn trace_checks_cancellation_and_deadline_before_collection_edits() {
         let values: Vec<_> = (0..8).map(Value::Int).collect();
-        let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
-        let owner = Value::Collection(Rc::new(RefCell::new(set)));
         for keyed in [false, true] {
-            let mut state = TraceState::with_hash([("s", &owner)], keyed);
+            let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
+            let set = Rc::new(RefCell::new(set));
+            let owner = Value::Collection(set.clone());
+            let mut state = TraceState::with_hash([("s", &owner), ("alias", &owner)], keyed);
+            // Warm the projection before cancelling another append.
+            let row = set.borrow_mut().append(&Value::Int(8), None).unwrap();
+            state
+                .collection_append(&owner, &row, &ExecutionControl::default())
+                .unwrap();
             let original = state.hash();
             let mut control = ExecutionControl::default();
             let token = CancellationToken::default();
@@ -2693,7 +2699,7 @@ mod tests {
             );
             assert_eq!(
                 state
-                    .collection_append(&owner, &Value::Int(8), &control)
+                    .collection_append(&owner, &Value::Int(9), &control)
                     .unwrap_err()
                     .code,
                 "RT-CANCEL-001"
@@ -2710,7 +2716,7 @@ mod tests {
             );
             assert_eq!(
                 state
-                    .collection_append(&owner, &Value::Int(8), &control)
+                    .collection_append(&owner, &Value::Int(9), &control)
                     .unwrap_err()
                     .code,
                 "RT-DEADLINE-001"
