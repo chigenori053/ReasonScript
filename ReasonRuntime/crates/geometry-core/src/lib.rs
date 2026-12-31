@@ -843,6 +843,17 @@ pub fn derive_relations(
     canonicalize(state)
 }
 
+// MIRP-T1 canonicalize_graph emits both signs of floating zero as the
+// integer 0. Only normalize the projection, never the source state or trace.
+fn normalize_mirp_zeros(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => *value = Value::from(0),
+        Value::Array(items) => items.iter_mut().for_each(normalize_mirp_zeros),
+        Value::Object(fields) => fields.values_mut().for_each(normalize_mirp_zeros),
+        _ => {}
+    }
+}
+
 pub fn mirp_projection(state: &GeometryState) -> Value {
     let provenance = |source: &[String]| json!({"origin":"inference","producer":"reason-geometry","source_ref":source.first().cloned().unwrap_or_else(||state.state_id.clone()),"created_at":"1970-01-01T00:00:00Z","source_chain":source});
     let mut ids = BTreeSet::new();
@@ -868,6 +879,7 @@ pub fn mirp_projection(state: &GeometryState) -> Value {
     let graph = json!({"graph_id":format!("ruo:graph:{}",state.state_id),"units":units,"relations":relations,"root_refs":[],"lifecycle":"active","provenance":provenance(&state.provenance),"metadata":{"unknowns":state.unknowns,"conflicts":state.conflicts,"coordinate_systems":state.coordinate_systems}});
     let mut fragment = json!({"schema":"mra-mirp-graph-fragment/0.1","fragment_kind":"graph_fragment","graph":graph});
     // Workspace feature unification can enable serde_json's insertion ordering.
+    normalize_mirp_zeros(&mut fragment);
     fragment.sort_all_objects();
     fragment["fragment_hash"] = json!(digest(&fragment).unwrap_or_default());
     fragment

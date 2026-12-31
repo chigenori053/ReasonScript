@@ -5,6 +5,10 @@ edition = "2021"
 license = "Apache-2.0"
 description = "reason-computation-ir/0.1 decoder and basic-block VM (Phase 3 primitives, Phase 4 Tensor forward)."
 
+[features]
+default = ["vision"]
+vision = ["dep:reasonscript-vision-runtime"]
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -12,5 +16,5 @@ sha2 = "0.10"
 ryu = "1.0"
 reasonscript-tensor-core = { path = "../tensor-core" }
 reasonscript-native-reasonunit-runtime = { path = "../reason-object-core" }
-reasonscript-vision-runtime = { path = "../vision-core" }
+reasonscript-vision-runtime = { path = "../vision-core", optional = true }
 reasonscript-reasoning-core = { path = "../reasoning-core" }

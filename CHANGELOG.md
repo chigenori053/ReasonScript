@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an inference-only Rust host build and opt-in MorphoScript binaries for the Geometry and Vision CLI commands.
+
+- Normalize positive and negative floating zero in Geometry MIRP projections for MIRP-T1 interoperability. Regenerate incompatible legacy fragments from source observations.
+
 ## [0.5.6.9] - 2026-10-24
 
 - Fix GitHub Lint E731 in the RCP structural-record consumer test.

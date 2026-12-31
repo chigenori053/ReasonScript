@@ -9,8 +9,12 @@ description = "Execution CLI for reason-computation-ir/0.1."
 name = "reason-runtime-host"
 path = "src/main.rs"
 
+[features]
+default = ["vision"]
+vision = ["reasonscript-computation-ir/vision"]
+
 [dependencies]
-reasonscript-computation-ir = { path = "../computation-ir" }
+reasonscript-computation-ir = { path = "../computation-ir", default-features = false }
 # preserve_order: `calculation_results` must come back in execution
 # order (Phase 6's `scripts/reason_cli.py` takes the *last* calculation's
 # value as `result`, matching Python's `next(reversed(calculations.values()))`)

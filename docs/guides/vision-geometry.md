@@ -99,3 +99,26 @@ A limit or timeout returns `RESOURCE_LIMIT`, with `TIMEOUT` in the error for
 timeouts. The machine contracts are
 [`runtime_task.schema.json`](../../schemas/runtime_task.schema.json) and
 [`runtime_output.schema.json`](../../schemas/runtime_output.schema.json).
+
+## Run standalone visual tools
+
+Unpack a trusted MorphoScript visual runtime archive. Set
+`MORPHOSCRIPT_BIN_DIR` to the absolute directory containing
+`morpho-geometry` and `morpho-vision` (with `.exe` on Windows).
+Then use the same `reason geometry` and `reason vision` commands. Only these
+explicit CLI requests invoke the external tools. A missing binary or
+incompatible response fails with `MORPHO-001`. Unset the variable to use
+the bundled tools again. Cluster and source-level `vision.*` retain their
+existing local implementations in the full build.
+
+For an inference-only native host, build in a separate target directory:
+
+```sh
+cargo build --locked --release --manifest-path ReasonRuntime/Cargo.toml \
+  -p reasonscript-computation-runtime-cli --no-default-features --target-dir target/inference
+```
+
+The resulting `target/inference/release/reason-runtime-host` reads the same
+JSON requests on stdin. It links neither Vision nor Geometry. A program
+attempting `vision.*` receives `VIS-RUN-001`. Other runtime functions keep
+their existing contracts. The default build retains Vision for compatibility.

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
+from toolchain.reason_object_graph.mirp_transport import decode_fragment, encode_fragment
 from toolchain.reason_object_graph.model import canonicalize_graph, validate_graph
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,3 +96,17 @@ def test_versioned_schema_rejects_invalid_coordinates_and_runtime_type():
     invalid_task = {"task_id": "x", "runtime_type": "OTHER", "input_state": None, "goal": "EXTRACT_OBJECTS", "dependencies": [], "provenance": []}
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(invalid_task, task_schema)
+
+@pytest.mark.parametrize("x", [0.0, -0.0])
+def test_zero_coordinate_mirp_transport(tmp_path, x):
+    observation = json.loads((SOURCE / "observation.json").read_text())
+    detection = observation["detections"][0]
+    detection["bounding_box"][0] = x
+    detection["image_center"][0] = 21.0
+    source = tmp_path / "edge.json"
+    source.write_text(json.dumps(observation))
+    status, local = reason("geometry", "run", source)
+    assert status == 0, local
+    fragment = local["mirp"]
+    assert fragment["fragment_hash"] == "sha256:4a26395be9de415eaa8fb2ea86e236f96ee56f91b11b7de550670252ca5e143c"
+    assert decode_fragment(encode_fragment(fragment)) == fragment

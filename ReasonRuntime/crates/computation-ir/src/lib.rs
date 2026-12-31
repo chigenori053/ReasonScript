@@ -24,6 +24,10 @@ pub mod state_trace;
 pub mod string_dispatch;
 pub mod tensor_dispatch;
 pub mod value;
+#[cfg(feature = "vision")]
+pub mod vision_dispatch;
+#[cfg(not(feature = "vision"))]
+#[path = "vision_unavailable.rs"]
 pub mod vision_dispatch;
 pub mod vm;
 

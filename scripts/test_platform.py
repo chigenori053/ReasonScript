@@ -286,6 +286,20 @@ def _rust_test_steps() -> list[Step]:
     for crate in RUST_TEST_CRATES:
         if (ROOT / crate / "Cargo.toml").exists():
             steps.append(Step(f"cargo:test:{crate}", ["cargo", "test"], ROOT / crate))
+    runtime = ROOT / "ReasonRuntime"
+    steps.append(Step(
+        "cargo:test:inference-only",
+        ["cargo", "test", "--locked", "-p", "reasonscript-computation-ir",
+         "--no-default-features", "--lib", "disabled_vision"],
+        runtime,
+    ))
+    # Keep the default host used by integration tests intact.
+    steps.append(Step(
+        "cargo:check:inference-only",
+        ["cargo", "check", "--locked", "-p", "reasonscript-computation-runtime-cli",
+         "--no-default-features"],
+        runtime,
+    ))
     return steps
 
 
