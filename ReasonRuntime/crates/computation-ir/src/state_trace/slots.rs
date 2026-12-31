@@ -122,8 +122,8 @@ impl Slots {
 }
 
 impl TraceState {
-    pub(super) fn wire_path(&self, physical: &Path) -> Path {
-        let mut path = physical.clone();
+    pub(super) fn wire_path(&self, physical: &[String]) -> Path {
+        let mut path = physical.to_vec();
         if !self.sparse.is_empty() {
             for i in 1..physical.len() {
                 if let Some(slots) = self.sparse.get(&physical[..i]) {

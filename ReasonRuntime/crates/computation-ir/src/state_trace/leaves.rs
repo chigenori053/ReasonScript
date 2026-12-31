@@ -127,6 +127,8 @@ pub(super) fn hash_leaf(path: &[String], marker: &Json, out: &mut Leaves) {
     // Together with the open prefix this is exactly JSON([path, marker]).
     let buf = &mut out.suffix;
     buf.clear();
+    #[cfg(test)]
+    super::SUFFIX_PARTS.with(|n| n.set(n.get() + path.len()));
     for part in path {
         buf.push(b',');
         serde_json::to_writer(&mut *buf, part).expect("JSON state path");

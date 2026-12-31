@@ -9,7 +9,7 @@ type Digest = [u8; 32];
 
 // A singleton array distinguishes a pair's key from a set element.
 // Enums are serialized as objects. Other objects are handled positionally.
-fn token(row: &Json) -> Option<String> {
+pub(super) fn token(row: &Json) -> Option<String> {
     let key = match row {
         Json::Array(pair) if pair.len() == 2 => &pair[0],
         other => other,

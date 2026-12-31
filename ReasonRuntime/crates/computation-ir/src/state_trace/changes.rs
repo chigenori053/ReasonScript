@@ -26,22 +26,26 @@ impl Edits {
         &mut self,
         shared: bool,
         views: Views,
+        relative: &[String],
         old: Option<&Json>,
         new: &Json,
     ) {
         // Multiple physical targets still need one globally ordered list.
         match views {
             Views::Cached(p) if !self.multiple_targets => {
-                diff(old, Some(new), &[], &mut self.relative);
+                diff(old, Some(new), relative, &mut self.relative);
                 self.projected = Some(p);
             }
             Views::Cached(p) => {
                 for view in &p.views {
-                    self.record(shared, view.wire.clone(), old, new);
+                    let mut wire = view.wire.clone();
+                    wire.extend_from_slice(relative);
+                    self.record(shared, wire, old, new);
                 }
             }
             Views::Owned(views) => {
-                for view in views {
+                for mut view in views {
+                    view.wire.extend_from_slice(relative);
                     self.record(shared, view.wire, old, new);
                 }
             }

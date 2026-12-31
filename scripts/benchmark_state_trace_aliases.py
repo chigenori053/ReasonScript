@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two release runtime hosts on 576 writes to an aliased map row."""
+"""Compare two release runtime hosts on 576 writes to one, two or four aliased map rows."""
 
 import argparse
 from pathlib import Path
@@ -10,17 +10,20 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from frontend.computation_ir import lower_program
-from frontend.computation_ir.rust_bridge import run_ir
+from frontend.computation_ir.rust_bridge import iter_resolved_state_events, run_ir
 from frontend.language_surface import parse
 
 
-def workload(count, alternating):
+def workload(count, alternating, rows):
     aliases = "\n".join(f"let a{i} = m" for i in range(count - 1))
-    writes = "\n".join(f"m[0] = {j % 2 if alternating else 'i'}\ni = i + 1" for j in range(24))
+    writes = "\n".join(f"m[{j % rows}] = {j % 2 if alternating else 'i'}\ni = i + 1" for j in range(24))
     return lower_program(parse(f"""module Demo {{
 calculation Answer {{
 let m = map {{
 0: -1
+1: -1
+2: -1
+3: -1
 }}
 {aliases}
 let i = 0
@@ -36,7 +39,8 @@ def compare(hosts, ir, mode, repeats):
     config = dict(mode="delta", change_format="shared", state_hash=mode,
                   checkpoint_interval=1000)
     times = [[], []]
-    reference = None
+    references = [None, None]
+    sizes = [0, 0]
     # Warm each host once, then alternate which one runs first.
     for trial in range(repeats + 1):
         for index in ((0, 1) if trial % 2 else (1, 0)):
@@ -46,12 +50,19 @@ def compare(hosts, ir, mode, repeats):
             if not result.ok:
                 raise RuntimeError(result.error_message)
             events = result.metadata["loop_trace"]
-            if len(events) != 24 or (reference is not None and events != reference):
-                raise RuntimeError("Missing or differing state events")
-            reference = events
+            if len(events) != 24 or (trial and events != references[index]):
+                raise RuntimeError("Missing or nondeterministic state events")
+            if not trial:
+                references[index] = events
+                sizes[index] = result.metadata["runtime_metrics"]["trace_bytes"]
             if trial:
                 times[index].append(elapsed * 1000)
-    return [median(samples) for samples in times]
+    # Group boundaries and JSON Pointer prefixes may differ between hosts.
+    # Check every expanded edit and state hash outside the timed region.
+    for left, right in zip(*map(iter_resolved_state_events, references), strict=True):
+        if left != right:
+            raise RuntimeError("Differing expanded state events")
+    return [median(samples) for samples in times], sizes
 
 
 def main():
@@ -63,14 +74,16 @@ def main():
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     hosts = [args.baseline.resolve(), args.candidate.resolve()]
-    print("aliases hash writes baseline_ms candidate_ms reduction_pct")
+    print("aliases hash rows writes baseline_ms candidate_ms reduction_pct "
+          "baseline_bytes candidate_bytes byte_reduction_pct")
     for count in (1, 256, 1024):
         for mode in ("positional", "keyed"):
-            for alternating in (False, True):
-                ir = workload(count, alternating)
-                before, after = compare(hosts, ir, mode, args.repeats)
-                print(count, mode, "alternating" if alternating else "increasing",
-                      f"{before:.2f} {after:.2f} {100 * (1 - after / before):.1f}", flush=True)
+            for rows, alternating in [(1, False), (1, True), (2, False), (4, False)]:
+                ir = workload(count, alternating, rows)
+                (before, after), (old, new) = compare(hosts, ir, mode, args.repeats)
+                print(count, mode, rows, "alternating" if alternating else "increasing",
+                      f"{before:.2f} {after:.2f} {100 * (1 - after / before):.1f}",
+                      old, new, f"{100 * (1 - new / old):.1f}", flush=True)
 
 
 if __name__ == "__main__":

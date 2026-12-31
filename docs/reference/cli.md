@@ -250,6 +250,13 @@ suffix targets the prefix itself. A group with `"paths":"previous"` uses
 the most recent explicit list in this event. Never carry paths into the
 next event. Changes remain independent of checkpoint history and sampling.
 
+For map value writes, the runtime can share the collection paths across
+different rows. For example, a group with paths `["/a","/b"]` and edit
+path `/0/1` updates the first row's value at both aliases. A subsequent
+group with `"paths":"previous"` and edit path `/2/1` updates the third
+row. Older traces can include the row and value in the prefix instead.
+Both encodings use the same concatenation rule.
+
 Python readers can call `expand_state_changes(event)` from
 `frontend.computation_ir.rust_bridge` for a detached list of absolute edits.
 The default limits are 1,000,000 edits and 104,857,600 compact UTF-8 JSON

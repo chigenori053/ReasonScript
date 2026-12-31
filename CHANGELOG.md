@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reuse State Trace alias paths across writes to different rows of a
+  native map. Shared and automatic changes can now place the row index
+  in the relative edit, reducing trace bytes without changing the schema,
+  expanded edit order or state hashes.
+
 - Speed up repeated State Trace writes through map and set aliases by
   reusing sorted paths, JSON Pointers and encoded hash inputs. Trace
   events and checkpoint formats remain unchanged.

@@ -534,9 +534,11 @@ array is classified. For repeated writes, a frame can reuse the combined
 contribution of a batch when the direct paths and encoded leaf match
 exactly.
 
-For repeated edits to the same collection or map value, each frame can
-reuse one sorted list of visible paths and their JSON Pointers. Changing
-a collection binding or shifting a referenced row invalidates the list.
+Edits to different rows of the same native map reuse the collection's
+sorted alias paths, JSON Pointers and encoded hash prefixes. Each write
+uses the current dense row index for edits and the selected positional
+index or key for hashing. The frame retains one collection's path list.
+Changing a binding or moving a parent row invalidates affected paths.
 The frame keeps at most 2,048 paths and limits their storage. Larger
 lists are rebuilt on demand. These caches are omitted from execution
 checkpoints. Resuming produces the same edits and hashes.

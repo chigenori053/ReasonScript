@@ -793,11 +793,34 @@ impl TraceState {
     }
 
     fn replace(&mut self, path: &Path, value: &Value, edits: &mut changes::Edits) {
-        if path.len() > 1 && self.journals.contains_key(&path[0]) {
-            let index = self.wire_path(path)[1].parse().expect("collection row");
-            self.mark_row(&path[0], index, false);
+        // Factor a native map value into a stable collection prefix and a
+        // write-local suffix. Wire paths always use dense row ordinals, even
+        // when the hash uses a key token or the store has sparse slots.
+        let slot = (path.len() == 3 && path[2] == "1" && self.store.data.contains_key(&path[0]))
+            .then(|| path[1].parse::<usize>().expect("physical map row"));
+        let journal = path.len() > 1 && self.journals.contains_key(&path[0]);
+        let dense;
+        let wire = if (slot.is_some() || journal) && !self.sparse.is_empty() {
+            dense = self.wire_path(path);
+            &dense
+        } else {
+            path
+        };
+        if journal {
+            self.mark_row(&path[0], wire[1].parse().expect("collection row"), false);
         }
-        let views = self.views(path);
+        let (views, relative) = if slot.is_some() {
+            (self.views(&path[..1]), &wire[1..])
+        } else {
+            (self.views(path), &[][..])
+        };
+        let key;
+        let hash_suffix = if let Some(i) = slot.filter(|_| self.keyed) {
+            key = keyed::token(&self.root(&path[0])[i]).expect("native row key");
+            std::slice::from_ref(&key)
+        } else {
+            relative
+        };
         let mut contribution = [0; 32];
         for scope in enclosing_scopes(&views) {
             xor(&mut contribution, &scope.enclosing_hash(self));
@@ -814,18 +837,36 @@ impl TraceState {
         } else {
             to_json(value)
         };
-        let old = if path.len() == 1 {
-            self.state.insert(path[0].clone(), json)
+        let (old, stored) = if let Some(i) = slot {
+            let old = std::mem::replace(&mut self.target(&path[..1])[i][1], json);
+            (Some(old), &self.root(&path[0])[i][1])
+        } else if path.len() == 1 {
+            let old = self.state.insert(path[0].clone(), json);
+            (old, self.root(&path[0]))
         } else {
-            Some(std::mem::replace(self.target(path), json))
+            let old = std::mem::replace(self.target(path), json);
+            (
+                Some(old),
+                self.root(&path[0]).pointer(&pointer(&path[1..])).unwrap(),
+            )
         };
-        let stored = self.root(&path[0]).pointer(&pointer(&path[1..])).unwrap();
         let shared = reuse.as_ref().map(|p| self.dense_at(p));
         let current = shared.as_deref().unwrap_or(stored);
         if shared.is_none() && old.as_ref() == Some(current) {
             return;
         }
-        for (wire, mut out) in leaves::direct(&views, &self.leaf_cache) {
+        for (prefix, mut out) in leaves::direct(&views, &self.leaf_cache) {
+            // Batched leaves already carry the prefix. A singleton (also
+            // possible at a batch boundary) needs the full hash path.
+            let full;
+            let wire = if prefix.is_empty() {
+                hash_suffix
+            } else if hash_suffix.is_empty() {
+                prefix
+            } else {
+                full = [prefix, hash_suffix].concat();
+                &full
+            };
             let tree = if self.keyed { keyed::tree } else { hash_tree };
             if let Some(old) = &old {
                 tree(wire, old, &mut out);
@@ -837,7 +878,7 @@ impl TraceState {
             xor(&mut contribution, &scope.enclosing_hash(self));
         }
         if self.previous_hash.is_some() {
-            edits.record_views(self.shared_changes, views, old.as_ref(), current);
+            edits.record_views(self.shared_changes, views, relative, old.as_ref(), current);
         }
         if let Some((mut state, changes)) = self.charges.get() {
             state += encoded(stored);
@@ -881,6 +922,7 @@ fn xor(target: &mut [u8; 32], value: &[u8; 32]) {
 thread_local! {
     static PATH_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SUFFIX_PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PATH_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PREPARED_LEAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HASHED_LEAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1008,35 +1050,56 @@ mod tests {
 
     #[test]
     fn repeated_writes_build_sort_and_encode_aliases_once() {
-        for (n, shared) in [(256, false), (256, true), (1024, true)] {
+        for (n, shared, width) in [
+            (256, false, 1),
+            (256, true, 1),
+            (1024, true, 1),
+            (256, false, 4),
+            (256, true, 2),
+            (256, true, 4),
+            (1024, true, 2),
+            (1024, true, 4),
+        ] {
             for keyed in [false, true] {
                 let names: Vec<_> = (0..n).map(|i| format!("a~/{i}")).collect();
                 let mut map = Collection::build(true, &[], || Ok(())).unwrap();
-                let row = map.append(&Value::Int(1), Some(&Value::Int(0))).unwrap();
+                let rows: Vec<_> = (0..width)
+                    .map(|i| {
+                        map.append(&Value::Int(i as i64 + 17), Some(&Value::Int(0)))
+                            .unwrap()
+                    })
+                    .collect();
                 let owner = Value::Collection(Rc::new(RefCell::new(map)));
                 let rebuild = || {
                     TraceState::with_hash(names.iter().map(|name| (name.as_str(), &owner)), keyed)
                 };
                 let mut state = rebuild();
                 state.shared_changes = shared;
-                let Value::MapEntry(pair) = &row else {
-                    unreachable!()
-                };
                 PROJECTIONS.with(|n| n.set(0));
                 PATH_SORTS.with(|n| n.set(0));
                 PATH_ENCODINGS.with(|n| n.set(0));
+                SUFFIX_PARTS.with(|n| n.set(0));
                 for iteration in 0..4 {
                     state.begin("loop", iteration);
                     for i in 1..=8 {
+                        let row = &rows[(i as usize - 1) % width];
+                        let Value::MapEntry(pair) = row else {
+                            unreachable!()
+                        };
                         let new = Value::Int(8 * iteration + i);
                         let old = std::mem::replace(&mut pair.borrow_mut()[1], new.clone());
-                        state.mutation(&row, &["1".into()], Some(&old), &new);
+                        state.mutation(row, &["1".into()], Some(&old), &new);
                     }
                     let event = state.end("loop").unwrap();
                     if shared {
                         let groups = &event["shared_changes"]["groups"];
-                        assert_eq!(groups[0]["paths"][0], "/a~0~10/0/1");
-                        assert_eq!(groups[7]["paths"], "previous");
+                        assert_eq!(groups[0]["paths"][0], "/a~0~10");
+                        for i in 0..8 {
+                            assert_eq!(groups[i]["edits"][0]["path"], format!("/{}/1", i % width));
+                            if i > 0 {
+                                assert_eq!(groups[i]["paths"], "previous");
+                            }
+                        }
                     } else {
                         assert_eq!(event["changes"].as_array().unwrap().len(), 8 * n);
                     }
@@ -1044,6 +1107,13 @@ mod tests {
                 assert_eq!(PROJECTIONS.with(|n| n.get()), 1);
                 assert_eq!(PATH_SORTS.with(|n| n.get()), 1);
                 assert_eq!(PATH_ENCODINGS.with(|n| n.get()), n);
+                // Count even individual suffix components against the old
+                // cost of encoding one complete path per alias per row switch.
+                if width > 1 {
+                    let parts = SUFFIX_PARTS.with(|n| n.get());
+                    assert_eq!(parts, 32 * 2 * (n / 128) * if keyed { 1 } else { 2 });
+                    assert!((n + parts) * 10 <= 32 * n);
+                }
                 assert_eq!(state.hash(), rebuild().hash());
                 let projection = Arc::downgrade(state.projection.as_ref().unwrap());
                 state.assign(&names[0], Some(&owner), &Value::Int(0));

@@ -135,3 +135,60 @@ result = alias[2][7]""")
     steps = shared.metadata["runtime_metrics"]["vm_instructions_charged"] // 2
     run("shared", dict(output="pause", after_steps=steps))
     assert run("shared", dict(resume="pause")).metadata["loop_trace"] == events
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+def test_row_switches_reuse_collection_paths_across_sparse_slots(tmp_path, monkeypatch, keyed):
+    monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
+    # The last batch has one direct alias. The ordinary array also forces
+    # before/after subtree hashing in keyed mode.
+    aliases = "\n".join(f"let a{i} = m" for i in range(128))
+    ir = program(f"""let m = map {{
+"first": 0
+"discard": 1
+"a~/b": 2
+"last": 3
+}}
+{aliases}
+let z = [m]
+let i = 0
+while i < 3 {{
+  m["first"] = i + 10
+  a1["last"] = i + 20
+  if i == 0 {{
+    map.remove(m, "discard")
+  }}
+  m["a~/b"] = i + 30
+  a2["last"] = i + 40
+  i = i + 1
+}}
+result = m["last"]""")
+
+    def run(fmt, cp=None, **options):
+        config = dict(mode="delta", state_hash="keyed" if keyed else "positional",
+                      change_format=fmt, checkpoint_format="row-delta", checkpoint_interval=2)
+        result = run_ir(ir, cwd=tmp_path, trace_enabled=True, limits=LIMITS,
+                        checkpoint=cp, trace_config={**config, **options})
+        assert result.ok, result.error_message
+        return result
+
+    expected = expanded(iter_resolved_state_events(run("expanded").metadata["loop_trace"]))
+    verify_trace(expected, keyed)
+    for fmt in ("shared", "auto"):
+        whole = run(fmt)
+        assert whole.calculation_results == {"Answer": 42}
+        events = whole.metadata["loop_trace"]
+        assert expanded(iter_resolved_state_events(events)) == expected
+        if fmt == "shared":
+            groups = events[0]["shared_changes"]["groups"]
+            assert groups[0]["paths"][0] == "/a0"
+            assert all(group["paths"] == "previous" for group in groups[1:5])
+            assert [group["edits"][0]["path"] for group in groups[:5]] == [
+                "/0/1", "/3/1", "/1/1", "/1/1", "/2/1"]
+        metrics = whole.metadata["runtime_metrics"]
+        assert run(fmt, max_bytes=metrics["trace_bytes"]).metadata == whole.metadata
+        limited = run(fmt, max_bytes=metrics["trace_bytes"] - 1)
+        assert limited.metadata["trace_diagnostics"][0]["code"] == "TRACE-BUDGET-001"
+        pause = run(fmt, dict(output=fmt, after_steps=metrics["vm_instructions_charged"] - 8))
+        assert "checkpoint" in pause.metadata
+        assert run(fmt, dict(resume=fmt)).metadata == whole.metadata

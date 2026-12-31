@@ -27,10 +27,10 @@ pub(super) struct View {
     pub scope: Option<Scope>,
 }
 
-// A physical map value or collection root projects to the same paths
-// until a link changes or a removal shifts its row. Keep only the last
-// projection per frame. Weak references in hash batches and event cursors
-// identify that exact projection without retaining its buffers.
+// Cache only collection roots. Row ordinals and map keys belong to each
+// write, so moving between rows never adds retained paths. Weak references
+// in hash batches and event cursors identify the exact projection without
+// retaining its buffers.
 pub(super) struct Projection {
     physical: Path,
     pub views: Vec<View>,
@@ -95,7 +95,7 @@ impl TraceState {
             .unwrap_or_else(|| &self.state[name])
     }
 
-    pub(super) fn target(&mut self, path: &Path) -> &mut Json {
+    pub(super) fn target(&mut self, path: &[String]) -> &mut Json {
         self.store.clean.remove(&path[0]);
         let root = self
             .store
@@ -103,6 +103,9 @@ impl TraceState {
             .get_mut(&path[0])
             .or_else(|| self.state.get_mut(&path[0]))
             .expect("registered trace root");
+        if path.len() == 1 {
+            return root;
+        }
         root.pointer_mut(&pointer(&path[1..]))
             .expect("registered trace path")
     }
@@ -173,7 +176,7 @@ impl TraceState {
 
     // Walk outward through parent links. Materialize path names, never the
     // shared JSON payload, for edits visible through several bindings.
-    fn project(&self, path: &Path, views: &mut Vec<View>) {
+    fn project(&self, path: &[String], views: &mut Vec<View>) {
         let mut wire = self.wire_path(path);
         let scope = self.scope(path);
         if let Some(owner) = self.store.owners.get(&path[0]) {
@@ -202,9 +205,9 @@ impl TraceState {
         }
     }
 
-    pub(super) fn views(&mut self, path: &Path) -> Views {
+    pub(super) fn views(&mut self, path: &[String]) -> Views {
         if let Some(projection) = &self.projection {
-            if projection.physical == *path {
+            if projection.physical == path {
                 return Views::Cached(projection.clone());
             }
         }
@@ -228,13 +231,13 @@ impl TraceState {
         }
         // Deeper mutable subtrees can change their keyed array scope.
         if (2..=2048).contains(&views.len())
-            && (path.len() == 1 || (path.len() == 3 && path[2] == "1"))
+            && path.len() == 1
             && self.store.data.contains_key(&path[0])
             && fits(&views)
         {
             let pointers = views.iter().map(|v| pointer(&v.wire)).collect();
             let projection = Arc::new(Projection {
-                physical: path.clone(),
+                physical: path.to_vec(),
                 views,
                 pointers,
             });
@@ -308,26 +311,44 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<TraceState>();
         let mut map = Collection::build(true, &[], || Ok(())).unwrap();
-        for i in 0..2 {
-            map.append(&Value::Int(i), Some(&Value::Int(i))).unwrap();
-        }
+        let rows: Vec<_> = (0..128)
+            .map(|i| map.append(&Value::Int(i), Some(&Value::Int(i))).unwrap())
+            .collect();
         let owner = Value::Collection(Rc::new(RefCell::new(map)));
         let mut trace = TraceState::new([("a", &owner), ("b", &owner)]);
         let root = trace.collection_root(&owner).unwrap();
-        let mut previous = std::sync::Weak::new();
+        let Views::Cached(p) = trace.views(&root) else {
+            panic!("missing projection")
+        };
+        let previous = Arc::downgrade(&p);
+        drop(p);
         for i in 0..1024 {
-            let path = vec![root[0].clone(), (i % 2).to_string(), "1".into()];
-            let Views::Cached(p) = trace.views(&path) else {
-                panic!("missing projection")
+            let row = &rows[i % rows.len()];
+            let Value::MapEntry(pair) = row else {
+                unreachable!()
             };
-            assert!(previous.upgrade().is_none());
-            previous = Arc::downgrade(&p);
+            let new = Value::Int(-(i as i64) - 1);
+            let old = std::mem::replace(&mut pair.borrow_mut()[1], new.clone());
+            trace.mutation(row, &["1".into()], Some(&old), &new);
+            assert_eq!(
+                previous.as_ptr(),
+                Arc::as_ptr(trace.projection.as_ref().unwrap())
+            );
         }
+        assert_eq!(
+            trace.hash(),
+            TraceState::new([("a", &owner), ("b", &owner)]).hash()
+        );
+        trace.assign("b", Some(&owner), &Value::Null);
+        assert!(previous.upgrade().is_none());
+        let empty = Collection::build(true, &[], || Ok(())).unwrap();
+        let owner = Value::Collection(Rc::new(RefCell::new(empty)));
+        let mut trace = TraceState::new([("a", &owner)]);
+        let root = trace.collection_root(&owner).unwrap();
         let long = "x".repeat(512 * 1024);
         trace.assign(&long, None, &owner);
         assert!(matches!(trace.views(&root), Views::Owned(_)));
         assert!(trace.projection.is_none());
-        assert!(previous.upgrade().is_none());
     }
 
     #[test]
