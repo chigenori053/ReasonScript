@@ -2380,10 +2380,10 @@ def _expression_type(
                 return PrimitiveTypeNode(PrimitiveKind.INT)
             if tensor_function == "tensor.dtype":
                 return PrimitiveTypeNode(PrimitiveKind.STRING)
-            if tensor_function == "tensor.scalar":
-                # Tensor dtype is not represented in the surface type system.
-                # The runtime can therefore return an Int, Float, or Bool;
-                # preserve that uncertainty instead of incorrectly claiming
+            if tensor_function in {"tensor.scalar", "tensor.to_array"}:
+                # Tensor rank and dtype are not represented in surface types.
+                # Conversions return scalars or nested arrays of scalars.
+                # Preserve that uncertainty instead of incorrectly claiming
                 # that the result is a Tensor.
                 return _UNKNOWN_TYPE
             if tensor_function == "tensor.save":

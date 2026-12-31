@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Linux adapter for the local inference package. Decisions live in the .rsn files.
+set -euo pipefail
+base=$(cd "$(dirname "$0")" && pwd)
+host=${REASONSCRIPT_RUNTIME_HOST:-"$base/../../ReasonRuntime/target/release/reason-runtime-host"}
+ir="$base/target/computation_ir/package.json"
+umask 077
+
+invoke() {
+    jq -c --arg entry "$1" --slurpfile ir "$ir" -f "$base/request.jq" |
+        "$host" | jq -ce 'if .ok then .calculation_results | to_entries | .[0].value
+                          else error(.diagnostics | tostring) end'
+}
+
+# Stay below the runtime's 100,000-element input budget even at 4096 dimensions.
+# Each page validates the same proposed item. Merge it only once, after all
+# pages succeed, so a stale revision on a later page cannot be hidden.
+memory() {
+    local op=$1 file=$2 entry field
+    exec 9>>"$file.lock"
+    flock 9
+    scratch=$(mktemp -d -- "$file.tmp.XXXXXXXX")
+    if [[ -e $file || -L $file ]]; then
+        jq -cse '
+          if length==1 and .[0].version==1 and (.[0].records|type)=="array"
+          then .[0].records else error("Invalid snapshot") end |
+          if length>0 and length<=32 and (unique_by(.label)|length)==length
+          then sort_by(.label) else error("Invalid record count or duplicate labels") end
+        ' -- "$file" >"$scratch/rows"
+    elif [[ $op == lookup ]]; then
+        echo 'Missing snapshot' >&2
+        return 1
+    else
+        echo '[]' >"$scratch/rows"
+    fi
+    if [[ $op == put ]]; then
+        entry=Upsert
+        field=item
+    else
+        entry=Lookup
+        field=probe
+    fi
+    jq -cse --slurpfile rows "$scratch/rows" --arg key "$field" '
+      (if length!=1 then error("Expected one input") else .[0] end) as $input |
+      $rows[0] as $all |
+      range(0; ([($all|length),1]|max); 16) as $i |
+      {records:$all[$i:$i+16], ($key):$input}
+    ' >"$scratch/requests"
+    while IFS= read -r request; do
+        invoke "$entry" <<<"$request" >>"$scratch/results"
+    done <"$scratch/requests"
+    if [[ $op == put ]]; then
+        jq -se '
+          if any(.[]; length==0) then error("Invalid record or stale revision") end |
+          (add | map(.fields) | unique_by(.label)) as $rows |
+          if ($rows|length)>32 then error("Full memory")
+          else {version:1,records:$rows} end
+        ' "$scratch/results" >"$scratch/next"
+        mv -T -- "$scratch/next" "$file"
+    else
+        jq -se --slurpfile rows "$scratch/rows" '
+          [to_entries[] | .key as $page | .value.fields as $c |
+            if $c.index < 0 then error("Invalid memory or probe")
+            else $rows[0][16*$page+$c.index] | {label,revision,evidence,score:$c.score} end]
+          | sort_by(-.score,.label) | first
+        ' "$scratch/results"
+    fi
+}
+
+quota() {
+    awk '$1=="nr_throttled" {print $2; found=1} END{if(!found)exit 1}' /sys/fs/cgroup/cpu.stat 2>/dev/null || echo -1
+}
+
+worker() {
+    local id=$1 start=$2 width=$3
+    exec 8>>"$scratch/queue.lock"
+    while true; do
+        printf '{"start":%d,"count":%d}\n' "$start" "$width" |
+            invoke Block | jq -ce --argjson n "$width" 'if length==$n then . else error("Incomplete block") end' >"$scratch/block.$start"
+        date +%s%N >"$scratch/end.$id"
+        flock 8
+        if ! read -r start width <&7; then
+            flock -u 8
+            break
+        fi
+        flock -u 8
+    done
+}
+
+dispatch() {
+    local workers=$1 pressure=$2 size history decision mode before after limited=-1
+    local id width offset=0 began ended pid failed=0
+    local -a pids=() blocks=() starts=() widths=()
+    local source=manual
+    if [[ $pressure == auto ]]; then
+        source=psi
+        pressure=$(awk '/^some / {split($2,a,"="); print (a[2]+0>=20 ? "true" : "false"); exit}' /proc/pressure/cpu 2>/dev/null || true)
+        if [[ -z $pressure ]]; then
+            source=unavailable
+            pressure=false
+        fi
+    fi
+    [[ $workers =~ ^([1-9]|[12][0-9]|3[0-2])$ && $pressure =~ ^(true|false)$ ]] || return 2
+    size=$(echo '{}' | invoke Size)
+    [[ $size =~ ^[0-9]+$ ]] && ((size>=1 && size<=4096)) || return 2
+    local key=".frontier-$size-$workers-$pressure"
+    scratch=$(mktemp -d "$PWD/.frontier.XXXXXXXX")
+    exec 9>>"$key.lock"
+    flock 9
+    history='[]'
+    if [[ -e $key.json ]]; then
+        history=$(jq -cse 'if length==1 and (.[0]|type)=="array" then .[0] else error("Invalid history") end' "$key.json")
+    fi
+    decision=$(printf '{"initial":0,"history":%s}\n' "$history" | invoke Choose | jq -ce '.fields | select(.mode >= 0)')
+    mode=$(jq '.mode' <<<"$decision")
+    printf '{"size":%d,"workers":%d,"pressure":%s,"mode":%d}\n' "$size" "$workers" "$pressure" "$mode" |
+        invoke Plan | jq -r '.[]' >"$scratch/widths"
+    while read -r width; do
+        if ((${#blocks[@]} < workers)); then
+            starts+=("$offset")
+            widths+=("$width")
+        else
+            printf '%d %d\n' "$offset" "$width" >>"$scratch/queue"
+        fi
+        blocks+=("$scratch/block.$offset")
+        offset=$((offset+width))
+    done <"$scratch/widths"
+    ((offset==size)) || return 1
+    touch "$scratch/queue"
+    exec 7<"$scratch/queue"
+    before=$(quota)
+    began=$(date +%s%N)
+    for ((id=0;id<${#starts[@]};id++)); do
+        worker "$id" "${starts[id]}" "${widths[id]}" &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        wait "$pid" || failed=1
+    done
+    ((failed==0)) || return 1
+    ended=$(date +%s%N)
+    after=$(quota)
+    if ((before>=0 && after>=before)); then limited=$((after>before)); fi
+    jq -se --argjson size "$size" 'add | if length==$size then . else error("Missing scores") end' "${blocks[@]}" >"$scratch/scores"
+    local earliest latest
+    sort -n "$scratch"/end.* >"$scratch/times"
+    earliest=$(head -1 "$scratch/times")
+    latest=$(tail -1 "$scratch/times")
+    jq -n --argjson history "$history" --argjson mode "$mode" --argjson quota "$limited" \
+        --argjson elapsed "$((ended-began))" --argjson gap "$((latest-earliest))" \
+        '($history + [{mode:$mode,ms:($elapsed/1e6),gap:($gap/1e6),quota:$quota}])[-16:]' >"$scratch/history"
+    jq -n --argjson decision "$decision" --slurpfile scores "$scratch/scores" \
+        --slurpfile history "$scratch/history" --slurpfile widths "$scratch/widths" \
+        --arg source "$source" --argjson pressure "$pressure" --argjson active "$(wc -l <"$scratch/times")" '
+        {decision:$decision,pressure:$pressure,pressure_source:$source,sample:$history[0][-1],active_workers:$active,widths:$widths,
+         scores:$scores[0],best:($scores[0]|index(max))}' >"$scratch/result"
+    mv -T -- "$scratch/history" "$key.json"
+    cat "$scratch/result"
+}
+
+scratch=''
+trap 'if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi' EXIT
+case ${1:-} in
+    put|lookup) memory "$1" "${2:?snapshot path required}" ;;
+    predict) dispatch "${2:-1}" "${3:-auto}" ;;
+    *) echo 'Usage: run predict [workers] [auto|true|false] | run put FILE | run lookup FILE' >&2; exit 2 ;;
+esac

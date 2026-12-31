@@ -1,0 +1,132 @@
+module Recall {
+  struct Candidate {
+    index: int
+    score: float
+  }
+
+  // Supply rows in ascending label order. Ties keep the earliest row.
+  // Only a candidate for subsequent validation, never a truth decision.
+  pub fn Nearest(probe: [float], rows: [[float]]) -> Candidate {
+    let missing = Candidate { index: -1, score: 0.0 }
+    if probe.length == 0 || probe.length > 4096 || rows.length > 32 {
+      return missing
+    }
+    let norm = 0.0
+    for value in probe {
+      norm = norm + value * value
+    }
+    if norm == 0.0 {
+      return missing
+    }
+    let scale = math.sqrt(norm)
+    let best = missing
+    let i = 0
+    while i < rows.length {
+      let row = rows[i]
+      if row.length != probe.length {
+        return missing
+      }
+      let dot = 0.0
+      let square = 0.0
+      let j = 0
+      while j < row.length {
+        dot = dot + probe[j] * row[j]
+        square = square + row[j] * row[j]
+        j = j + 1
+      }
+      if square == 0.0 {
+        return missing
+      }
+      let score = dot / scale / math.sqrt(square)
+      if best.index == -1 || score > best.score {
+        best = Candidate { index: i, score: score }
+      }
+      i = i + 1
+    }
+    return best
+  }
+
+  struct Record {
+    label: string
+    revision: int
+    evidence: string
+    vector: [float]
+  }
+
+  fn Valid(row: Record, dimension: int) -> bool {
+    if row.label == "" || row.evidence == "" || row.revision < 1 {
+      return false
+    }
+    if dimension < 1 || dimension > 4096 || row.vector.length != dimension {
+      return false
+    }
+    let norm = 0.0
+    for x in row.vector {
+      norm = norm + x * x
+    }
+    return norm > 0.0
+  }
+
+  fn Consistent(records: [Record], dimension: int) -> bool {
+    if records.length > 32 {
+      return false
+    }
+    let i = 0
+    while i < records.length {
+      if Valid(records[i], dimension) == false {
+        return false
+      }
+      let j = 0
+      while j < i {
+        if records[j].label == records[i].label {
+          return false
+        }
+        j = j + 1
+      }
+      i = i + 1
+    }
+    return true
+  }
+
+  pub fn Lookup(records: [Record], probe: [float]) -> Candidate {
+    if Consistent(records, probe.length) == false {
+      return Candidate { index: -1, score: 0.0 }
+    }
+    let rows = array.builder()
+    for row in records {
+      rows.append(row.vector)
+    }
+    return Nearest(probe, rows.finish())
+  }
+
+  // A rejected update returns no records. Never publish an empty snapshot.
+  pub fn Upsert(records: [Record], item: Record) -> [Record] {
+    let dimension = item.vector.length
+    if Valid(item, dimension) == false || Consistent(records, dimension) == false {
+      return []
+    }
+    let next = array.builder()
+    let replaced = false
+    let i = 0
+    while i < records.length {
+      let row = records[i]
+      if row.label == item.label {
+        if item.revision <= row.revision {
+          return []
+        }
+        next.append(item)
+        replaced = true
+      } else {
+        next.append(row)
+      }
+      i = i + 1
+    }
+    if replaced == false {
+      if records.length == 32 {
+        return []
+      }
+      next.append(item)
+    }
+    return next.finish()
+  }
+}

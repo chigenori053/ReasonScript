@@ -1,0 +1,125 @@
+module Schedule {
+  // One key's completed requests, oldest first. Quota: -1 unknown, 0 free, 1 limited.
+  struct Sample {
+    mode: int
+    ms: float
+    gap: float
+    quota: int
+  }
+
+  struct Decision {
+    mode: int
+    reason: string
+  }
+
+  // Modes 0, 1, 2 are fixed, three-stage and five-stage respectively.
+  pub fn Choose(history: [Sample], initial: int) -> Decision {
+    let size = history.length
+    if size > 16 || initial < 0 || initial > 2 {
+      return Decision { mode: -1, reason: "invalid" }
+    }
+    if size == 0 {
+      return Decision { mode: initial, reason: "initial" }
+    }
+    let last = [-1, -1, -1]
+    let i = 0
+    while i < size {
+      let row = history[i]
+      if row.mode < 0 || row.mode > 2 || row.ms < 0.0 || row.gap < 0.0 || row.quota < -1 || row.quota > 1 {
+        return Decision { mode: -1, reason: "invalid" }
+      }
+      last[row.mode] = i
+      i = i + 1
+    }
+
+    let oldest = 0
+    let mode = 0
+    while mode < 3 {
+      if last[mode] == -1 {
+        return Decision { mode: mode, reason: "probe" }
+      }
+      if last[mode] < last[oldest] {
+        oldest = mode
+      }
+      mode = mode + 1
+    }
+    if size - last[oldest] >= 9 {
+      return Decision { mode: oldest, reason: "refresh" }
+    }
+
+    let current = history[size - 1]
+    // Exact binary64 values of 0.7 ** i in the reference, newest first.
+    let weights = [1.0, 0.7, 0.48999999999999994, 0.3429999999999999]
+    let costs = [0.0, 0.0, 0.0]
+    let best = 0
+    mode = 0
+    while mode < 3 {
+      let cost = 0.0
+      let total = 0.0
+      let seen = 0
+      i = size - 1
+      while i >= 0 && seen < 4 {
+        let sample = history[i]
+        if sample.mode == mode {
+          let weight = weights[seen]
+          if sample.quota != -1 && current.quota != -1 && sample.quota != current.quota {
+            weight = weight * 0.5
+          }
+          let penalty = 0.0
+          if sample.quota == 1 {
+            penalty = 0.03 * sample.ms
+          }
+          cost = cost + weight * (sample.ms + 0.25 * sample.gap + penalty)
+          total = total + weight
+          seen = seen + 1
+        }
+        i = i - 1
+      }
+      costs[mode] = cost / total
+      if costs[mode] < costs[best] {
+        best = mode
+      }
+      mode = mode + 1
+    }
+    if costs[best] < 0.97 * costs[current.mode] {
+      return Decision { mode: best, reason: "switch" }
+    }
+    return Decision { mode: current.mode, reason: "keep" }
+  }
+
+  // Reserve one initial batch per worker, then shrink claims near the tail.
+  pub fn Plan(size: int, workers: int, mode: int, pressure: bool) -> [int] {
+    if workers < 1 || workers > 32 || size < 1 || size > 4096 || mode < 0 || mode > 2 {
+      return []
+    }
+    let remaining = size
+    let widths = array.builder()
+    let index = 0
+    while remaining > 0 {
+      let width = 128
+      if index >= workers && mode != 0 {
+        if remaining <= workers * 128 && mode == 2 {
+          width = 64
+          if pressure {
+            width = 32
+          }
+        } else {
+          if pressure == false && remaining >= workers * 1024 {
+            width = 512
+          } else {
+            if pressure == false && remaining >= workers * 512 {
+              width = 256
+            }
+          }
+        }
+      }
+      if remaining < width {
+        width = remaining
+      }
+      widths.append(width)
+      remaining = remaining - width
+      index = index + 1
+    }
+    return widths.finish()
+  }
+}

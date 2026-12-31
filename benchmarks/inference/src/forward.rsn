@@ -1,0 +1,51 @@
+module Frontier {
+  fn Score(features, first, recurrent, output) {
+    let hidden = tensor.relu(tensor.matmul(features, first))
+    let next_hidden = tensor.relu(tensor.matmul(hidden, recurrent))
+    return tensor.matmul(next_hidden, output)
+  }
+
+  pub fn Size() -> int {
+    return tensor.shape(tensor.load("features.rstensor"))[0]
+  }
+
+  pub fn Block(start: int, count: int) -> [float] {
+    let features = tensor.load("features.rstensor")
+    let size = tensor.shape(features)[0]
+    if count < 1 || count > 512 || start < 0 || start > size - count {
+      return []
+    }
+    let first = tensor.load("first.rstensor")
+    let recurrent = tensor.load("recurrent.rstensor")
+    let output = tensor.load("output.rstensor")
+    let offset = 0
+    let values = array.builder()
+    while offset < count {
+      let width = count - offset
+      if width > 128 {
+        width = 128
+      }
+      let rows = tensor.narrow(features, 0, start + offset, width)
+      let batch = tensor.to_array(tensor.reshape(Score(rows, first, recurrent, output), [-1]))
+      if batch.length != width {
+        return []
+      }
+      let i = 0
+      while i < width {
+        values.append(batch[i])
+        i = i + 1
+      }
+      offset = offset + width
+    }
+    return values.finish()
+  }
+
+  calculation Predict {
+    let first = tensor.load("first.rstensor")
+    let recurrent = tensor.load("recurrent.rstensor")
+    let output = tensor.load("output.rstensor")
+    let scores = Score(tensor.load("features.rstensor"), first, recurrent, output)
+    tensor.save(scores, "scores.rstensor")
+    result = tensor.scalar(tensor.argmax(scores, 0))
+  }
+}

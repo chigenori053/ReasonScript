@@ -1,0 +1,71 @@
+module HolographicMemory {
+  struct Spectrum {
+    re: [float]
+    im: [float]
+  }
+
+  // Stockham radix-2 transform. Each pass appends a new contiguous array
+  // so the input remains immutable and no bit-reversal table is required.
+  fn Transform(values: Spectrum, direction: float) -> Spectrum {
+    let n = values.re.length
+    let half = int(n / 2)
+    let width = 1
+    let stage = values
+    while width < n {
+      let re = array.builder()
+      let im = array.builder()
+      let j = 0
+      while j < n {
+        let offset = j % (2 * width)
+        let a = int((j - offset) / 2) + j % width
+        let b = a + half
+        let angle = direction * 3.141592653589793 * offset / width
+        let c = math.cos(angle)
+        let s = math.sin(angle)
+        re.append(stage.re[a] + c * stage.re[b] - s * stage.im[b])
+        im.append(stage.im[a] + s * stage.re[b] + c * stage.im[b])
+        j = j + 1
+      }
+      stage = Spectrum { re: re.finish(), im: im.finish() }
+      width = width * 2
+    }
+    return stage
+  }
+
+  // A negative phase on the right spectrum implements circular correlation.
+  pub fn Combine(left: [float], right: [float], unbind: bool) -> [float] {
+    let n = left.length
+    let size = 1
+    while size < n {
+      size = size * 2
+    }
+    if size != n || n != right.length || n > 4096 {
+      return []
+    }
+    let zeros = array.builder()
+    for value in left {
+      zeros.append(0.0)
+    }
+    let zero = zeros.finish()
+    let a = Transform(Spectrum { re: left, im: zero }, -1.0)
+    let b = Transform(Spectrum { re: right, im: zero }, -1.0)
+    let sign = 1.0
+    if unbind {
+      sign = -1.0
+    }
+    let re = array.builder()
+    let im = array.builder()
+    let i = 0
+    while i < n {
+      re.append(a.re[i] * b.re[i] - sign * a.im[i] * b.im[i])
+      im.append(sign * a.re[i] * b.im[i] + a.im[i] * b.re[i])
+      i = i + 1
+    }
+    let time = Transform(Spectrum { re: re.finish(), im: im.finish() }, 1.0)
+    let result_values = array.builder()
+    for sample in time.re {
+      result_values.append(sample / n)
+    }
+    return result_values.finish()
+  }
+}

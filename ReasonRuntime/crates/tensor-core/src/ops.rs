@@ -886,6 +886,14 @@ pub fn dot(left: &TensorData, right: &TensorData) -> Result<(Vec<usize>, Dtype, 
 }
 
 pub fn matmul(left: &TensorData, right: &TensorData) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
+    matmul_impl(left, right, false)
+}
+
+fn matmul_impl(
+    left: &TensorData,
+    right: &TensorData,
+    parallel: bool,
+) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
     if left.shape.len() != 2 || right.shape.len() != 2 {
         return Err(TensorCoreError::new(
             "TSF-004",
@@ -900,9 +908,20 @@ pub fn matmul(left: &TensorData, right: &TensorData) -> Result<(Vec<usize>, Dtyp
             "matmul inner dimensions must match",
         ));
     }
-    let mut data = vec![0.0; m * n];
-    for (row, output) in data.chunks_exact_mut(n.max(1)).take(m).enumerate() {
-        matmul_row(&left.data[row * k..(row + 1) * k], &right.data, n, output);
+    let len = m
+        .checked_mul(n)
+        .ok_or_else(|| TensorCoreError::new("TSF-008", "matmul output size overflow"))?;
+    let mut data = vec![0.0; len];
+    if n != 0 {
+        let compute = |(row, output): (usize, &mut [f64])| {
+            matmul_row(&left.data[row * k..(row + 1) * k], &right.data, n, output);
+        };
+        // Disjoint rows write directly into the final contiguous allocation.
+        if parallel {
+            data.par_chunks_mut(n).enumerate().for_each(compute);
+        } else {
+            data.chunks_mut(n).enumerate().for_each(compute);
+        }
     }
     Ok((vec![m, n], promote(left.dtype, right.dtype), data))
 }
@@ -931,35 +950,7 @@ pub fn matmul_parallel(
     left: &TensorData,
     right: &TensorData,
 ) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
-    if left.shape.len() != 2 || right.shape.len() != 2 {
-        return Err(TensorCoreError::new(
-            "TSF-004",
-            "v0.1 matmul requires rank-2 Tensors",
-        ));
-    }
-    let (m, k) = (left.shape[0], left.shape[1]);
-    let (k2, n) = (right.shape[0], right.shape[1]);
-    if k != k2 {
-        return Err(TensorCoreError::new(
-            "TSF-008",
-            "matmul inner dimensions must match",
-        ));
-    }
-    let rows: Vec<Vec<f64>> = (0..m)
-        .into_par_iter()
-        .map(|row| {
-            let mut row_data = vec![0.0; n];
-            matmul_row(
-                &left.data[row * k..(row + 1) * k],
-                &right.data,
-                n,
-                &mut row_data,
-            );
-            row_data
-        })
-        .collect();
-    let data: Vec<f64> = rows.into_iter().flatten().collect();
-    Ok((vec![m, n], promote(left.dtype, right.dtype), data))
+    matmul_impl(left, right, true)
 }
 
 pub fn norm(tensor: &TensorData, order: i64) -> Result<(Vec<usize>, Dtype, Vec<f64>)> {
@@ -1072,6 +1063,23 @@ mod tests {
         let empty = tensor(vec![3, 0], Dtype::F64, Vec::new());
         let wide = tensor(vec![0, 4], Dtype::F64, Vec::new());
         assert_eq!(matmul(&empty, &wide).unwrap().2, vec![0.0; 12]);
+    }
+
+    #[test]
+    fn matmul_handles_empty_axes_and_invalid_shapes_in_both_modes() {
+        let empty = |shape| tensor(shape, Dtype::F32, vec![]);
+        for multiply in [matmul, matmul_parallel] {
+            for (m, k, n) in [(3, 0, 4), (0, 2, 0), (3, 2, 0), (0, 3, 2)] {
+                let left = tensor(vec![m, k], Dtype::F32, vec![1.0; m * k]);
+                let right = tensor(vec![k, n], Dtype::F32, vec![1.0; k * n]);
+                let (shape, _, values) = multiply(&left, &right).unwrap();
+                assert_eq!(shape, [m, n]);
+                assert_eq!(values, vec![0.0; m * n]);
+            }
+            let left = empty(vec![2, 0]);
+            assert_eq!(multiply(&left, &empty(vec![0])).unwrap_err().code, "TSF-004");
+            assert_eq!(multiply(&left, &empty(vec![1, 0])).unwrap_err().code, "TSF-008");
+        }
     }
 
     #[test]

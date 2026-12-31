@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Correct surface validation of `tensor.to_array` results in typed functions. Rank and element type are determined at runtime.
+
 ## [0.5.6.9] - 2026-10-24
 
 - Fix GitHub Lint E731 in the RCP structural-record consumer test.
