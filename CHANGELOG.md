@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Speed up State Trace updates for aliased native maps and sets by
+  sharing leaf serialization and reusing path hash prefixes within
+  each edit. State hashes and saved trace formats are unchanged.
+
 - Add `--trace-change-format auto` to choose compact absolute or shared
   edits per event. Python readers resolve both encodings. Version 7
   execution checkpoints reuse repeated path lists across saved events.

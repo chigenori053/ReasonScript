@@ -3,10 +3,12 @@
 
 mod changes;
 mod keyed;
+mod leaves;
 mod rows;
 mod shared;
 mod slots;
 mod snapshot;
+use leaves::{hash_leaf, Leaves};
 use slots::Slots;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -477,29 +479,40 @@ impl TraceState {
         self.register_children(value, path, add);
     }
 
-    pub(crate) fn collection_append(&mut self, owner: &Value, row: &Value) {
+    pub(crate) fn collection_append(
+        &mut self,
+        owner: &Value,
+        row: &Value,
+        control: &ExecutionControl,
+    ) -> Result<(), RuntimeError> {
         if let Some(path) = self.collection_root(owner) {
             let slot = self.trace_rows(&path).len();
             let index = self.sparse.get(&path).map_or(slot, |s| s.live);
             let value = to_json(row);
             let views = self.views(&path);
             let mut delta = [0; 32];
-            for view in &views {
-                let child = row_path(&view.wire, index);
-                let change = match &view.scope {
-                    Some(s) if s.direct() => {
-                        let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
-                        let rows = self.trace_rows(&path);
-                        keyed::edit(&s.path, index + 1, &value, prev.map(|i| &rows[i]), None)
-                    }
-                    Some(s) => s.enclosing_hash(self),
-                    None => {
-                        let mut delta = length_delta(&child[..child.len() - 1], index, index + 1);
-                        hash_tree(&child, &value, &mut delta);
-                        delta
-                    }
-                };
-                xor(&mut delta, &change);
+            for scope in enclosing_scopes(&views) {
+                control.check()?;
+                xor(&mut delta, &scope.enclosing_hash(self));
+            }
+            for (wire, mut out) in leaves::direct(&views) {
+                control.check()?;
+                if self.keyed {
+                    let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
+                    let rows = self.root(&path[0]).as_array().unwrap();
+                    keyed::edit(
+                        wire,
+                        index + 1,
+                        &value,
+                        prev.map(|i| &rows[i]),
+                        None,
+                        &mut out,
+                    );
+                } else {
+                    length_delta(wire, index, index + 1, &mut out);
+                    hash_tree(&row_path(wire, index), &value, &mut out);
+                }
+                xor(&mut delta, &out.digest);
             }
             self.record_row(&views, index, &value, true, index > 0);
             self.trace_rows(&path).push(value);
@@ -509,15 +522,12 @@ impl TraceState {
                 self.slot_bytes += slots.extra();
             }
             self.register(row, &row_path(&path, slot), true);
-            for s in views
-                .iter()
-                .filter_map(|v| v.scope.as_ref())
-                .filter(|s| !s.direct())
-            {
+            for s in enclosing_scopes(&views) {
                 xor(&mut delta, &s.enclosing_hash(self));
             }
             xor(&mut self.digest, &delta);
         }
+        Ok(())
     }
 
     fn physical(&self, path: &Path, index: usize) -> usize {
@@ -552,62 +562,54 @@ impl TraceState {
                 );
             }
             let mut delta = [0; 32];
-            for view in &views {
+            for scope in enclosing_scopes(&views) {
                 control.check()?;
-                let wire = &view.wire;
-                let child = row_path(wire, index);
-                let change = match &view.scope {
-                    Some(s) if s.direct() => {
-                        let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
-                        let next = (index + 1 < len).then(|| self.physical(&path, index + 1));
-                        let rows = self.trace_rows(&path);
-                        keyed::edit(
-                            &s.path,
-                            len,
-                            &rows[slot],
-                            prev.map(|i| &rows[i]),
-                            next.map(|i| &rows[i]),
-                        )
-                    }
-                    Some(s) => s.enclosing_hash(self),
-                    None => {
-                        let mut delta = length_delta(&wire, len, len - 1);
-                        let rows = self
-                            .root(&path[0])
-                            .pointer(&pointer(&path[1..]))
-                            .unwrap()
-                            .as_array()
-                            .unwrap();
-                        hash_tree(&child, &rows[slot], &mut delta);
-                        let mut ordinal = index;
-                        let has_nested = self
-                            .store
-                            .links
-                            .range((
-                                std::ops::Bound::Excluded(path.clone()),
-                                std::ops::Bound::Unbounded,
-                            ))
-                            .next()
-                            .is_some_and(|(p, _)| p.starts_with(&path));
-                        for (i, item) in c.rows[slot + 1..].iter().enumerate() {
-                            control.check()?;
-                            if item.is_none() {
-                                continue;
-                            }
-                            let physical = slot + 1 + i;
-                            ordinal += 1;
-                            let row = if !has_nested {
-                                std::borrow::Cow::Borrowed(&rows[physical])
-                            } else {
-                                self.dense_at(&row_path(&path, physical))
-                            };
-                            hash_tree(&row_path(&wire, ordinal), &row, &mut delta);
-                            hash_tree(&row_path(&wire, ordinal - 1), &row, &mut delta);
+                xor(&mut delta, &scope.enclosing_hash(self));
+            }
+            let rows = self.root(&path[0]).as_array().unwrap();
+            for (wire, mut out) in leaves::direct(&views) {
+                control.check()?;
+                if self.keyed {
+                    let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
+                    let next = (index + 1 < len).then(|| self.physical(&path, index + 1));
+                    keyed::edit(
+                        wire,
+                        len,
+                        &rows[slot],
+                        prev.map(|i| &rows[i]),
+                        next.map(|i| &rows[i]),
+                        &mut out,
+                    );
+                } else {
+                    length_delta(wire, len, len - 1, &mut out);
+                    hash_tree(&row_path(wire, index), &rows[slot], &mut out);
+                    let mut ordinal = index;
+                    let has_nested = self
+                        .store
+                        .links
+                        .range((
+                            std::ops::Bound::Excluded(path.clone()),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .is_some_and(|(p, _)| p.starts_with(&path));
+                    for (i, item) in c.rows[slot + 1..].iter().enumerate() {
+                        control.check()?;
+                        if item.is_none() {
+                            continue;
                         }
-                        delta
+                        let physical = slot + 1 + i;
+                        ordinal += 1;
+                        let row = if !has_nested {
+                            std::borrow::Cow::Borrowed(&rows[physical])
+                        } else {
+                            self.dense_at(&row_path(&path, physical))
+                        };
+                        hash_tree(&row_path(wire, ordinal), &row, &mut out);
+                        hash_tree(&row_path(wire, ordinal - 1), &row, &mut out);
                     }
-                };
-                xor(&mut delta, &change);
+                }
+                xor(&mut delta, &out.digest);
             }
             let old = self.trace_rows(&path)[slot].take();
             if c.needs_compaction() {
@@ -622,11 +624,7 @@ impl TraceState {
                 slots.remove(slot);
                 self.install(&path, slots);
             }
-            for s in views
-                .iter()
-                .filter_map(|v| v.scope.as_ref())
-                .filter(|s| !s.direct())
-            {
+            for s in enclosing_scopes(&views) {
                 xor(&mut delta, &s.enclosing_hash(self));
             }
             xor(&mut self.digest, &delta);
@@ -778,12 +776,8 @@ impl TraceState {
         }
         let views = self.views(path);
         let mut contribution = [0; 32];
-        for view in &views {
-            if let Some(s) = &view.scope {
-                if !s.direct() {
-                    xor(&mut contribution, &s.enclosing_hash(self));
-                }
-            }
+        for scope in enclosing_scopes(&views) {
+            xor(&mut contribution, &scope.enclosing_hash(self));
         }
         // A direct alias can hash/diff the shared rows by reference.
         // Only the link placeholder belongs in the binding table.
@@ -808,20 +802,18 @@ impl TraceState {
         if shared.is_none() && old.as_ref() == Some(current) {
             return;
         }
+        for (wire, mut out) in leaves::direct(&views) {
+            let tree = if self.keyed { keyed::tree } else { hash_tree };
+            if let Some(old) = &old {
+                tree(wire, old, &mut out);
+            }
+            tree(wire, current, &mut out);
+            xor(&mut contribution, &out.digest);
+        }
         for view in views {
-            match view.scope {
-                Some(s) if !s.direct() => xor(&mut contribution, &s.enclosing_hash(self)),
-                Some(s) => {
-                    if let Some(old) = &old {
-                        keyed::tree(&s.path, old, &mut contribution);
-                    }
-                    keyed::tree(&s.path, current, &mut contribution);
-                }
-                None => {
-                    if let Some(old) = &old {
-                        hash_tree(&view.wire, old, &mut contribution);
-                    }
-                    hash_tree(&view.wire, current, &mut contribution);
+            if let Some(scope) = &view.scope {
+                if !scope.direct() {
+                    xor(&mut contribution, &scope.enclosing_hash(self));
                 }
             }
             if self.previous_hash.is_some() {
@@ -841,18 +833,23 @@ impl TraceState {
     }
 }
 
+fn enclosing_scopes(views: &[shared::View]) -> impl Iterator<Item = &keyed::Scope> {
+    views
+        .iter()
+        .filter_map(|v| v.scope.as_ref())
+        .filter(|s| !s.direct())
+}
+
 fn row_path(path: &[String], index: usize) -> Path {
     let mut child = path.to_vec();
     child.push(index.to_string());
     child
 }
 
-fn length_delta(path: &[String], before: usize, after: usize) -> [u8; 32] {
-    let mut delta = [0; 32];
+fn length_delta(path: &[String], before: usize, after: usize, out: &mut Leaves) {
     for len in [before, after] {
-        hash_leaf(path, &json!({"array_length": len}), &mut delta);
+        hash_leaf(path, &json!({"array_length": len}), out);
     }
-    delta
 }
 
 fn xor(target: &mut [u8; 32], value: &[u8; 32]) {
@@ -863,18 +860,11 @@ fn xor(target: &mut [u8; 32], value: &[u8; 32]) {
 
 #[cfg(test)]
 thread_local! {
+    static PREPARED_LEAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HASHED_LEAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn hash_leaf(path: &[String], marker: &Json, result: &mut [u8; 32]) {
-    #[cfg(test)]
-    HASHED_LEAVES.with(|n| n.set(n.get() + 1));
-    let mut hasher = Sha256::new();
-    serde_json::to_writer(&mut hasher, &(path, marker)).expect("JSON state leaf");
-    xor(result, &hasher.finalize().into());
-}
-
-fn hash_tree(path: &[String], value: &Json, result: &mut [u8; 32]) {
+fn hash_tree(path: &[String], value: &Json, result: &mut Leaves) {
     match value {
         Json::Array(items) => {
             hash_leaf(path, &json!({"array_length": items.len()}), result);
@@ -995,6 +985,58 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn aliases_prepare_each_leaf_once_per_batch_and_preserve_path_hashes() {
+        let control = ExecutionControl::default();
+        for n in [1usize, 2, 65, 128, 129, 257] {
+            let names: Vec<_> = (0..n)
+                .map(|i| format!("{}~/{i}", "別名\"\\".repeat(10)))
+                .collect();
+            for (keyed, map, leaves) in [
+                (true, true, 10),
+                (true, false, 8),
+                (false, true, 34),
+                (false, false, 14),
+            ] {
+                let mut c = Collection::build(map, &[], || Ok(())).unwrap();
+                for i in 0..5 {
+                    c.append(&Value::Int(i), map.then_some(&Value::Int(i)))
+                        .unwrap();
+                }
+                let c = Rc::new(RefCell::new(c));
+                let owner = Value::Collection(c.clone());
+                let rebuild = || {
+                    TraceState::with_hash(names.iter().map(|name| (name.as_str(), &owner)), keyed)
+                };
+                let mut state = rebuild();
+                state.managed_bytes();
+                state.begin("loop", 1);
+                PREPARED_LEAVES.with(|count| count.set(0));
+                HASHED_LEAVES.with(|count| count.set(0));
+                state.collection_remove(&owner, 0, &control).unwrap();
+                c.borrow_mut().remove(0).unwrap();
+                let row = c
+                    .borrow_mut()
+                    .append(&Value::Int(5), map.then_some(&Value::Int(5)))
+                    .unwrap();
+                state.collection_append(&owner, &row, &control).unwrap();
+                assert_eq!(HASHED_LEAVES.with(|c| c.get()), leaves * n);
+                assert_eq!(PREPARED_LEAVES.with(|c| c.get()), leaves * n.div_ceil(128));
+                assert_eq!(state.hash(), rebuild().hash());
+                assert_eq!(state.managed_bytes(), state.scan_managed_bytes());
+                if let Value::MapEntry(pair) = &row {
+                    let new = Value::Int(99);
+                    pair.borrow_mut()[1] = new.clone();
+                    PREPARED_LEAVES.with(|count| count.set(0));
+                    state.mutation(&row, &["1".into()], Some(&Value::Int(5)), &new);
+                    assert_eq!(PREPARED_LEAVES.with(|c| c.get()), 2 * n.div_ceil(128));
+                    assert_eq!(state.hash(), rebuild().hash());
+                    assert_eq!(state.managed_bytes(), state.scan_managed_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tail_edits_only_visit_the_new_row_and_length_markers() {
         for map in [false, true] {
             for n in [1, 1024] {
@@ -1020,7 +1062,9 @@ mod tests {
                     .borrow_mut()
                     .append(&Value::Int(n), map.then_some(&Value::Int(1)))
                     .unwrap();
-                state.collection_append(&owner, &row);
+                state
+                    .collection_append(&owner, &row, &ExecutionControl::default())
+                    .unwrap();
                 assert_eq!(state.managed_bytes(), state.scan_managed_bytes());
                 state
                     .collection_remove(&owner, n as usize, &ExecutionControl::default())

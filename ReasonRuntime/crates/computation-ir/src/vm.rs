@@ -1986,7 +1986,7 @@ impl<'a> Vm<'a> {
                         let row = c.borrow_mut().append(key, rest.first())?;
                         if tracing {
                             for state in self.trace_states.borrow_mut().iter_mut().flatten() {
-                                state.collection_append(owner, &row);
+                                state.collection_append(owner, &row, &self.budget.control)?;
                             }
                         }
                         row
@@ -2673,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_suffix_checks_cancellation_and_deadline_before_removal() {
+    fn trace_checks_cancellation_and_deadline_before_collection_edits() {
         let values: Vec<_> = (0..8).map(Value::Int).collect();
         let set = crate::collection::Collection::build(false, &values, || Ok(())).unwrap();
         let owner = Value::Collection(Rc::new(RefCell::new(set)));
@@ -2691,12 +2691,26 @@ mod tests {
                     .code,
                 "RT-CANCEL-001"
             );
+            assert_eq!(
+                state
+                    .collection_append(&owner, &Value::Int(8), &control)
+                    .unwrap_err()
+                    .code,
+                "RT-CANCEL-001"
+            );
             control.token = None;
             control.started.set(Some(Instant::now()));
             control.timeout = Some(Duration::ZERO);
             assert_eq!(
                 state
                     .collection_remove(&owner, 0, &control)
+                    .unwrap_err()
+                    .code,
+                "RT-DEADLINE-001"
+            );
+            assert_eq!(
+                state
+                    .collection_append(&owner, &Value::Int(8), &control)
                     .unwrap_err()
                     .code,
                 "RT-DEADLINE-001"

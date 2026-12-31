@@ -525,6 +525,13 @@ remain separate. Rebinding one variable leaves other references intact.
 The final reference releases the shared trace storage. Suspended callers
 keep their own frame state.
 
+When a native map or set changes, the runtime processes its direct alias
+paths in batches of up to 128. It traverses changed rows and encodes leaf
+data once per batch. Each path still contributes its own SHA-256 digest
+to the state hash. In `keyed` mode, paths through ordinary arrays can
+require a separate check because a write can change how the enclosing
+array is classified. No hash prefixes are retained between edits.
+
 The trace keeps JSON rows and alias paths in physical slots until the
 VM compacts the collection. The first vacancy creates an index with one
 block per 64 slots. Subsequent lookups between physical slots and visible

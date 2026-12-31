@@ -1,7 +1,7 @@
 //! Ordered keyed arrays. The same fingerprint can be reconstructed from JSON
 //! alone. Native collections guarantee distinct keys, so their edits can skip
 //! classification and touch only the affected predecessor links.
-use super::{hash_leaf, hash_tree, Json, Path, TraceState};
+use super::{hash_leaf, hash_tree, Json, Leaves, Path, TraceState};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -29,11 +29,11 @@ fn token(row: &Json) -> Option<String> {
     })
 }
 
-fn link(path: &[String], prev: Option<&str>, key: &str, out: &mut Digest) {
+fn link(path: &[String], prev: Option<&str>, key: &str, out: &mut Leaves) {
     hash_leaf(path, &json!({"link":[prev,key]}), out);
 }
 
-fn payload(path: &[String], key: String, row: &Json, out: &mut Digest) {
+fn payload(path: &[String], key: String, row: &Json, out: &mut Leaves) {
     if let Json::Array(pair) = row {
         let mut child = path.to_vec();
         child.push(key);
@@ -41,7 +41,7 @@ fn payload(path: &[String], key: String, row: &Json, out: &mut Digest) {
     }
 }
 
-pub(super) fn tree(path: &[String], value: &Json, out: &mut Digest) {
+pub(super) fn tree(path: &[String], value: &Json, out: &mut Leaves) {
     match value {
         Json::Array(rows) => {
             let mut seen = HashSet::new();
@@ -80,20 +80,19 @@ pub(super) fn edit(
     row: &Json,
     prev: Option<&Json>,
     next: Option<&Json>,
-) -> Digest {
-    let mut out = [0; 32];
+    out: &mut Leaves,
+) {
     for len in [longer - 1, longer] {
-        hash_leaf(path, &json!({"keyed":len}), &mut out);
+        hash_leaf(path, &json!({"keyed":len}), out);
     }
     let prev = prev.and_then(token);
     let key = token(row).expect("native row key");
-    link(path, prev.as_deref(), &key, &mut out);
+    link(path, prev.as_deref(), &key, out);
     if let Some(next) = next.and_then(token) {
-        link(path, Some(&key), &next, &mut out);
-        link(path, prev.as_deref(), &next, &mut out);
+        link(path, Some(&key), &next, out);
+        link(path, prev.as_deref(), &next, out);
     }
-    payload(path, key, row, &mut out);
-    out
+    payload(path, key, row, out);
 }
 
 pub(super) struct Scope {
@@ -110,14 +109,14 @@ impl Scope {
     }
 
     pub fn enclosing_hash(&self, state: &TraceState) -> Digest {
-        let mut result = [0; 32];
+        let mut result = Leaves::default();
         if self.skip {
-            return result;
+            return result.digest;
         }
         if let Some(p) = &self.enclosing {
             tree(&self.path, &state.dense_at(p), &mut result);
         }
-        result
+        result.digest
     }
 }
 
