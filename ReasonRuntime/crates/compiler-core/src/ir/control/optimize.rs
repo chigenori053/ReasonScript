@@ -8,7 +8,10 @@ fn reads(expr: &Value, used: &mut HashSet<String>) -> bool {
     if expr["op"] == "local" {
         used.insert(expr["name"].as_str().unwrap().to_owned());
     }
-    let mut call = expr["op"] == "call_function";
+    let mut call = matches!(
+        expr["op"].as_str(),
+        Some("call_function" | "call_array_builder" | "call_tensor" | "call_optimizer")
+    );
     for field in [
         "value",
         "operand",
@@ -18,6 +21,7 @@ fn reads(expr: &Value, used: &mut HashSet<String>) -> bool {
         "index",
         "object",
         "item",
+        "builder",
     ] {
         if let Some(child) = expr.get(field) {
             call |= reads(child, used);

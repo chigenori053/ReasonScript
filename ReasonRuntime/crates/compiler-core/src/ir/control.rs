@@ -149,7 +149,7 @@ impl<'a> Builder<'_, '_, 'a> {
     }
     fn condition(&self, at: Token, test: &Expr<'a>, scope: &Scope) -> Result<Value, Diagnostic> {
         let value = self.evaluate(test, scope)?;
-        if value.ty != Type::Bool {
+        if !matches!(value.ty, Type::Bool | Type::Scalar) {
             let msg = if self.function {
                 "CV-1 FCF-004 condition must be Bool"
             } else {

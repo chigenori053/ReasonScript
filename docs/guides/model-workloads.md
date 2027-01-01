@@ -1,5 +1,40 @@
 # Train and query a small model
 
+## Build and train with Rust alone
+
+Build the experimental compiler and CPU host from the checkout with Cargo.
+On a machine without the Rust toolchain, copy the two binaries for its OS
+and architecture plus the model sources. No Python installation or generated
+IR is needed for the following workflow.
+
+```sh
+cargo build --locked --release --manifest-path ReasonRuntime/Cargo.toml \
+  -p reasonscript-compiler-core -p reasonscript-computation-runtime-cli --no-default-features
+bin="$PWD/ReasonRuntime/target/release"
+model="$PWD/benchmarks/models/mlp.rsn"
+work=$(mktemp -d)
+(
+  set -e
+  cd "$work"
+  echo '{"steps":32,"resume":false}' > train.json
+  "$bin/reason-compiler" request "$model" --entry Fit --inputs train.json --allow-write > fit.json
+  "$bin/reason-runtime-host" fit.json
+  echo '{"a":9.0,"b":0.2,"subject":"sample","revision":1,"facts":[]}' > query.json
+  "$bin/reason-compiler" request "$model" --entry Assess --inputs query.json --allow-read > assess.json
+  "$bin/reason-runtime-host" assess.json
+)
+```
+
+The request contains compiled IR and the supplied inputs. At execution,
+paths are relative to the host's working directory. Only run trusted
+requests. The host enforces the capabilities encoded in the request.
+Use `--allow-read --allow-write` for Fit with `resume` set to true.
+To exercise all four training sources and both evidence entries, run
+[the shell example](../../benchmarks/native_models.sh) from a new scratch
+directory with absolute paths to the compiler, host and model directory.
+
+## Run with the standard project CLI
+
 Run these commands from a source checkout with Python 3.11+, development
 dependencies and Cargo. Use a fresh directory. Fitting overwrites the named
 weights and evaluation writes `prediction.rstensor`.
@@ -55,12 +90,12 @@ python3 -m pytest -q tests/test_model_suite.py tests/test_native_compiler.py -k 
 python3 -m benchmarks.model_suite
 ```
 
-Python handles parsing, validation, IR generation and dispatch for all seven
+In the reference benchmark, Python handles parsing, validation, IR generation and dispatch for all seven
 workloads. Numerical work, learning, evaluation and evidence rules run as
-ReasonScript in the Rust CPU VM. The experimental native compiler currently
-stops at Tensor calls in the training and shared MLP sources and at the
-`object` field in the graph source. The compiler tests isolate additional
-cases for gradient computation, SGD, Tensor loading and builder append.
+ReasonScript in the Rust CPU VM. The native compiler supports Fit on all four models and the Decide and
+Assess entries in the MLP source. The graph workload still uses the Python
+frontend. The bundle tests compare native and reference IR and replay both
+through the full and CPU hosts.
 
 The benchmark builds release binaries and emits one JSON sample per case.
 `elapsed_ns` includes the bridge, process launch and response decoding.
