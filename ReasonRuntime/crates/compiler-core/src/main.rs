@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use reasonscript_compiler_core::{compile, compile_sources, tokenize, Diagnostic};
+mod request;
 use serde_json::Value;
 use std::{
     env,
@@ -11,12 +12,15 @@ fn run() -> Result<Value, Diagnostic> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
     let command = command.as_deref().and_then(|arg| arg.to_str());
+    if command == Some("request") {
+        return request::run(args);
+    }
     if (command == Some("tokens") && args.len() > 0)
         || !matches!(command, Some("tokens" | "lower" | "compile"))
     {
         return Err(Diagnostic::new(
             "CLI-0001",
-            "usage: reason-compiler tokens|lower|compile < source.rsn OR reason-compiler lower|compile FILE...",
+            "usage: reason-compiler tokens|lower|compile < source.rsn OR reason-compiler lower|compile FILE... OR reason-compiler request FILE --entry NAME --inputs FILE [--allow-read] [--allow-write]",
             1,
             1,
         ));

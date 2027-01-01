@@ -15,6 +15,10 @@ pub(crate) enum Type {
     Unknown,
     Null,
     Tensor,
+    TensorReceipt,
+    // Scalar dtype is determined by the VM. It cannot be a Tensor handle.
+    Scalar,
+    Builder(Rc<std::cell::OnceCell<Type>>),
     Optional(Rc<Type>),
     Array(Rc<Type>),
     Tuple(Rc<[Type]>),
@@ -415,7 +419,7 @@ impl<'s> Parser<'_, 's> {
             }
             Statement::Exit(token, self.expression(1, &mut 64)?)
         } else {
-            if self.collection_call_start() {
+            if self.builtin_call_start() {
                 let expr = self.expression(1, &mut 64)?;
                 if !matches!(expr, Expr::BuiltinCall(..)) {
                     return Err(token.error(
@@ -552,13 +556,19 @@ impl<'s> Parser<'_, 's> {
         Ok(base)
     }
 
-    fn collection_call_start(&self) -> bool {
-        matches!(self.current().value, "map" | "set")
-            && self.tokens.get(self.at + 1).is_some_and(|t| t.value == ".")
+    fn builtin_call_start(&self) -> bool {
+        self.tokens.get(self.at + 1).is_some_and(|t| t.value == ".")
+            && self.tokens.get(self.at + 3).is_some_and(|t| t.value == "(")
+            && (matches!(
+                self.current().value,
+                "map" | "set" | "array" | "tensor" | "optimizer"
+            ) || (is_name(self.current())
+                && matches!(self.tokens[self.at + 2].value, "append" | "finish")))
     }
 
     fn reference(&mut self, remaining: &mut usize) -> Result<Expr<'s>, Diagnostic> {
-        let first = if self.collection_call_start() {
+        let builtin = self.builtin_call_start();
+        let first = if builtin {
             let token = self.current();
             self.at += 1;
             token
@@ -579,12 +589,10 @@ impl<'s> Parser<'_, 's> {
                 ));
             }
         }
-        let builtin = matches!(first.value, "array" | "map" | "set")
-            && self.tokens.get(self.at + 2).is_some_and(|t| t.value == "(")
-            && self.eat(".");
         let mut module = Vec::new();
         let mut name = first;
         if builtin {
+            self.expect(".")?;
             name = self.name()?;
         } else {
             while self.eat("::") {
@@ -600,13 +608,16 @@ impl<'s> Parser<'_, 's> {
         }
         self.expect("(")?;
         let mut args = Vec::new();
+        self.skip_lines();
         if !self.eat(")") {
             loop {
                 args.push(self.expression(1, remaining)?);
+                self.skip_lines();
                 if self.eat(")") {
                     break;
                 }
                 self.expect(",")?;
+                self.skip_lines();
                 if self.current().value == ")" {
                     return Err(self
                         .current()
@@ -663,13 +674,16 @@ impl<'s> Parser<'_, 's> {
             Expr::Unary(token, Box::new(self.expression(7, remaining)?))
         } else if self.eat("[") {
             let mut elements = Vec::new();
+            self.skip_lines();
             if !self.eat("]") {
                 loop {
                     elements.push(self.expression(1, remaining)?);
+                    self.skip_lines();
                     if self.eat("]") {
                         break;
                     }
                     self.expect(",")?;
+                    self.skip_lines();
                     if self.current().value == "]" {
                         return Err(self
                             .current()
@@ -678,7 +692,7 @@ impl<'s> Parser<'_, 's> {
                 }
             }
             Expr::Collection(token, elements)
-        } else if self.collection_call_start() {
+        } else if self.builtin_call_start() {
             self.reference(remaining)?
         } else if self.eat("map") || self.eat("set") {
             self.expect("{")?;

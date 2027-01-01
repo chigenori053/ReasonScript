@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 impl Type {
     pub(super) fn accepts(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Scalar, Self::Int | Self::Float | Self::Bool)
+            | (Self::Int | Self::Float | Self::Bool, Self::Scalar) => true,
             (_, Self::Unknown) | (Self::Unknown, _) => true,
             (Self::Optional(a), Self::Optional(b))
             | (Self::Array(a), Self::Array(b))
@@ -509,4 +511,66 @@ pub(super) fn operation(
         ir["source_span"] = json!({"line":line,"column":column});
     }
     Ok(Typed { ty: Type::Bool, ir })
+}
+
+pub(super) fn builder_call(
+    receiver: Token,
+    method: Token,
+    binding: Option<&Type>,
+    args: Vec<Typed>,
+    span: Option<(usize, usize)>,
+) -> Result<Typed, Diagnostic> {
+    let arity = usize::from(method.value == "append");
+    if args.len() != arity {
+        return Err(method.error("TYP-0001", "COLL-001 builder argument count mismatch"));
+    }
+    let (ty, mut ir) = if method.value == "builder" {
+        (
+            Type::Builder(Default::default()),
+            json!({"op":"array_builder"}),
+        )
+    } else {
+        let Some(Type::Builder(element)) = binding else {
+            return Err(receiver.error(
+                "TYP-0001",
+                "COLL-004 builder method requires an ArrayBuilder",
+            ));
+        };
+        let ty = if let Some(item) = args.first() {
+            // Do not capture a builder in its own inferred element type.
+            if item.ty.contains_builder() {
+                return Err(method.error("TYP-0001", "COLL-003 nested builder"));
+            }
+            element.get_or_init(|| item.ty.clone()).require(
+                &item.ty,
+                method,
+                "TYP-0001",
+                "COLL-003 builder element type mismatch",
+            )?;
+            Type::Null
+        } else {
+            Type::Array(element.get().cloned().unwrap_or(Type::Unknown).into())
+        };
+        let arguments: Vec<_> = args.into_iter().map(|arg| arg.ir).collect();
+        (
+            ty,
+            json!({"op":"call_array_builder","builder":{"op":"local","name":receiver.value},"method":method.value,"arguments":arguments}),
+        )
+    };
+    if let Some((line, column)) = span {
+        ir["source_span"] = json!({"line":line,"column":column});
+    }
+    Ok(Typed { ty, ir })
+}
+
+impl Type {
+    fn contains_builder(&self) -> bool {
+        match self {
+            Type::Builder(_) => true,
+            Type::Optional(t) | Type::Array(t) | Type::Set(t) => t.contains_builder(),
+            Type::Tuple(items) => items.iter().any(Type::contains_builder),
+            Type::Map(k, v) => k.contains_builder() || v.contains_builder(),
+            _ => false,
+        }
+    }
 }

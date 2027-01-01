@@ -3,6 +3,7 @@ use crate::namespace::Program;
 mod collections;
 mod control;
 mod helpers;
+mod tensor;
 use crate::{
     inline::Templates,
     parser::{Declaration, Expr, Type},
@@ -41,8 +42,8 @@ impl Typed {
             return Err(op.error("TYP-0001", "OV-4 CannotUseOptionalAsValue"));
         }
         let operator = match (op.value, &self.ty) {
-            ("!", Type::Bool) => "Not",
-            ("-", Type::Int | Type::Float) => "Negate",
+            ("!", Type::Bool | Type::Scalar) => "Not",
+            ("-", Type::Int | Type::Float | Type::Scalar) => "Negate",
             ("!", _) => return Err(op.error("TYP-0001", "TYPE-V006 logical operand must be Bool")),
             _ => {
                 return Err(op.error(
@@ -91,19 +92,21 @@ impl Typed {
             "||" => ("logical", "Or"),
             _ => return Err(op.error("NATIVE-UNSUPPORTED", "unsupported operator")),
         };
-        let numeric =
-            matches!(self.ty, Type::Int | Type::Float) && matches!(rhs.ty, Type::Int | Type::Float);
+        let numeric = matches!(self.ty, Type::Int | Type::Float | Type::Scalar)
+            && matches!(rhs.ty, Type::Int | Type::Float | Type::Scalar);
         let invalid = match family {
             "binary" if !numeric => Some("TYPE-V004 arithmetic operands must be Int or Float"),
-            "logical" if self.ty != Type::Bool || rhs.ty != Type::Bool => {
+            "logical" if !self.ty.accepts(&Type::Bool) || !rhs.ty.accepts(&Type::Bool) => {
                 Some("TYPE-V006 logical operands must be Bool")
             }
             "comparison" if !numeric && !self.ty.accepts(&rhs.ty) => {
                 Some("TYPE-V005 comparison operands must have the same type")
             }
             "comparison"
-                if !matches!(self.ty, Type::Int | Type::Float | Type::String)
-                    && !matches!(op.value, "==" | "!=") =>
+                if !matches!(
+                    self.ty,
+                    Type::Int | Type::Float | Type::Scalar | Type::String
+                ) && !matches!(op.value, "==" | "!=") =>
             {
                 Some("CV-2 comparison operands must be comparable")
             }
@@ -119,7 +122,9 @@ impl Typed {
         }
         Ok(Self {
             ty: if family == "binary" {
-                if op.value == "/" || self.ty == Type::Float || rhs.ty == Type::Float {
+                if self.ty == Type::Scalar || rhs.ty == Type::Scalar {
+                    Type::Scalar
+                } else if op.value == "/" || self.ty == Type::Float || rhs.ty == Type::Float {
                     Type::Float
                 } else {
                     Type::Int
@@ -267,6 +272,26 @@ impl<'a> Context<'_, 'a> {
                     });
                 }
                 self.index(*op, collection, key)
+            }
+            Expr::BuiltinCall(ns, t, args, span) if matches!(ns.value, "tensor" | "optimizer") => {
+                tensor::call(
+                    *ns,
+                    *t,
+                    args.iter().map(child).collect::<Result<_, _>>()?,
+                    (!self.file_mode).then_some(*span),
+                )
+            }
+            Expr::BuiltinCall(ns, t, args, span)
+                if ns.value == "array" && t.value == "builder"
+                    || !matches!(ns.value, "map" | "set" | "array") =>
+            {
+                collections::builder_call(
+                    *ns,
+                    *t,
+                    bindings.get(ns.value),
+                    args.iter().map(child).collect::<Result<_, _>>()?,
+                    (!self.file_mode).then_some(*span),
+                )
             }
             Expr::BuiltinCall(ns, t, args, span) if ns.value != "array" => {
                 let mutable = matches!(args.first(), Some(Expr::Atom(id)) if bindings.contains_key(id.value) && !scope.immutable.contains(id.value));

@@ -16,18 +16,6 @@ from frontend.language_surface.parser import parse
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture(scope="module")
-def compiler():
-    runtime = ROOT / "ReasonRuntime"
-    build = subprocess.run(
-        ["cargo", "build", "--locked", "-p", "reasonscript-compiler-core",
-         "--message-format=json-render-diagnostics"],
-        cwd=runtime, text=True, stdout=subprocess.PIPE, check=True,
-    )
-    return next(item["executable"] for item in map(json.loads, build.stdout.splitlines())
-                if item.get("executable") and item["target"]["name"] == "reason-compiler")
-
-
 def invoke(compiler, command, source, *, success=True):
     p = subprocess.run([compiler, command], input=source, text=True,
                        capture_output=True, timeout=10)
@@ -1183,28 +1171,103 @@ def test_collection_parameter_is_read_only(compiler):
     assert "CV5-9" in invoke(compiler, "compile", invalid, success=False)["message"]
 
 
-@pytest.mark.parametrize("model", ["linear", "multi", "mlp", "conv", "graph"])
-def test_model_compiler_boundary(compiler, model):
+@pytest.mark.parametrize("model", ["linear", "multi", "mlp", "conv"])
+def test_model_compiler_parity(compiler, model):
     from benchmarks.model_suite import SOURCES
 
     source = SOURCES[model].read_text(encoding="utf-8")
     assert CompilerFrontend.analyze(FrontendRequest(source)).ok
+    raw = lower_program(parse(source))
+    assert invoke(compiler, "lower", source) == raw
+    native = invoke(compiler, "compile", source)
+    assert not validate_program(native)
+    assert native == optimize_program(raw)
+
+
+def test_model_graph_boundary(compiler):
+    from benchmarks.model_suite import SOURCES
+
+    source = SOURCES["graph"].read_text(encoding="utf-8")
     diagnostic = invoke(compiler, "compile", source, success=False)
     assert diagnostic["code"] == "NATIVE-UNSUPPORTED"
-    line = source.splitlines()[diagnostic["line"] - 1]
-    assert ("object: int" if model == "graph" else "tensor.divide") in line
+    assert "object: int" in source.splitlines()[diagnostic["line"] - 1]
 
 
-@pytest.mark.parametrize("declaration", [
-    'fn Step(w: Tensor, g: Tensor) -> Tensor {\n    return optimizer.sgd(w, g, 0.1)\n  }',
-    'fn Step(x: Tensor) -> Tensor {\n    return tensor.grad(x, [x])[0]\n  }',
-    'fn Step() -> Tensor {\n    return tensor.load("w.rstensor")\n  }',
-    'struct Link {\n    object: int\n  }',
-    'calculation T {\n    let ids = array.builder()\n    ids.append("source")\n    result = ids.finish()\n  }',
+@pytest.mark.parametrize("expr,code", [
+    ('tensor.unlisted(1)', "NATIVE-UNSUPPORTED"),
+    ('optimizer.missing(1)', "NATIVE-UNSUPPORTED"),
+    ('tensor.full([1])', "TYP-0002"),
+    ('tensor.sum(1)', "TYP-0001"),
+    ('tensor.relu(tensor.scalar(tensor.zeros([])))', "TYP-0001"),
+    ('tensor.grad(tensor.zeros([]), [1])', "TYP-0001"),
+    ('optimizer.sgd(tensor.zeros([]), 2, 0.1)', "TYP-0001"),
+    ('optimizer.sgd(tensor.zeros([]), tensor.zeros([]))', "TYP-0002"),
+    ('tensor.reshape(tensor.zeros([]), [false])', "TYP-0001"),
+    ('tensor.save(tensor.zeros([]), "test.rstensor", 1)', "TYP-0001"),
+    ('tensor.create([["x"]])', "TYP-0001"),
+    ('tensor.matmul(1, 2)', "TYP-0001"),
 ])
-def test_model_builtin_gaps(compiler, declaration):
-    source = f"module Sample {{\n  {declaration}\n}}\n"
-    assert CompilerFrontend.analyze(FrontendRequest(source)).ok
-    diagnostic = invoke(compiler, "compile", source, success=False)
-    assert diagnostic["code"] == "NATIVE-UNSUPPORTED"
-    assert diagnostic["line"] == (4 if "ids.append" in declaration else 3)
+def test_model_diagnostics(compiler, expr, code):
+    error = invoke(compiler, "compile", program(expr), success=False)
+    assert error["code"] == code and error["line"] == 3
+
+
+@pytest.mark.parametrize("expr,code", [
+    ("tensor.matmul(tensor.zeros([2,2]),tensor.zeros([3,1]))", "TSF-008"),
+    ("tensor.grad(tensor.zeros([]), [tensor.zeros([])])", "AD-003"),
+    ("tensor.log(tensor.create([-1.0]))", "TSF-010"),
+    ("tensor.log(tensor.create([0.0]))", "TSF-010"),
+    ("tensor.divide(tensor.create([1.0]), 0.0)", "TSF-012"),
+])
+def test_model_runtime_diagnostics(compiler, native_runtime_host, expr, code):
+    source = program(expr)
+    for ir in (invoke(compiler, "compile", source), optimize_program(lower_program(parse(source)))):
+        outcome = run_ir(ir, binary=native_runtime_host)
+        assert not outcome.ok and outcome.error_code == code
+
+
+def test_model_builder_types(compiler):
+    source = program("b.finish()").replace("result =", 'let b = array.builder()\n    b.append(1)\n    result =')
+    assert invoke(compiler, "compile", source) == optimize_program(lower_program(parse(source)))
+    for bad in ('b.append("x")', 'b.append(b)', 'b.append()', 'b.finish(1)'):
+        error = invoke(compiler, "compile", source.replace("result =", bad + "\n    result ="), success=False)
+        assert error["code"] == "TYP-0001"
+
+
+def test_model_operation_contracts(compiler):
+    from benchmarks.model_suite import SOURCES, TRAINABLE
+    from frontend.tensor.operations import SIGNATURES
+    from frontend.tensor.optimizers import OPTIMIZER_SIGNATURES
+
+    manifest = json.loads((ROOT / "contracts/tensor_function_manifest.json").read_text())["functions"]
+    seen = set()
+    for model in TRAINABLE:
+        pending = [invoke(compiler, "compile", SOURCES[model].read_text())]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, list):
+                pending.extend(node)
+            if not isinstance(node, dict):
+                continue
+            pending.extend(node.values())
+            if node.get("op") not in {"call_tensor", "call_optimizer"}:
+                continue
+            name = node["function_id"]
+            seen.add(name)
+            count = len(node["arguments"])
+            if node["op"] == "call_tensor":
+                assert manifest[name]["callable"] and manifest[name]["function_id"] == name
+                if name in SIGNATURES:
+                    low, high = SIGNATURES[name].limits
+                    assert low <= count <= high
+            else:
+                assert name == "optimizer.sgd" and count == OPTIMIZER_SIGNATURES[name]
+    assert len(seen) == 26
+
+
+@pytest.mark.parametrize("expr", [
+    "optimizer.sgd(w, g, 0.1)", "tensor.grad(w, [w])[0]", 'tensor.load("w.rstensor")',
+])
+def test_model_tensor_helpers(compiler, expr):
+    source = f"module Sample {{\n  fn Step(w: Tensor, g: Tensor) -> Tensor {{\n    return {expr}\n  }}\n}}\n"
+    assert invoke(compiler, "compile", source) == optimize_program(lower_program(parse(source)))

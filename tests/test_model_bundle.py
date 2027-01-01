@@ -4,17 +4,47 @@ import os
 from pathlib import Path
 import subprocess
 
+import jsonschema
 import pytest
 
-from benchmarks.model_bundle import export
-from benchmarks.model_suite import TRAINABLE, compile_model, execute, weights
+from benchmarks.model_bundle import export, requests
+from benchmarks.model_suite import SOURCES, TRAINABLE, compile_model, execute, weights
 from toolchain.runtime_platform import native_executable
 
 
-@pytest.fixture(scope="module")
-def bundle(tmp_path_factory):
+def compile_request(compiler, folder, name, entry, inputs, *permissions):
+    path = folder / "input data.json"
+    path.write_text(json.dumps(inputs), encoding="utf-8")
+    return subprocess.run([compiler, "request", SOURCES[name], "--entry", entry,
+                           "--inputs", path, *permissions], cwd=folder,
+                          capture_output=True, timeout=15)
+
+
+@pytest.fixture(scope="module", params=["reference", "native"])
+def bundle(tmp_path_factory, compiler, request):
     folder = tmp_path_factory.mktemp("portable models") / "requests"
-    export(folder)
+    if request.param == "reference":
+        export(folder)
+        return folder
+    folder.mkdir()
+    schema = Path(__file__).resolve().parents[1] / "schemas/runtime_request.schema.json"
+    validator = jsonschema.Draft202012Validator(json.loads(schema.read_text(encoding="utf-8")))
+    for label, expected in requests():
+        target = folder / f"{label}.json"
+        if label == "graph":  # Graph builtins are outside the native Tensor subset.
+            target.write_text(json.dumps(expected), encoding="utf-8")
+            continue
+        caps = expected["context"]["capabilities"]
+        flags = ["--allow-" + flag for flag in ("read", "write") if caps["filesystem_" + flag]]
+        name = expected["request_id"].split("-")[0]
+        proc = compile_request(compiler, folder, name, expected["entry"], expected["inputs"], *flags)
+        assert proc.returncode == 0, proc.stdout
+        actual = json.loads(proc.stdout)
+        validator.validate(actual)
+        assert actual["program"] == expected["program"]
+        assert actual["context"]["capabilities"] == caps
+        assert actual["inputs"] == expected["inputs"]
+        target.write_bytes(proc.stdout)
     return folder
 
 
@@ -106,3 +136,19 @@ def test_gpu_unavailable(bundle, hosts, tmp_path):
     response = json.loads(proc.stdout)
     assert not response["ok"]
     assert response["diagnostics"][0]["code"] == "RT-GPU-001"
+
+
+def test_native_request_permissions_and_inputs(compiler, hosts, tmp_path):
+    for read in (True, False):
+        proc = compile_request(compiler, tmp_path, "linear", "Linear::Fit",
+                               dict(steps=1, resume=read))
+        assert proc.returncode == 0
+        request = json.loads(proc.stdout)
+        assert not any(request["context"]["capabilities"].values())
+        result = subprocess.run([hosts[1]], cwd=tmp_path, input=proc.stdout,
+                                capture_output=True, timeout=15)
+        assert json.loads(result.stdout)["diagnostics"][0]["code"] == "TIO-001"
+        assert not list(tmp_path.glob("*.rstensor"))
+    for entry, inputs in [("Fit", []), ("Fit", {}), ("Predict", {}), ("Unknown", {})]:
+        proc = compile_request(compiler, tmp_path, "mlp", entry, inputs)
+        assert proc.returncode != 0 and json.loads(proc.stdout)["code"] == "RTH-INPUT-001"
