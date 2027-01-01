@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "reason-computation-ir/0.1 decoder and basic-block VM (Phase 3 primitives, Phase 4 Tensor forward)."
 
 [features]
-default = ["vision"]
+default = []
 vision = ["dep:reasonscript-vision-runtime"]
 
 [dependencies]

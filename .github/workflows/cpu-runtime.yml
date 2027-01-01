@@ -3,7 +3,7 @@ name: CPU runtime portability
 on:
   pull_request:
   push:
-    branches: [main, 'phase4/**']
+    branches: [main, 'phase4/**', 'phase6/**']
   workflow_dispatch:
 
 permissions:
@@ -32,14 +32,23 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       - name: Check platform and launcher conventions
         run: python -m pytest -q tests/platform_adapters/test_runtime_platform.py
+      - run: cargo fetch --locked --manifest-path ReasonRuntime/Cargo.toml
       - name: Test CPU tensor operations and VM without Vision
         run: >-
           cargo test --locked --manifest-path ReasonRuntime/Cargo.toml --lib
           -p reasonscript-computation-ir -p reasonscript-tensor-core --no-default-features
+      - name: Export inference sources without visual dependencies
+        run: python -m scripts.export_inference "target/cpu source"
+      - name: Archive isolated sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: inference-source-${{ matrix.target }}
+          path: target/cpu source
+          if-no-files-found: error
       - name: Install standalone inference host
         run: >-
-          cargo install --locked --path ReasonRuntime/crates/runtime-cli
-          --root "target/cpu install" --no-default-features
+          cargo install --locked --offline --path "target/cpu source/crates/runtime-cli"
+          --root "target/cpu install"
       - name: Check reasoning, Tensor and unavailable Vision behavior
         run: python -m scripts.verify_cpu_runtime "target/cpu install" ${{ matrix.target }}
       - name: Fetch full source installation dependencies

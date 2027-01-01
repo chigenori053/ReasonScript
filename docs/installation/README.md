@@ -89,3 +89,32 @@ Use `toolchain.runtime_platform` for host and target naming, executable suffixes
 and the default installation root. The installer and updater accept legacy
 platform names such as `darwin` and `AMD64`. New source manifests record
 canonical names such as `macos` and `x86_64`.
+
+## Distribute inference sources without Geometry or Vision
+
+From a checkout with Python 3.11+ and Cargo, fetch the locked dependencies
+and export to a new directory. The export itself works offline.
+
+```sh
+cargo fetch --locked --manifest-path ReasonRuntime/Cargo.toml
+python -m scripts.export_inference "target/cpu source"
+cargo install --locked --offline --path "target/cpu source/crates/runtime-cli" --root "target/cpu install"
+python -m scripts.verify_cpu_runtime "target/cpu install" linux-x86_64
+```
+
+Use the native target listed in the CPU verification section.
+The exported Cargo workspace is relocatable. On another machine, fetch its
+locked crates before an offline build. Only Rust and Cargo are needed to
+build this host. It accepts the same runtime JSON requests over stdin.
+The source package includes the VM, Tensor, native ReasonUnit and reasoning
+crates. Its manifests and lock file have no Geometry or Vision dependency,
+including with all features enabled. A Vision instruction returns
+`VIS-RUN-001` without invoking MorphoScript. The export excludes the Python
+frontend and installer. Keep the full distribution for source compilation,
+Cluster, Visualization or embedded Vision support.
+
+Rust users depending directly on `reasonscript-computation-ir` in the full
+checkout should enable its `vision` feature when they need the in-process
+adapter. The standard `reason-runtime-host` build continues to enable it.
+To switch back, use the full host and unset `REASONSCRIPT_RUNTIME_HOST` if
+it points to an inference-only installation.
