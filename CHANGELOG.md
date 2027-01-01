@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reuse owned Tensor buffers during dtype conversion and borrow VM roots during Tensor collection, preserving autograd inputs and numeric modes.
+
 - Add an inference-only Rust host build and opt-in MorphoScript binaries for the Geometry and Vision CLI commands.
 
 - Normalize positive and negative floating zero in Geometry MIRP projections for MIRP-T1 interoperability. Regenerate incompatible legacy fragments from source observations.
