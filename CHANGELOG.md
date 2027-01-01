@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Compile the Tensor and SGD model examples with the experimental Rust
+  compiler. Use `reason-compiler request` to package IR, named inputs and
+  explicit file permissions for the standalone runtime.
+
 - Export an independent CPU inference Cargo workspace without Geometry or Vision. Direct computation IR library users can opt in to the `vision` feature. The full CLI still enables it.
 - Share platform detection and launcher generation across source installs and updates. Verify the CPU-only host on Linux x86_64, macOS arm64 and Windows x86_64.
 

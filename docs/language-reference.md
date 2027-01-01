@@ -984,6 +984,32 @@ interfaces, use:
 
 Do not infer current behavior from old release plans or implementation reports.
 
+## Native Tensor compilation
+
+The experimental Rust compiler accepts Tensor parameters, local bindings,
+returns, arrays of gradients and local array builders with `append` and
+`finish`. Its training subset contains the following qualified calls.
+
+- Construction and storage use `tensor.create`, `tensor.zeros`, `tensor.full`,
+  `tensor.save` and `tensor.load`.
+- Computation uses `tensor.abs`, `tensor.subtract`, `tensor.multiply`,
+  `tensor.divide`, `tensor.negate`, `tensor.matmul`, `tensor.reshape`,
+  `tensor.sum`, `tensor.mean`, `tensor.min`, `tensor.max`, `tensor.scalar`,
+  `tensor.relu`, `tensor.log`, `tensor.softmax`, `tensor.conv2d` and `tensor.max_pool2d`.
+- Training uses `tensor.parameter`, `tensor.grad`, `tensor.detach` and
+  `optimizer.sgd`. Tensor handles stay internal to the VM. Pass ordinary
+  JSON values into public functions and use files for saved parameters.
+
+Run `reason-compiler compile FILE` for IR or
+`reason-compiler request FILE --entry NAME --inputs FILE` for an execution
+request. The latter accepts one source file and a named JSON input object.
+Use an unambiguous public function name or a qualified name like `Mlp::Fit`.
+The compiler checks argument names. The runtime checks values and input
+limits. Network access is disabled. File access defaults to disabled and
+can be granted independently with `--allow-read` and `--allow-write`.
+Unsupported operations produce a compiler diagnostic without invoking
+Python. See [model examples](guides/model-workloads.md#build-and-train-with-rust-alone).
+
 ## Dynamic input entries
 
 Public functions retain their parameter types in the compiled input ABI

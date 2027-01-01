@@ -1271,3 +1271,36 @@ def test_model_operation_contracts(compiler):
 def test_model_tensor_helpers(compiler, expr):
     source = f"module Sample {{\n  fn Step(w: Tensor, g: Tensor) -> Tensor {{\n    return {expr}\n  }}\n}}\n"
     assert invoke(compiler, "compile", source) == optimize_program(lower_program(parse(source)))
+
+
+@pytest.mark.parametrize("expr", [
+    "tensor.create([[1.0], [2.0, 3.0]])",
+    "tensor.create([])",
+    'tensor.create([2], "invalid")',
+    "tensor.softmax(tensor.create([1]), 3)",
+    "tensor.reshape(tensor.create([1]), [2,1])",
+    "tensor.reshape(tensor.create([1]), [-1,-1])",
+    "tensor.matmul(tensor.create([1]), tensor.create([1]))",
+    "tensor.relu(1)",
+])
+def test_model_literal_diagnostics(compiler, expr):
+    source = program(expr)
+    expected, = CompilerFrontend.analyze(FrontendRequest(source)).diagnostics
+    for mode in ("lower", "compile"):
+        error = invoke(compiler, mode, source, success=False)
+        assert (error["code"], error["message"]) == (expected.code, expected.message)
+
+
+@pytest.mark.parametrize("model", ["linear", "multi", "mlp", "conv"])
+def test_model_tape_lifetime(compiler, native_runtime_host, tmp_path, model):
+    from benchmarks.model_suite import SOURCES
+
+    ir = invoke(compiler, "compile", SOURCES[model].read_text())
+    for limit in (32, 1):
+        outcome = run_ir(ir, binary=native_runtime_host, cwd=tmp_path, entry="Fit",
+                         inputs=dict(steps=128, resume=False),
+                         limits=dict(max_live_tensors=48, max_autograd_nodes=limit))
+        if limit == 1:
+            assert not outcome.ok and outcome.error_code == "AD-005"
+        else:
+            assert outcome.ok, outcome.error_message
