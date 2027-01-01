@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Export an independent CPU inference Cargo workspace without Geometry or Vision. Direct computation IR library users can opt in to the `vision` feature. The full CLI still enables it.
+- Share platform detection and launcher generation across source installs and updates. Verify the CPU-only host on Linux x86_64, macOS arm64 and Windows x86_64.
+
+- Reuse owned Tensor buffers during dtype conversion and borrow VM roots during Tensor collection, preserving autograd inputs and numeric modes.
+
+- Add an inference-only Rust host build and opt-in MorphoScript binaries for the Geometry and Vision CLI commands.
+
+- Normalize positive and negative floating zero in Geometry MIRP projections for MIRP-T1 interoperability. Regenerate incompatible legacy fragments from source observations.
+
 - Reuse alias paths and encoded hash inputs across four recently edited
   native collections. The optional `--trace-change-format dictionary`
   reuses nonconsecutive path lists within each event. Python readers

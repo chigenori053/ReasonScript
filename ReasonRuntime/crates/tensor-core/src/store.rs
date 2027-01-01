@@ -298,9 +298,9 @@ impl TensorStore {
         self.refs.values().map(Self::charge).sum()
     }
 
-    fn retain_live(&mut self, roots: &std::collections::HashSet<String>) {
+    fn retain_live(&mut self, live: impl Fn(&String) -> bool) {
         self.refs.retain(|id, tensor| {
-            if roots.contains(id) {
+            if live(id) {
                 true
             } else {
                 self.managed_bytes -= Self::charge(tensor);
@@ -317,14 +317,14 @@ impl TensorStore {
     /// cloning the reachable set and scanning every retained node twice.
     pub fn collect_frame(&mut self, roots: &mut std::collections::HashSet<String>) {
         self.autograd.mark_reachable(roots);
-        self.retain_live(roots);
+        self.retain_live(|id| roots.contains(id));
     }
 
     pub fn collect(&mut self, roots: &std::collections::HashSet<String>) -> usize {
-        let mut reachable = self.autograd.live_tensor_ids();
-        reachable.extend(roots.iter().cloned());
+        // Keep the VM's borrowed roots separate from the autograd tape.
+        let tape = self.autograd.live_tensor_ids();
         let before = self.refs.len();
-        self.retain_live(&reachable);
+        self.retain_live(|id| roots.contains(id) || tape.contains(id));
         before - self.refs.len()
     }
 
@@ -447,20 +447,22 @@ impl TensorStore {
                 "Tensor element count does not match shape",
             ));
         }
-        let casted: Vec<f64> = data
-            .iter()
-            .map(|value| dtype.round_for_mode(*value, self.numeric_mode))
-            .collect();
-        validate_finite(&casted)?;
+        // The caller transfers ownership, so conversion needs no second buffer.
+        let mut data = data;
+        if !matches!(
+            (dtype, self.numeric_mode),
+            (Dtype::F64, _) | (Dtype::F32, NumericMode::CompatReference)
+        ) {
+            for value in &mut data {
+                *value = dtype.round_for_mode(*value, self.numeric_mode);
+            }
+        }
+        validate_finite(&data)?;
+        data.shrink_to_fit();
         Ok(self.register(StoredTensor {
             shape: shape.clone(),
             dtype,
-            host: Ok(TensorData {
-                shape,
-                dtype,
-                data: casted,
-            })
-            .into(),
+            host: Ok(TensorData { shape, dtype, data }).into(),
             #[cfg(feature = "gpu")]
             checksum: None,
             #[cfg(feature = "gpu")]
@@ -669,5 +671,75 @@ mod memory_tests {
         assert_eq!(store.managed_bytes(), 48);
         store.collect(&Default::default());
         assert_eq!(store.managed_bytes(), 0);
+    }
+
+    use std::collections::HashSet;
+
+    #[test]
+    fn collection_keeps_vm_roots_and_untracked_inputs_saved_by_autograd() {
+        let mut store = TensorStore::new();
+        let mut scalar = || store.insert(vec![], Dtype::F64, vec![1.0]).unwrap();
+        let vm = scalar();
+        let left = scalar();
+        let right = scalar();
+        let dead = scalar();
+        store.autograd.requires_grad.insert(left.clone());
+        let output = store
+            .insert_with_grad(
+                vec![],
+                Dtype::F64,
+                vec![1.0],
+                GradOp::Broadcast2 {
+                    name: "multiply".to_string(),
+                    left: left.clone(),
+                    right: right.clone(),
+                },
+            )
+            .unwrap();
+        let roots = HashSet::from([vm.clone(), left.clone()]);
+        assert_eq!(store.collect(&roots), 1);
+        assert_eq!(store.get(&dead).unwrap_err().code, "TSF-001");
+        assert!(store.get(&vm).is_ok());
+        assert_eq!(store.collect(&HashSet::new()), 1);
+        assert!(store.get(&vm).is_err());
+        for id in [left, right, output] {
+            assert!(store.get(&id).is_ok());
+        }
+    }
+
+    #[test]
+    fn owned_buffer_preserves_conversion_and_error_semantics() {
+        for mode in [NumericMode::CompatReference, NumericMode::NativeFast] {
+            let mut store = TensorStore::with_numeric_mode(mode);
+            for dtype in [Dtype::F64, Dtype::F32, Dtype::I32, Dtype::I64, Dtype::Bool] {
+                let values = vec![-0.0, 1.00000001, -3.7];
+                let ptr = values.as_ptr();
+                let expected: Vec<_> = values
+                    .iter()
+                    .map(|&x| dtype.round_for_mode(x, mode).to_bits())
+                    .collect();
+                let id = store.insert(vec![3], dtype, values).unwrap();
+                let saved = &store.get(&id).unwrap().data;
+                assert_eq!(saved.as_ptr(), ptr);
+                assert_eq!(
+                    saved.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            assert_eq!(
+                store
+                    .insert(vec![2], Dtype::F64, vec![1.0])
+                    .unwrap_err()
+                    .code,
+                "TSF-009"
+            );
+            assert_eq!(
+                store
+                    .insert(vec![1], Dtype::F64, vec![f64::NAN])
+                    .unwrap_err()
+                    .code,
+                "TSF-010"
+            );
+        }
     }
 }

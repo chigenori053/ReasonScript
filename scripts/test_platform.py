@@ -289,6 +289,20 @@ def _rust_test_steps() -> list[Step]:
             if crate == "ReasonRuntime":
                 command.extend(["--target-dir", "target/ci"])
             steps.append(Step(f"cargo:test:{crate}", command, ROOT / crate))
+    runtime = ROOT / "ReasonRuntime"
+    steps.append(Step(
+        "cargo:test:inference-only",
+        ["cargo", "test", "--locked", "--target-dir", "target/ci", "-p", "reasonscript-computation-ir",
+         "--no-default-features", "--lib", "disabled_vision"],
+        runtime,
+    ))
+    # Keep the default host used by integration tests intact.
+    steps.append(Step(
+        "cargo:check:inference-only",
+        ["cargo", "check", "--locked", "--target-dir", "target/ci", "-p", "reasonscript-computation-runtime-cli",
+         "--no-default-features"],
+        runtime,
+    ))
     return steps
 
 

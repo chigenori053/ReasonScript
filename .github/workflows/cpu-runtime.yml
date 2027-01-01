@@ -1,0 +1,90 @@
+name: CPU runtime portability
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'phase4/**', 'phase6/**', 'validation/core-runtime-**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    name: CPU ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+          - os: windows-2022
+            target: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Check platform and launcher conventions
+        run: python -m pytest -q tests/platform_adapters/test_runtime_platform.py
+      - run: cargo fetch --locked --manifest-path ReasonRuntime/Cargo.toml
+      - name: Test CPU tensor operations and VM without Vision
+        run: >-
+          cargo test --locked --manifest-path ReasonRuntime/Cargo.toml --lib
+          -p reasonscript-computation-ir -p reasonscript-tensor-core --no-default-features
+      - name: Export inference sources without visual dependencies
+        run: python -m scripts.export_inference "target/cpu source"
+      - name: Archive isolated sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: inference-source-${{ matrix.target }}
+          path: target/cpu source
+          if-no-files-found: error
+      - name: Install standalone inference host
+        run: >-
+          cargo install --locked --offline --path "target/cpu source/crates/runtime-cli"
+          --root "target/cpu install"
+      - name: Check reasoning, Tensor and unavailable Vision behavior
+        run: python -m scripts.verify_cpu_runtime "target/cpu install" ${{ matrix.target }}
+      - name: Fetch full source installation dependencies
+        shell: bash
+        run: |
+          for crate in ReasonRuntime ClusterRuntime VisualizationRuntime; do
+            cargo fetch --locked --manifest-path "$crate/Cargo.toml"
+          done
+          cargo build --locked --manifest-path ReasonRuntime/Cargo.toml --bin reason-runtime-host
+      - name: Compare source and installed CLI
+        run: python -m pytest -q tests/installation/test_manifest_distribution_parity.py
+      - name: Compare full and independently installed CPU hosts
+        env:
+          REASONSCRIPT_CORE_INSTALL: target/cpu install
+        run: >-
+          python -m pytest -q tests/test_model_suite.py tests/test_model_bundle.py
+          tests/installation/test_inference_export.py
+      - name: Compile portable model requests
+        if: runner.os == 'Linux'
+        run: python -m benchmarks.model_bundle target/requests
+      - name: Replay seven models offline without Python
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          docker run --rm --network none --read-only --tmpfs /work -w /work \
+            -v "$PWD/target/cpu install/bin:/runtime:ro" \
+            -v "$PWD/target/requests:/requests:ro" ubuntu:24.04 bash -eu -c '
+              if command -v python || command -v python3; then exit 1; fi
+              for model in linear multi mlp conv; do
+                /runtime/reason-runtime-host "/requests/$model-train.json" > train.json
+                /runtime/reason-runtime-host "/requests/$model-reload.json" > reload.json
+              done
+              for model in graph semantic-verified hybrid-unknown; do
+                /runtime/reason-runtime-host "/requests/$model.json" > "$model.json"
+              done
+              grep -q VERIFIED graph.json
+              grep -q VERIFIED semantic-verified.json
+              grep -q UNKNOWN hybrid-unknown.json
+            '

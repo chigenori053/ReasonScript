@@ -5,6 +5,11 @@ edition = "2021"
 license = "Apache-2.0"
 description = "reason-computation-ir/0.1 decoder and basic-block VM (Phase 3 primitives, Phase 4 Tensor forward)."
 
+[features]
+gpu = ["dep:reasonscript-tensor-gpu", "reasonscript-tensor-core/gpu"]
+default = []
+vision = ["dep:reasonscript-vision-runtime"]
+
 [dependencies]
 rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 tempfile = "3"
@@ -17,9 +22,6 @@ num-rational = "0.4"
 num-traits = "0.2"
 reasonscript-tensor-core = { path = "../tensor-core" }
 reasonscript-native-reasonunit-runtime = { path = "../reason-object-core" }
-reasonscript-vision-runtime = { path = "../vision-core" }
+reasonscript-vision-runtime = { path = "../vision-core", optional = true }
 reasonscript-reasoning-core = { path = "../reasoning-core" }
 reasonscript-tensor-gpu = { path = "../tensor-gpu", optional = true }
-
-[features]
-gpu = ["dep:reasonscript-tensor-gpu", "reasonscript-tensor-core/gpu"]

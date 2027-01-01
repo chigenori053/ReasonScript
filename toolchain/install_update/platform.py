@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-import platform
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -11,21 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
-def platform_id() -> str:
-    return {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(
-        platform.system(), platform.system().lower()
-    )
-
-
-def architecture_id() -> str:
-    return {
-        "AMD64": "x86_64",
-        "x64": "x86_64",
-        "x86_64": "x86_64",
-        "aarch64": "arm64",
-        "arm64": "arm64",
-    }.get(platform.machine(), platform.machine().lower())
+from toolchain.runtime_platform import architecture_id, install_root, native_executable, platform_id
 
 
 @dataclass(frozen=True)
@@ -34,12 +20,19 @@ class PlatformAdapter:
     architecture: str
 
     def default_install_root(self) -> Path:
-        configured = os.environ.get("REASONSCRIPT_HOME")
-        if configured:
-            return Path(configured).expanduser().resolve()
+        return install_root(self.name)
+
+    def write_launcher(self, root: Path, python: str, launcher: Path) -> Path:
+        wrapper = self.launcher_path(root)
         if self.name == "windows":
-            return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ReasonScript"
-        return Path.home() / ".reasonscript"
+            # The location of the launcher is relative to the batch file.
+            executable = python.replace("%", "%%")
+            command = f'@echo off\r\n"{executable}" "%~dp0{launcher.name}" %*\r\n'
+        else:
+            command = f'#!/bin/sh\nexec {shlex.quote(python)} {shlex.quote(str(launcher))} "$@"\n'
+        wrapper.write_text(command, encoding="utf-8", newline="")
+        self.ensure_executable(wrapper)
+        return wrapper
 
     def launcher_path(self, root: Path) -> Path:
         return root / "bin" / ("reason.cmd" if self.name == "windows" else "reason")
@@ -83,7 +76,7 @@ class PlatformAdapter:
         target = root / "versions" / version
         if not target.is_dir():
             raise OSError(f"version directory does not exist: {target}")
-        updater = root / "bin" / ("reason-updater.exe" if self.name == "windows" else "reason-updater")
+        updater = root / "bin" / native_executable("reason-updater", self.name)
         if updater.is_file():
             process = subprocess.run(
                 [str(updater), "activate", str(root), version, previous or "-"],

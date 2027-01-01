@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.runtime_build import distribution_build, distribution_target
+from toolchain.runtime_platform import native_executable
 from toolchain.distribution_validation import (
     COMPONENTS,
     DISTRIBUTION_TARGETS,
@@ -111,7 +112,7 @@ def _write_payload(package: Path, target_platform: str) -> Path:
     )
     if host_build.returncode:
         raise BuildRejected(f"Reason Runtime Host build failed: {host_build.stderr.strip()}")
-    host_name = "reason-runtime-host.exe" if target_platform == "windows" else "reason-runtime-host"
+    host_name = native_executable("reason-runtime-host", target_platform)
     shutil.copy2(
         distribution_target(ROOT) / "release" / host_name,
         payload / "bin" / host_name,
@@ -124,13 +125,13 @@ def _write_payload(package: Path, target_platform: str) -> Path:
     )
     if cluster_build.returncode:
         raise BuildRejected(f"Rust Cluster Runtime build failed: {cluster_build.stderr.strip()}")
-    cluster_name = "reason-cluster.exe" if target_platform == "windows" else "reason-cluster"
+    cluster_name = native_executable("reason-cluster", target_platform)
     shutil.copy2(ROOT / "ClusterRuntime" / "target" / "release" / cluster_name, payload / "bin" / cluster_name)
     (payload / "bin" / cluster_name).chmod(0o755)
-    vision_name = "reason-vision.exe" if target_platform == "windows" else "reason-vision"
+    vision_name = native_executable("reason-vision", target_platform)
     shutil.copy2(distribution_target(ROOT) / "release" / vision_name, payload / "bin" / vision_name)
     (payload / "bin" / vision_name).chmod(0o755)
-    geometry_name = "reason-geometry.exe" if target_platform == "windows" else "reason-geometry"
+    geometry_name = native_executable("reason-geometry", target_platform)
     shutil.copy2(distribution_target(ROOT) / "release" / geometry_name, payload / "bin" / geometry_name)
     (payload / "bin" / geometry_name).chmod(0o755)
     visualization_build = subprocess.run(
@@ -139,20 +140,16 @@ def _write_payload(package: Path, target_platform: str) -> Path:
     )
     if visualization_build.returncode:
         raise BuildRejected(f"VisualizationRuntime build failed: {visualization_build.stderr.strip()}")
-    visualization_name = "reason-visualization.exe" if target_platform == "windows" else "reason-visualization"
+    visualization_name = native_executable("reason-visualization", target_platform)
     shutil.copy2(ROOT / "VisualizationRuntime" / "target" / "release" / visualization_name, payload / "bin" / visualization_name)
     (payload / "bin" / visualization_name).chmod(0o755)
-    reasonunit_name = (
-        "reasonunit-runtime-native.exe"
-        if target_platform == "windows"
-        else "reasonunit-runtime-native"
-    )
+    reasonunit_name = native_executable("reasonunit-runtime-native", target_platform)
     shutil.copy2(
         distribution_target(ROOT) / "release" / reasonunit_name,
         payload / "bin" / reasonunit_name,
     )
     (payload / "bin" / reasonunit_name).chmod(0o755)
-    updater_name = "reason-updater.exe" if target_platform == "windows" else "reason-updater"
+    updater_name = native_executable("reason-updater", target_platform)
     native_updater = payload / "bin" / updater_name
     rustc = shutil.which("rustc")
     if not rustc:

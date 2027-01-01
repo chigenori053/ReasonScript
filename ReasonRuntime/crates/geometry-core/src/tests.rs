@@ -53,6 +53,28 @@ fn mirp_fragment_hash_matches_canonical_graph() {
 }
 
 #[test]
+fn signed_zero_matches_mirp_t1_without_changing_state() {
+    for x in [0.0, -0.0] {
+        let mut input: reasonscript_vision_runtime::VisionObservation =
+            serde_json::from_str(include_str!(
+                "../../../../tests/fixtures/vision_language/observation.json"
+            ))
+            .unwrap();
+        input.detections[0].bounding_box[0] = x;
+        input.detections[0].image_center[0] = 21.0;
+        let observation = reasonscript_vision_runtime::spatial::observe_spatial(&input).unwrap();
+        let mut state = from_visual(&observation).unwrap();
+        derive_relations(&mut state, &Tolerance::default(), 100.0).unwrap();
+        let before = digest(&state).unwrap();
+        assert_eq!(
+            mirp_projection(&state)["fragment_hash"],
+            "sha256:4a26395be9de415eaa8fb2ea86e236f96ee56f91b11b7de550670252ca5e143c"
+        );
+        assert_eq!(digest(&state).unwrap(), before);
+    }
+}
+
+#[test]
 fn foundation_and_canonical() {
     let a = from_visual(&obs()).unwrap();
     let mut reversed = obs();
