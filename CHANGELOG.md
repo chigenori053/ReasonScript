@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Share platform detection and launcher generation across source installs and updates. Verify the CPU-only host on Linux x86_64, macOS arm64 and Windows x86_64.
 
 - Reuse owned Tensor buffers during dtype conversion and borrow VM roots during Tensor collection, preserving autograd inputs and numeric modes.
 

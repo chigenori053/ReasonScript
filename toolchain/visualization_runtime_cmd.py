@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
+
+from toolchain.runtime_platform import native_executable
 
 PROFILE = "reasonscript-semantic-visualization-runtime/0.1"
 REQUIRED_ARTIFACTS = (
@@ -35,7 +36,7 @@ def _path(value: str) -> Path:
 def _invoke(args: list[str]) -> dict[str, Any]:
     root = Path(__file__).resolve().parents[1]
     crate = root / "VisualizationRuntime"
-    binary_name = "reason-visualization.exe" if os.name == "nt" else "reason-visualization"
+    binary_name = native_executable("reason-visualization")
     installed = root / "bin" / binary_name
     binary = crate / "target" / "debug" / binary_name
     sources = [crate / "Cargo.toml", *(crate / "src").glob("*.rs")]

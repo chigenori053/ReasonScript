@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
+
+from toolchain.runtime_platform import native_executable
 
 from toolchain.morphoscript import invoke
 
@@ -29,7 +30,7 @@ def run(args: list[str], root: Path) -> int:
             print(f"Geometry Runtime {args[0]} completed")
         return 0 if external["ok"] else 1
     distribution_root = Path(__file__).resolve().parents[1]
-    binary_name = "reason-geometry.exe" if os.name == "nt" else "reason-geometry"
+    binary_name = native_executable("reason-geometry")
     installed = distribution_root / "bin" / binary_name
     binary = distribution_root / "ReasonRuntime/target/debug" / binary_name
     sources = [*(distribution_root / "ReasonRuntime/crates/geometry-core/src").glob("*.rs"), *(distribution_root / "ReasonRuntime/crates/vision-core/src").glob("*.rs")]

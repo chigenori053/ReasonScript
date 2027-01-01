@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from toolchain.runtime_platform import architecture_id, install_root, platform_id
 from toolchain.distribution_validation import (
     COMPONENTS,
     EVALUATION_IMPORTS,
@@ -35,20 +36,15 @@ def reason_version() -> str:
 
 
 def os_name() -> str:
-    return {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}.get(platform.system(), platform.system().lower())
+    return platform_id()
 
 
 def architecture() -> str:
-    return {"AMD64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+    return architecture_id()
 
 
 def default_home() -> Path:
-    configured = os.environ.get("REASONSCRIPT_HOME")
-    if configured:
-        return Path(configured).expanduser().resolve()
-    if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ReasonScript"
-    return Path.home() / ".reasonscript"
+    return install_root()
 
 
 def manifest_path() -> Path:

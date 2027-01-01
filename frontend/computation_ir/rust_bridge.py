@@ -17,12 +17,14 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from toolchain.runtime_platform import native_executable
+
 _CRATE_ROOT = Path(__file__).resolve().parents[2] / "ReasonRuntime"
 _DISTRIBUTION_ROOT = Path(__file__).resolve().parents[2]
 
 
 def binary_name() -> str:
-    return "reason-runtime-host.exe" if os.name == "nt" else "reason-runtime-host"
+    return native_executable("reason-runtime-host")
 
 
 def binary_candidates() -> tuple[Path, ...]:
@@ -112,7 +114,7 @@ def run_ir(
     completed = subprocess.run(
         [str(resolved)],
         input=json.dumps(request),
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=float(os.environ.get("REASONSCRIPT_RUNTIME_TIMEOUT", "30")),
         cwd=str(cwd) if cwd is not None else None,

@@ -1,0 +1,53 @@
+name: CPU runtime portability
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'phase4/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    name: CPU ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+          - os: windows-2022
+            target: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Check platform and launcher conventions
+        run: python -m pytest -q tests/platform_adapters/test_runtime_platform.py
+      - name: Test CPU tensor operations and VM without Vision
+        run: >-
+          cargo test --locked --manifest-path ReasonRuntime/Cargo.toml --lib
+          -p reasonscript-computation-ir -p reasonscript-tensor-core --no-default-features
+      - name: Install standalone inference host
+        run: >-
+          cargo install --locked --path ReasonRuntime/crates/runtime-cli
+          --root "target/cpu install" --no-default-features
+      - name: Check reasoning, Tensor and unavailable Vision behavior
+        run: python -m scripts.verify_cpu_runtime "target/cpu install" ${{ matrix.target }}
+      - name: Fetch full source installation dependencies
+        shell: bash
+        run: |
+          for crate in ReasonRuntime ClusterRuntime VisualizationRuntime; do
+            cargo fetch --locked --manifest-path "$crate/Cargo.toml"
+          done
+          cargo build --locked --manifest-path ReasonRuntime/Cargo.toml --bin reason-runtime-host
+      - name: Compare source and installed CLI
+        run: python -m pytest -q tests/installation/test_manifest_distribution_parity.py

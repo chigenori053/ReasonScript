@@ -63,3 +63,29 @@ before reinstalling.
 - [Troubleshooting](troubleshooting.md)
 - [Uninstall](uninstall.md)
 - `reason update --help` for update-package operations
+
+## Verify the CPU-only inference host
+
+From the repository root, with the development dependencies installed, run
+
+```sh
+cargo install --locked --path ReasonRuntime/crates/runtime-cli --root "target/cpu install" --no-default-features
+python -m scripts.verify_cpu_runtime "target/cpu install" linux-x86_64
+```
+
+Use the native target for the last argument. The CPU runtime portability workflow
+checks `linux-x86_64`, `macos-arm64` and `windows-x86_64`. It verifies the actual
+host architecture, reasoning and Tensor results, and the `VIS-RUN-001` diagnostic
+for unavailable Vision operations. It also tests a separate full source install
+and compares its CLI output with the checkout.
+
+The inference host uses UTF-8 JSON over standard input and output. It requires
+no GPU, optional SIMD backend or shared memory. Keep this transport available
+when evaluating accelerators. Any optional backend must check capabilities
+before use. Measure transfer costs before adding shared memory and define
+access permissions, ownership, cleanup, synchronization and fallback first.
+
+Use `toolchain.runtime_platform` for host and target naming, executable suffixes
+and the default installation root. The installer and updater accept legacy
+platform names such as `darwin` and `AMD64`. New source manifests record
+canonical names such as `macos` and `x86_64`.

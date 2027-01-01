@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from toolchain.runtime_platform import native_executable
+
 
 def invoke(tool: str, args: list[str], root: Path) -> dict[str, Any] | None:
     directory = os.environ.get("MORPHOSCRIPT_BIN_DIR")
@@ -16,9 +18,7 @@ def invoke(tool: str, args: list[str], root: Path) -> dict[str, Any] | None:
     try:
         if not Path(directory).is_absolute():
             raise ValueError("MORPHOSCRIPT_BIN_DIR must be an absolute path")
-        binary = Path(directory) / (
-            "morpho-" + tool + (".exe" if os.name == "nt" else "")
-        )
+        binary = Path(directory) / native_executable("morpho-" + tool)
         result = subprocess.run(
             [str(binary), *args],
             cwd=root,
