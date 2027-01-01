@@ -397,13 +397,17 @@ def expand_state_changes(event: dict[str, Any], *, max_changes: int = 1_000_000,
         raise ValueError("expected exactly one state change representation")
     shared = "shared_changes" in event
     compact = "compact_changes" in event
+    indexed = False
+    dictionary = []
     if shared:
         data = event["shared_changes"]
         if (not isinstance(data, dict) or set(data) != {"schema", "groups"}
-                or data["schema"] not in ("reasonscript-state-changes/1.0", "reasonscript-state-changes/2.0")):
+                or data["schema"] not in ("reasonscript-state-changes/1.0", "reasonscript-state-changes/2.0",
+                                          "reasonscript-state-changes/3.0")):
             raise ValueError("invalid shared changes")
         groups = data["groups"]
         compact = data["schema"] == "reasonscript-state-changes/2.0"
+        indexed = data["schema"] == "reasonscript-state-changes/3.0"
     elif compact:
         groups = event["compact_changes"]
         if not groups:
@@ -435,13 +439,19 @@ def expand_state_changes(event: dict[str, Any], *, max_changes: int = 1_000_000,
         grouped = shared and isinstance(group, dict) and set(group) == {"paths", "edits"}
         if grouped:
             paths, edits = group["paths"], group["edits"]
-            if paths == "previous":
+            if indexed and type(paths) is int:
+                if not 0 <= paths < len(dictionary):
+                    raise ValueError("missing alias path list")
+                paths = dictionary[paths]
+            elif not indexed and paths == "previous":
                 if previous_paths is None:
                     raise ValueError("missing previous alias paths")
                 paths = previous_paths
             elif (not isinstance(paths, list) or len(paths) < 2 or not all(map(pointer, paths))
                   or len(set(paths)) != len(paths)):
                 raise ValueError("invalid alias paths")
+            elif indexed and len(paths) <= 2048 and len(dictionary) < 4:
+                dictionary.append(paths)
             previous_paths = paths
             if not isinstance(edits, list) or not edits:
                 raise ValueError("invalid alias group")

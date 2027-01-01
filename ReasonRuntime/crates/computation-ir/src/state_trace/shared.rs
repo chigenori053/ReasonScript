@@ -1,7 +1,9 @@
 //! Per-frame backing store. A link occupies a null slot in its parent.
 //! Only native collection identity can create a link, never JSON equality.
 //! Internal roots are frame-local and never appear on the wire.
-use super::{encoded, identity, keyed::Scope, pointer, Identity, Json, Path, TraceState, Value};
+use super::{
+    encoded, identity, keyed::Scope, leaves, pointer, Identity, Json, Path, TraceState, Value,
+};
 use crate::vm::managed_memory::SLOT;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -32,9 +34,44 @@ pub(super) struct View {
 // in hash batches and event cursors identify the exact projection without
 // retaining its buffers.
 pub(super) struct Projection {
-    physical: Path,
+    root: String,
+    ancestors: BTreeSet<String>,
     pub views: Vec<View>,
     pub pointers: Vec<String>,
+}
+
+// Most recently used last. The hash batches move with their collection
+// and are released on eviction. Uncached projections use separate scratch.
+const MAX_COLLECTIONS: usize = 4;
+
+#[derive(Default)]
+pub(super) struct Projections {
+    entries: Vec<(Arc<Projection>, leaves::Cache)>,
+}
+
+impl Projections {
+    fn get(&mut self, root: &str) -> Option<Arc<Projection>> {
+        let i = self.entries.iter().rposition(|(p, _)| p.root == root)?;
+        self.entries[i..].rotate_left(1);
+        Some(self.entries.last().unwrap().0.clone())
+    }
+
+    fn insert(&mut self, p: Arc<Projection>) {
+        if self.entries.len() == MAX_COLLECTIONS {
+            self.entries.remove(0);
+        }
+        self.entries.push((p, leaves::Cache::default()));
+    }
+
+    fn invalidate(&mut self, root: &str, binding: bool) {
+        self.entries
+            .retain(|(p, _)| !(binding && p.root == root) && !p.ancestors.contains(root));
+    }
+
+    #[cfg(test)]
+    pub(super) fn latest(&self) -> Option<&Arc<Projection>> {
+        self.entries.last().map(|(p, _)| p)
+    }
 }
 
 pub(super) enum Views {
@@ -118,7 +155,9 @@ impl TraceState {
     }
 
     pub(super) fn share(&mut self, value: &Value, id: Identity, path: &Path, add: bool) {
-        self.projection = None;
+        if let Some(root) = self.store.roots.get(&id) {
+            self.projections.invalidate(root, true);
+        }
         if add {
             let row = self.target(path).take();
             let root = if let Some(root) = self.store.roots.get(&id) {
@@ -176,13 +215,16 @@ impl TraceState {
 
     // Walk outward through parent links. Materialize path names, never the
     // shared JSON payload, for edits visible through several bindings.
-    fn project(&self, path: &[String], views: &mut Vec<View>) {
+    fn project(&self, path: &[String], views: &mut Vec<View>, ancestors: &mut BTreeSet<String>) {
         let mut wire = self.wire_path(path);
         let scope = self.scope(path);
         if let Some(owner) = self.store.owners.get(&path[0]) {
+            if path.len() > 1 {
+                ancestors.insert(path[0].clone());
+            }
             let start = views.len();
             for parent in &self.aliases[owner] {
-                self.project(parent, views);
+                self.project(parent, views, ancestors);
             }
             for view in &mut views[start..] {
                 view.wire.extend_from_slice(&wire[1..]);
@@ -206,13 +248,14 @@ impl TraceState {
     }
 
     pub(super) fn views(&mut self, path: &[String]) -> Views {
-        if let Some(projection) = &self.projection {
-            if projection.physical == path {
-                return Views::Cached(projection.clone());
+        if path.len() == 1 {
+            if let Some(projection) = self.projections.get(&path[0]) {
+                return Views::Cached(projection);
             }
         }
         let mut views = Vec::new();
-        self.project(path, &mut views);
+        let mut ancestors = BTreeSet::new();
+        self.project(path, &mut views, &mut ancestors);
         #[cfg(test)]
         if views.len() > 1 {
             super::PROJECTIONS.with(|count| count.set(count.get() + 1));
@@ -233,15 +276,17 @@ impl TraceState {
         if (2..=2048).contains(&views.len())
             && path.len() == 1
             && self.store.data.contains_key(&path[0])
+            && ancestors.len() <= 2048
             && fits(&views)
         {
             let pointers = views.iter().map(|v| pointer(&v.wire)).collect();
             let projection = Arc::new(Projection {
-                physical: path.to_vec(),
+                root: path[0].clone(),
+                ancestors,
                 views,
                 pointers,
             });
-            self.projection = Some(projection.clone());
+            self.projections.insert(projection.clone());
             return Views::Cached(projection);
         }
         Views::Owned(views)
@@ -249,13 +294,21 @@ impl TraceState {
 
     pub(super) fn invalidate_rows(&mut self, root: &Path) {
         // The collection's own path is independent of its row ordinals.
-        if self
-            .projection
-            .as_ref()
-            .is_some_and(|p| p.physical != *root)
-        {
-            self.projection = None;
+        self.projections.invalidate(&root[0], false);
+    }
+
+    pub(super) fn hash_cache(&self, views: &Views) -> &leaves::Cache {
+        if let Views::Cached(p) = views {
+            if let Some((_, cache)) = self
+                .projections
+                .entries
+                .last()
+                .filter(|(current, _)| Arc::ptr_eq(current, p))
+            {
+                return cache;
+            }
         }
+        &self.leaf_cache
     }
 
     pub(super) fn relocate(&mut self, value: &Value, old: &Path, ordinal: usize) {
@@ -307,6 +360,41 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     #[test]
+    fn eviction_and_rebinding_keep_unrelated_projections() {
+        let mut state = TraceState::default();
+        let mut owners = Vec::new();
+        let mut roots = Vec::new();
+        for i in 0..5 {
+            let set = Collection::build(false, &[], || Ok(())).unwrap();
+            let owner = Value::Collection(Rc::new(RefCell::new(set)));
+            state.assign(&format!("s{i}"), None, &owner);
+            state.assign(&format!("a{i}"), None, &owner);
+            roots.push(state.collection_root(&owner).unwrap());
+            owners.push(owner);
+        }
+        let mut weak = Vec::new();
+        for root in &roots[..4] {
+            let Views::Cached(p) = state.views(root) else {
+                unreachable!()
+            };
+            weak.push(Arc::downgrade(&p));
+        }
+        state.views(&roots[0]);
+        state.views(&roots[4]);
+        assert_eq!(state.projections.entries.len(), 4);
+        assert!(weak[1].upgrade().is_none());
+        assert!(weak[0].upgrade().is_some());
+        state.assign("a0", Some(&owners[0]), &owners[2]);
+        assert!(weak[0].upgrade().is_none());
+        assert!(weak[2].upgrade().is_none());
+        assert!(weak[3].upgrade().is_some());
+        for i in 0..1024 {
+            state.views(&roots[i % 5]);
+            assert!(state.projections.entries.len() <= 4);
+        }
+    }
+
+    #[test]
     fn projections_are_bounded_and_do_not_pin_old_paths() {
         fn assert_send<T: Send>() {}
         assert_send::<TraceState>();
@@ -332,7 +420,7 @@ mod tests {
             trace.mutation(row, &["1".into()], Some(&old), &new);
             assert_eq!(
                 previous.as_ptr(),
-                Arc::as_ptr(trace.projection.as_ref().unwrap())
+                Arc::as_ptr(trace.projections.latest().unwrap())
             );
         }
         assert_eq!(
@@ -348,7 +436,7 @@ mod tests {
         let long = "x".repeat(512 * 1024);
         trace.assign(&long, None, &owner);
         assert!(matches!(trace.views(&root), Views::Owned(_)));
-        assert!(trace.projection.is_none());
+        assert!(trace.projections.latest().is_none());
     }
 
     #[test]

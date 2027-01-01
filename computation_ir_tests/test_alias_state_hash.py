@@ -89,7 +89,8 @@ result = m[0]""")
 
 
 @pytest.mark.parametrize("keyed", [True, False])
-def test_cached_nested_paths_follow_parent_row_moves(tmp_path, monkeypatch, keyed):
+@pytest.mark.parametrize("change_format", ["shared", "dictionary"])
+def test_cached_nested_paths_follow_parent_row_moves(tmp_path, monkeypatch, keyed, change_format):
     monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
     ir = program("""let child = map {
 7: 0
@@ -129,12 +130,12 @@ result = alias[2][7]""")
     assert dense.calculation_results == {"Answer": 6}
     expected = dense.metadata["loop_trace"]
     verify_trace(expected, keyed)
-    shared = run("shared")
+    shared = run(change_format)
     events = shared.metadata["loop_trace"]
     assert list(iter_resolved_state_events(events)) == expected
     steps = shared.metadata["runtime_metrics"]["vm_instructions_charged"] // 2
-    run("shared", dict(output="pause", after_steps=steps))
-    assert run("shared", dict(resume="pause")).metadata["loop_trace"] == events
+    run(change_format, dict(output="pause", after_steps=steps))
+    assert run(change_format, dict(resume="pause")).metadata["loop_trace"] == events
 
 
 @pytest.mark.parametrize("keyed", [False, True])

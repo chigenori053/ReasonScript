@@ -3,7 +3,82 @@
 //! merge. Expansion visits paths first, then edits in their original order.
 use super::shared::{Projection, Views};
 use super::{diff, json, pointer, Json, Path, TraceState};
-use std::sync::Arc;
+use super::{ExecutionControl, RuntimeError};
+use std::sync::{Arc, Weak};
+
+// Schema 3 numbers the first four eligible explicit lists in event order.
+// Store offsets into the charged pending groups, never a second path copy.
+// Weak identity accelerates hits but exact paths decide after eviction/resume.
+const MAX_LISTS: usize = 4;
+const MAX_PATHS: usize = 2048;
+
+#[derive(Default)]
+pub(crate) struct Dictionary(Vec<(usize, Weak<Projection>)>);
+
+impl Dictionary {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn restore(
+        groups: &[Json],
+        control: &ExecutionControl,
+    ) -> Result<Self, RuntimeError> {
+        let mut result = Self::default();
+        for (i, group) in groups.iter().enumerate() {
+            control.check()?;
+            let Some(paths) = group.get("paths") else {
+                continue;
+            };
+            match paths {
+                Json::Array(list) if list.len() >= 2 => {
+                    if list.len() <= MAX_PATHS && result.0.len() < MAX_LISTS {
+                        result.0.push((i, Weak::new()));
+                    }
+                }
+                _ if paths.as_u64().is_some_and(|id| id < result.0.len() as u64) => {}
+                _ => {
+                    return Err(RuntimeError::new(
+                        "RT-CHECKPOINT-001",
+                        "invalid pending path reference",
+                    ))
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn encode(
+        &mut self,
+        groups: &[Json],
+        projection: Option<&Arc<Projection>>,
+        paths: &[String],
+    ) -> Json {
+        if let Some(p) = projection {
+            if let Some(id) = self
+                .0
+                .iter()
+                .position(|(_, prior)| prior.as_ptr() == Arc::as_ptr(p))
+            {
+                return json!(id);
+            }
+        }
+        let weak = projection.map(Arc::downgrade).unwrap_or_default();
+        if paths.len() <= MAX_PATHS {
+            for (id, (offset, prior)) in self.0.iter_mut().enumerate() {
+                let stored = groups[*offset]["paths"].as_array().unwrap();
+                if stored.len() == paths.len() && stored.iter().zip(paths).all(|(a, b)| a == b) {
+                    *prior = weak;
+                    return json!(id);
+                }
+            }
+            if self.0.len() < MAX_LISTS {
+                self.0.push((groups.len(), weak));
+            }
+        }
+        Json::Array(paths.iter().cloned().map(Json::String).collect())
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Edits {
@@ -102,6 +177,8 @@ impl TraceState {
                     self.changes.push(absolute);
                 }
             }
+        } else if self.dictionary.is_some() {
+            self.append_indexed(Some(p), &p.pointers, edits);
         } else if self.last_paths.is_some() && self.last_projection.as_ptr() == Arc::as_ptr(p) {
             let mut group = json!({"paths":"previous"});
             group["edits"] = Json::Array(edits);
@@ -112,6 +189,26 @@ impl TraceState {
         }
     }
 
+    fn append_indexed(
+        &mut self,
+        projection: Option<&Arc<Projection>>,
+        paths: &[String],
+        edits: Vec<Json>,
+    ) {
+        let paths = self
+            .dictionary
+            .as_mut()
+            .unwrap()
+            .encode(&self.changes, projection, paths);
+        if paths.is_array() {
+            self.last_paths = Some(self.changes.len());
+        }
+        let mut group = json!({});
+        group["paths"] = paths;
+        group["edits"] = Json::Array(edits);
+        self.changes.push(group);
+    }
+
     pub(super) fn append_group(&mut self, paths: Vec<String>, mut edits: Vec<Json>) {
         if paths.len() == 1 {
             for edit in &mut edits {
@@ -119,6 +216,8 @@ impl TraceState {
                 edit["path"] = Json::String(format!("{}{suffix}", paths[0]));
             }
             self.changes.append(&mut edits);
+        } else if self.dictionary.is_some() {
+            self.append_indexed(None, &paths, edits);
         } else {
             // This cursor is event-local and points directly to the last
             // explicit path list, including after a pause mid-mutation sequence.
@@ -220,6 +319,18 @@ pub(super) fn adaptive(event: &mut Json, mut groups: Vec<Json>, grouped: bool) {
 mod tests {
     use super::*;
     use crate::vm::ExecutionControl;
+
+    #[test]
+    fn pending_dictionary_rejects_forward_references() {
+        let control = ExecutionControl::default();
+        let first = json!({"paths":["/a","/b"]});
+        for invalid in [json!(1), json!(-1), json!(false), json!("previous")] {
+            assert!(
+                Dictionary::restore(&[first.clone(), json!({"paths":invalid})], &control).is_err()
+            );
+        }
+        assert!(Dictionary::restore(&[first, json!({"paths":0})], &control).is_ok());
+    }
 
     #[test]
     fn relative_edits_and_previous_paths_survive_mid_event_resume() {

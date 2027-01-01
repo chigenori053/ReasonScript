@@ -82,7 +82,7 @@
             {
               "if": {"anyOf": [
                 {"required": ["state_hash"], "properties": {"state_hash": {"const": "keyed"}}},
-                {"required": ["change_format"], "properties": {"change_format": {"enum": ["shared", "auto"]}}},
+                {"required": ["change_format"], "properties": {"change_format": {"enum": ["shared", "auto", "dictionary"]}}},
                 {"required": ["checkpoint_format"], "properties": {"checkpoint_format": {"enum": ["shared", "incremental", "row-delta"]}}}
               ]},
               "then": {
@@ -108,7 +108,7 @@
             "max_file_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
             "mode": {"enum": ["off", "delta", "full", "sampled"]},
             "state_hash": {"enum": ["positional", "keyed"], "default": "positional"},
-            "change_format": {"enum": ["expanded", "shared", "auto"], "default": "expanded"},
+            "change_format": {"enum": ["expanded", "shared", "auto", "dictionary"], "default": "expanded"},
             "checkpoint_format": {"enum": ["dense", "shared", "incremental", "row-delta"], "default": "dense"},
             "checkpoint_interval": {"type": "integer", "minimum": 0},
             "max_bytes": {"type": "integer", "minimum": 0}

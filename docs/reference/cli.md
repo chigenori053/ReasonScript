@@ -265,6 +265,38 @@ trusted events. `iter_resolved_state_events` also expands shared changes,
 using `max_changes` and `max_change_bytes`. Raw JSONL readers preserve the
 wire format. Trace budgets count the selected representation.
 
+### Reuse path lists across collections
+
+```sh
+./reason run program.rsn --trace=delta --trace-change-format dictionary --json
+```
+
+Use `context.trace.change_format = "dictionary"` to reduce repeated paths
+when writes alternate between aliased maps or sets. It supports delta
+and sampled tracing, including JSONL output and all checkpoint formats.
+Events without alias groups retain `changes`.
+
+Grouped events use `shared_changes` with schema
+`reasonscript-state-changes/3.0`. Read the groups in order using the
+[version 1 edit rules](#share-changes-across-aliases) with the following
+rules for `paths`.
+
+* Start each event with an empty dictionary. Number the first four
+  explicit lists containing 2 through 2,048 paths from 0 through 3 in
+  order of appearance. Larger lists and additional lists apply directly
+  to their group and occupy no slot.
+* An integer selects an already numbered list. For example, after lists
+  `["/a","/b"]` and `["/x","/y"]`, a group with `"paths":0` and edit path
+  `/2/1` updates `/a/2/1` and `/b/2/1`. Never reorder groups or replace
+  a numbered list within the event.
+* Reject unknown indices, forward references and the version 1 string
+  `"previous"`. Discard all slots before reading the next event.
+
+Use `expand_state_changes` or `iter_resolved_state_events` to resolve
+the indices. Expansion limits count the absolute edits. The trace byte
+budget counts the encoded groups. Existing readers that only understand
+versions 1 and 2 can continue to use `shared` or `auto`.
+
 ### Select change storage automatically
 
 ```sh
@@ -897,6 +929,9 @@ requires a version 7 reader. It also packs loops between snapshots and
 reuses consecutive identical alias lists in the saved history, including
 the sampled tail. This reuse is private to the execution save. Each
 public event still carries all paths needed to resolve its changes.
+Dictionary changes select `reasonscript-checkpoint/8.0`. Version 8
+reconstructs the pending event's dictionary from its explicit lists on
+resume. Collection caches start empty and are independent of event indices.
 Keep the same trace settings on resume and throughout an
 incremental chain.
 On a private native `--serve` pipe, omit `after_steps` and send a single

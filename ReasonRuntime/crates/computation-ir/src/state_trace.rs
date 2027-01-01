@@ -13,7 +13,7 @@ use slots::Slots;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ pub struct TraceConfig {
     pub keyed_hash: bool,
     pub shared_changes: bool,
     pub auto_changes: bool,
+    pub dictionary_changes: bool,
     pub shared_checkpoints: bool,
     pub incremental_checkpoints: bool,
     pub row_checkpoints: bool,
@@ -49,6 +50,7 @@ impl Default for TraceConfig {
             keyed_hash: false,
             shared_changes: false,
             auto_changes: false,
+            dictionary_changes: false,
             shared_checkpoints: false,
             incremental_checkpoints: false,
             row_checkpoints: false,
@@ -98,7 +100,7 @@ impl TraceConfig {
             None => false,
             Some(Json::String(name)) if name == "expanded" => false,
             Some(Json::String(name))
-                if matches!(name.as_str(), "shared" | "auto")
+                if matches!(name.as_str(), "shared" | "auto" | "dictionary")
                     && matches!(mode, TraceMode::Delta | TraceMode::Sampled) =>
             {
                 true
@@ -106,7 +108,7 @@ impl TraceConfig {
             _ => {
                 return Err(RuntimeError::new(
                     "TRACE-DELTA-001",
-                    "change_format must be expanded, shared or auto (delta or sampled only)",
+                    "change_format must be expanded, shared, auto or dictionary (delta or sampled only)",
                 ))
             }
         };
@@ -128,6 +130,7 @@ impl TraceConfig {
             shared_checkpoints,
             shared_changes,
             auto_changes: value["change_format"] == "auto",
+            dictionary_changes: value["change_format"] == "dictionary",
             incremental_checkpoints: matches!(
                 value["checkpoint_format"].as_str(),
                 Some("incremental" | "row-delta")
@@ -216,7 +219,7 @@ pub struct TraceState {
     #[serde(skip)]
     leaf_cache: leaves::Cache,
     #[serde(skip)]
-    projection: Option<Arc<shared::Projection>>,
+    projections: shared::Projections,
     #[serde(skip)]
     last_projection: Weak<shared::Projection>,
     #[serde(skip)]
@@ -238,6 +241,8 @@ pub struct TraceState {
     pub(crate) auto_changes: bool,
     #[serde(skip)]
     last_paths: Option<usize>,
+    #[serde(skip)]
+    pub(crate) dictionary: Option<changes::Dictionary>,
     // Lazily enabled only by a metered execution. Restore starts cold.
     #[serde(skip)]
     charges: std::cell::Cell<Option<(u64, u64)>>,
@@ -273,6 +278,9 @@ impl TraceState {
         self.keyed = new.keyed;
         self.shared_changes = new.shared_changes;
         self.auto_changes = new.auto_changes;
+        if new.dictionary.is_some() {
+            self.dictionary = Some(changes::Dictionary::restore(&self.changes, control)?);
+        }
         if self.shared_changes {
             self.last_paths = self.changes.iter().rposition(|c| c["paths"].is_array());
         }
@@ -412,7 +420,13 @@ impl TraceState {
         if self.auto_changes && !changes.is_empty() {
             changes::adaptive(&mut event, changes, grouped);
         } else if grouped {
-            let mut shared = json!({"schema":"reasonscript-state-changes/1.0"});
+            let schema = if let Some(dictionary) = &mut self.dictionary {
+                dictionary.clear();
+                "reasonscript-state-changes/3.0"
+            } else {
+                "reasonscript-state-changes/1.0"
+            };
+            let mut shared = json!({"schema":schema});
             shared["groups"] = Json::Array(changes);
             event["shared_changes"] = shared;
         } else {
@@ -511,7 +525,7 @@ impl TraceState {
                 control.check()?;
                 xor(&mut delta, &scope.enclosing_hash(self));
             }
-            for (wire, mut out) in leaves::direct(&views, &self.leaf_cache) {
+            for (wire, mut out) in leaves::direct(&views, self.hash_cache(&views)) {
                 control.check()?;
                 if self.keyed {
                     let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
@@ -584,7 +598,7 @@ impl TraceState {
                 xor(&mut delta, &scope.enclosing_hash(self));
             }
             let rows = self.root(&path[0]).as_array().unwrap();
-            for (wire, mut out) in leaves::direct(&views, &self.leaf_cache) {
+            for (wire, mut out) in leaves::direct(&views, self.hash_cache(&views)) {
                 control.check()?;
                 if self.keyed {
                     let prev = index.checked_sub(1).map(|i| self.physical(&path, i));
@@ -855,7 +869,7 @@ impl TraceState {
         if shared.is_none() && old.as_ref() == Some(current) {
             return;
         }
-        for (prefix, mut out) in leaves::direct(&views, &self.leaf_cache) {
+        for (prefix, mut out) in leaves::direct(&views, self.hash_cache(&views)) {
             // Batched leaves already carry the prefix. A singleton (also
             // possible at a batch boundary) needs the full hash path.
             let full;
@@ -1049,6 +1063,60 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn alternating_collections_reuse_sorted_paths_and_hash_inputs() {
+        for (count, aliases) in [(2, 256), (4, 256), (2, 1024), (4, 1024)] {
+            for keyed in [false, true] {
+                let mut bindings = Vec::new();
+                let mut rows = Vec::new();
+                for k in 0..count {
+                    let mut map = Collection::build(true, &[], || Ok(())).unwrap();
+                    rows.push(map.append(&Value::Int(17), Some(&Value::Int(0))).unwrap());
+                    let owner = Value::Collection(Rc::new(RefCell::new(map)));
+                    for i in 0..aliases {
+                        bindings.push((format!("a{k}_{i}"), owner.clone()));
+                    }
+                }
+                let rebuild = || {
+                    TraceState::with_hash(
+                        bindings.iter().map(|(name, owner)| (name.as_str(), owner)),
+                        keyed,
+                    )
+                };
+                let mut state = rebuild();
+                state.shared_changes = true;
+                state.dictionary = Some(Default::default());
+                state.begin("loop", 1);
+                PROJECTIONS.with(|n| n.set(0));
+                PATH_SORTS.with(|n| n.set(0));
+                PATH_ENCODINGS.with(|n| n.set(0));
+                SUFFIX_PARTS.with(|n| n.set(0));
+                for i in 0..128 {
+                    let row = &rows[i % count];
+                    let Value::MapEntry(pair) = row else {
+                        unreachable!()
+                    };
+                    let new = Value::Int(i as i64 + 1);
+                    let old = std::mem::replace(&mut pair.borrow_mut()[1], new.clone());
+                    state.mutation(row, &["1".into()], Some(&old), &new);
+                }
+                assert_eq!(PROJECTIONS.with(|n| n.get()), count);
+                assert_eq!(PATH_SORTS.with(|n| n.get()), count);
+                let prefixes = PATH_ENCODINGS.with(|n| n.get());
+                assert_eq!(prefixes, count * aliases);
+                // Include each separately encoded relative path component.
+                assert!((prefixes + SUFFIX_PARTS.with(|n| n.get())) * 10 <= 128 * aliases);
+                let event = state.end("loop").unwrap();
+                let groups = &event["shared_changes"]["groups"];
+                for i in count..128 {
+                    assert_eq!(groups[i]["paths"], i % count);
+                }
+                assert_eq!(state.hash(), rebuild().hash());
+                assert_eq!(state.managed_bytes(), state.scan_managed_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn repeated_writes_build_sort_and_encode_aliases_once() {
         for (n, shared, width) in [
             (256, false, 1),
@@ -1115,7 +1183,7 @@ mod tests {
                     assert!((n + parts) * 10 <= 32 * n);
                 }
                 assert_eq!(state.hash(), rebuild().hash());
-                let projection = Arc::downgrade(state.projection.as_ref().unwrap());
+                let projection = std::sync::Arc::downgrade(state.projections.latest().unwrap());
                 state.assign(&names[0], Some(&owner), &Value::Int(0));
                 assert!(projection.upgrade().is_none());
             }
@@ -1144,7 +1212,7 @@ mod tests {
                     HASHED_LEAVES.with(|count| count.set(0));
                     state.mutation(&row, &["1".into()], Some(&old), &new);
                     assert_eq!(HASHED_LEAVES.with(|c| c.get()), expected);
-                    assert_eq!(state.projection.is_some(), n <= 2048);
+                    assert_eq!(state.projections.latest().is_some(), n <= 2048);
                     assert_eq!(state.hash(), rebuild().hash());
                 }
             }

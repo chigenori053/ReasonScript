@@ -369,6 +369,7 @@ impl<'a, 'v> FrameGuard<'a, 'v> {
             vm.trace_frame_id.set(id);
             state.shared_changes = vm.trace_config.shared_changes;
             state.auto_changes = vm.trace_config.auto_changes;
+            state.dictionary = vm.trace_config.dictionary_changes.then(Default::default);
             state.frame_id = id;
             vm.trace_states.borrow_mut().push(Some(state));
         } else if traced {
@@ -2670,6 +2671,32 @@ mod tests {
                 "RT-CHECKPOINT-001"
             );
         }
+    }
+
+    #[test]
+    fn restoring_pending_dictionary_observes_cancellation() {
+        let mut state = TraceState::default();
+        state.shared_changes = true;
+        state.dictionary = Some(Default::default());
+        state.begin("loop", 1);
+        state.assign("x", None, &Value::Int(7));
+        let mut saved = state
+            .into_saved(true, &ExecutionControl::default())
+            .unwrap();
+        let mut fresh = TraceState::new([("x", &Value::Int(7))]);
+        fresh.shared_changes = true;
+        fresh.dictionary = Some(Default::default());
+        let mut control = ExecutionControl::default();
+        let token = CancellationToken::default();
+        token.cancel();
+        control.token = Some(token);
+        assert_eq!(
+            saved
+                .restore_aliases(&mut fresh, true, &control)
+                .unwrap_err()
+                .code,
+            "RT-CANCEL-001"
+        );
     }
 
     #[test]

@@ -72,7 +72,7 @@ def test_alias_cost_and_resume(tmp_path, kind):
 
 @pytest.mark.parametrize("fmt", ["dense", "shared", "incremental", "row-delta"])
 @pytest.mark.parametrize("keyed", [True, False])
-@pytest.mark.parametrize("change_format", ["shared", "auto"])
+@pytest.mark.parametrize("change_format", ["shared", "auto", "dictionary"])
 def test_nested_aliases_and_suspended_frames(tmp_path, monkeypatch, fmt, keyed, change_format):
     monkeypatch.setenv("REASONSCRIPT_VERIFY_MANAGED_BYTES", "1")
     ir = lower_program(parse(SOURCE))
@@ -120,7 +120,7 @@ def test_nested_aliases_and_suspended_frames(tmp_path, monkeypatch, fmt, keyed, 
 
 
 @pytest.mark.parametrize("mode", ["delta", "sampled"])
-@pytest.mark.parametrize("change_format", ["shared", "auto"])
+@pytest.mark.parametrize("change_format", ["shared", "auto", "dictionary"])
 def test_streamed_mutations_and_rebinding(tmp_path, mode, change_format):
     ir = program("""let m = map {
 1: 1
@@ -159,7 +159,7 @@ result = pair""")
     assert expand_state_changes(events[-1]) == expected[-1]["changes"]
     assert list(iter_resolved_state_events(events)) == list(iter_resolved_state_events(expected))
     steps = whole.metadata["runtime_metrics"]["vm_instructions_charged"] // 3
-    if change_format == "auto":
+    if change_format in ("auto", "dictionary"):
         run(dict(output="inline", after_steps=steps * 2))
         assert run(dict(resume="inline")).metadata == whole.metadata
     stream = dict(output="history", scope="all", format="compact")

@@ -39,6 +39,15 @@
     "absolute": {
       "allOf": [{"$ref": "#/$defs/edit"}, {"properties": {"path": {"minLength": 1}}}]
     },
+    "indexedGroup": {
+      "type": "object",
+      "required": ["paths", "edits"],
+      "properties": {
+        "paths": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 3}, {"$ref": "#/$defs/paths"}]},
+        "edits": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/edit"}}
+      },
+      "additionalProperties": false
+    },
     "group": {
       "type": "object",
       "required": ["paths", "edits"],
@@ -127,7 +136,7 @@
       "type": "object",
       "required": ["schema", "groups"],
       "properties": {
-        "schema": {"enum": ["reasonscript-state-changes/1.0", "reasonscript-state-changes/2.0"]},
+        "schema": {"enum": ["reasonscript-state-changes/1.0", "reasonscript-state-changes/2.0", "reasonscript-state-changes/3.0"]},
         "groups": {"type": "array"}
       },
       "if": {"properties": {"schema": {"const": "reasonscript-state-changes/2.0"}}},
@@ -138,10 +147,17 @@
           {"$ref": "#/$defs/absoluteTuple"}
         ]}
       }}},
-      "else": {"properties": {"groups": {
-        "contains": {"$ref": "#/$defs/group"},
-        "items": {"oneOf": [{"$ref": "#/$defs/absolute"}, {"$ref": "#/$defs/group"}]}
-      }}},
+      "else": {
+        "if": {"properties": {"schema": {"const": "reasonscript-state-changes/3.0"}}},
+        "then": {"properties": {"groups": {
+          "contains": {"$ref": "#/$defs/indexedGroup"},
+          "items": {"oneOf": [{"$ref": "#/$defs/absolute"}, {"$ref": "#/$defs/indexedGroup"}]}
+        }}},
+        "else": {"properties": {"groups": {
+          "contains": {"$ref": "#/$defs/group"},
+          "items": {"oneOf": [{"$ref": "#/$defs/absolute"}, {"$ref": "#/$defs/group"}]}
+        }}}
+      },
       "additionalProperties": false
     }
   },

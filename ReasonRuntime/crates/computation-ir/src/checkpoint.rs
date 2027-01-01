@@ -17,6 +17,7 @@ mod values;
 mod delta;
 #[path = "checkpoint_events.rs"]
 mod events;
+const DICTIONARY_FORMAT: &str = "reasonscript-checkpoint/8.0";
 const AUTO_FORMAT: &str = "reasonscript-checkpoint/7.0";
 const CHANGE_FORMAT: &str = "reasonscript-checkpoint/6.0";
 const ROW_FORMAT: &str = "reasonscript-checkpoint/5.0";
@@ -257,7 +258,9 @@ fn checksum(
 
 impl Vm<'_> {
     fn checkpoint_format(&self) -> &'static str {
-        if self.trace_config.auto_changes {
+        if self.trace_config.dictionary_changes {
+            DICTIONARY_FORMAT
+        } else if self.trace_config.auto_changes {
             AUTO_FORMAT
         } else if self.trace_config.shared_changes {
             CHANGE_FORMAT

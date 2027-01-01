@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Reuse alias paths and encoded hash inputs across four recently edited
+  native collections. The optional `--trace-change-format dictionary`
+  reuses nonconsecutive path lists within each event. Python readers
+  resolve version 3 change groups. Dictionary mode uses version 8 execution
+  checkpoints. Existing trace formats and defaults remain available.
+
 - Reuse State Trace alias paths across writes to different rows of a
   native map. Shared and automatic changes can now place the row index
   in the relative edit, reducing trace bytes without changing the schema,

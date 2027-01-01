@@ -537,11 +537,12 @@ exactly.
 Edits to different rows of the same native map reuse the collection's
 sorted alias paths, JSON Pointers and encoded hash prefixes. Each write
 uses the current dense row index for edits and the selected positional
-index or key for hashing. The frame retains one collection's path list.
-Changing a binding or moving a parent row invalidates affected paths.
-The frame keeps at most 2,048 paths and limits their storage. Larger
-lists are rebuilt on demand. These caches are omitted from execution
-checkpoints. Resuming produces the same edits and hashes.
+index or key for hashing. A frame retains the path lists and hash inputs
+of up to four recently edited collections. When full, it evicts the
+least recently used entry. Changing a binding or moving a parent row
+invalidates affected paths. Each list has a storage limit and holds
+at most 2,048 paths. Larger lists are rebuilt on demand. These caches are
+omitted from execution checkpoints. Resuming produces the same edits and hashes.
 
 The trace keeps JSON rows and alias paths in physical slots until the
 VM compacts the collection. The first vacancy creates an index with one
@@ -580,6 +581,12 @@ the VM stores one edit sequence for the visible paths of a single write.
 Separate writes retain their order even when their values match. Expanding
 the groups recovers the same absolute JSON Pointers and state hashes.
 This option is independent of the checkpoint format.
+
+When writes alternate between several maps or sets, use the
+[event path dictionary](reference/cli.md#reuse-path-lists-across-collections).
+It allows later edits to refer to an earlier list by number, even after
+an intervening write to another collection. References expire at the
+end of each event.
 
 With [automatic change storage](reference/cli.md#select-change-storage-automatically),
 the VM compares compact absolute edits and grouped edits on each event.

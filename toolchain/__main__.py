@@ -127,7 +127,7 @@ def _dispatch(args: list[str]) -> int:
                 print("--checkpoint-output requires --pause-after-steps N (positive integer)", file=sys.stderr)
                 return 2
         for flag, values in (("--trace-state-hash", ("positional", "keyed")),
-                             ("--trace-change-format", ("expanded", "shared", "auto")),
+                             ("--trace-change-format", ("expanded", "shared", "auto", "dictionary")),
                              ("--trace-checkpoint-format", ("dense", "shared", "incremental", "row-delta"))):
             if flag in args and (args.count(flag) != 1 or _option_arg(args, flag) not in values
                                  or _trace_config_mode(args) not in ("delta", "sampled")):
@@ -456,7 +456,7 @@ def _command_usage(command: str) -> None:
         print("  --trace-output PATH  Stream VM events to a new JSON Lines file (--allow-write)")
         print("  --trace-scope all    Also record Reason Units, Evidence and native causal analysis")
         print("  --trace-max-file-bytes N  Limit the entire JSON Lines file")
-        print("  --trace-change-format expanded|shared|auto   Choose change encoding per event with auto")
+        print("  --trace-change-format expanded|shared|auto|dictionary   Select state change encoding")
         print("  --trace-checkpoint-format dense|shared|incremental|row-delta   Choose state checkpoint storage")
         print("  --trace-state-hash keyed   Track collection order by key in delta or sampled mode")
         print("  --trace-graph disk   Use a temporary causal graph with --trace-scope all")
