@@ -1,0 +1,114 @@
+module Mlp {
+  fn Predict(raw: Tensor, w: Tensor, v: Tensor) -> Tensor {
+    let x = tensor.divide(raw, 10.0)
+    let logits = tensor.matmul(tensor.relu(tensor.matmul(x, w)), v)
+    return tensor.softmax(logits, 1)
+  }
+
+  fn Loss(p: Tensor, labels: Tensor) -> Tensor {
+    let terms = tensor.multiply(labels, tensor.log(p))
+    return tensor.mean(tensor.negate(tensor.sum(terms, 1)))
+  }
+
+  pub fn Fit(steps: int, resume: bool) -> [float] {
+    let raw = tensor.create([[10.0, 0.0], [0.0, 10.0]], "f32")
+    let labels = tensor.create([[1.0, 0.0], [0.0, 1.0]], "f32")
+    let w = tensor.create([[0.5, -0.1], [-0.1, 0.5]], "f32")
+    let v = tensor.zeros([2, 2], "f32")
+    if resume {
+      w = tensor.load("mlp.rstensor")
+      v = tensor.load("output.rstensor")
+    }
+    let i = 0
+    while i < steps {
+      w = tensor.parameter(w)
+      v = tensor.parameter(v)
+      let loss = Loss(Predict(raw, w, v), labels)
+      let gradients = tensor.grad(loss, [w, v])
+      w = tensor.detach(optimizer.sgd(w, gradients[0], 0.4))
+      v = tensor.detach(optimizer.sgd(v, gradients[1], 0.4))
+      i = i + 1
+    }
+    let final_loss = Loss(Predict(raw, w, v), labels)
+    let test = tensor.create([[1.0, 9.0], [8.0, 1.0]], "f32")
+    let targets = tensor.create([[0.0, 1.0], [1.0, 0.0]], "f32")
+    let prediction = Predict(test, w, v)
+    let correct = tensor.sum(tensor.multiply(prediction, targets), 1)
+    if steps > 0 {
+      tensor.save(w, "mlp.rstensor", true)
+      tensor.save(v, "output.rstensor", true)
+    }
+    tensor.save(prediction, "prediction.rstensor", true)
+    return [tensor.scalar(final_loss), tensor.scalar(tensor.min(correct))]
+  }
+
+  struct Evidence {
+    id: string
+    subject: string
+    revision: int
+    positive: bool
+  }
+  struct Decision {
+    status: string
+    support: [string]
+    opposition: [string]
+  }
+
+  // The caller supplies trusted observations for one binary predicate.
+  pub fn Decide(subject: string, revision: int, facts: [Evidence]) -> Decision {
+    let support = array.builder()
+    let opposition = array.builder()
+    for fact in facts {
+      if fact.subject == subject && fact.revision == revision && revision > 0 && fact.id != "" {
+        if fact.positive {
+          support.append(fact.id)
+        } else {
+          opposition.append(fact.id)
+        }
+      }
+    }
+    let yes = support.finish()
+    let no = opposition.finish()
+    let status = "UNKNOWN"
+    if no.length > 0 {
+      status = "CONTRADICTED"
+    } else {
+      if yes.length > 0 {
+        status = "VERIFIED"
+      }
+    }
+    return Decision { status: status, support: yes, opposition: no }
+  }
+
+  struct Assessment {
+    probability_zero: float
+    proposal: string
+    decision: Decision
+  }
+
+  // Evidence.positive means class zero. Only observations can verify a proposal.
+  pub fn Assess(a: float, b: float, subject: string, revision: int, facts: [Evidence]) -> Assessment {
+    let raw = tensor.create([[a, b]], "f32")
+    let scores = Predict(raw, tensor.load("mlp.rstensor"), tensor.load("output.rstensor"))
+    let mask = tensor.create([[1.0, 0.0]], "f32")
+    let p = tensor.scalar(tensor.sum(tensor.multiply(scores, mask)))
+    // Abstain when the two classes are tied.
+    let zero = p > 0.5
+    let proposal = "class_one"
+    if zero {
+      proposal = "class_zero"
+    }
+    let relevant = array.builder()
+    for fact in facts {
+      let agrees = fact.positive == zero
+      let item = Evidence { id: fact.id, subject: fact.subject, revision: fact.revision, positive: agrees }
+      relevant.append(item)
+    }
+    let verdict = Decide(subject, revision, relevant.finish())
+    if p == 0.5 {
+      proposal = "UNKNOWN"
+      verdict = Decision { status: "UNKNOWN", support: [], opposition: [] }
+    }
+    return Assessment { probability_zero: p, proposal: proposal, decision: verdict }
+  }
+}

@@ -1181,3 +1181,30 @@ def test_collection_parameter_is_read_only(compiler):
     invalid = source.replace("set.contains", "set.remove")
     assert "CV5-9" in CompilerFrontend.analyze(FrontendRequest(invalid)).diagnostics[0].message
     assert "CV5-9" in invoke(compiler, "compile", invalid, success=False)["message"]
+
+
+@pytest.mark.parametrize("model", ["linear", "multi", "mlp", "conv", "graph"])
+def test_model_compiler_boundary(compiler, model):
+    from benchmarks.model_suite import SOURCES
+
+    source = SOURCES[model].read_text(encoding="utf-8")
+    assert CompilerFrontend.analyze(FrontendRequest(source)).ok
+    diagnostic = invoke(compiler, "compile", source, success=False)
+    assert diagnostic["code"] == "NATIVE-UNSUPPORTED"
+    line = source.splitlines()[diagnostic["line"] - 1]
+    assert ("object: int" if model == "graph" else "tensor.divide") in line
+
+
+@pytest.mark.parametrize("declaration", [
+    'fn Step(w: Tensor, g: Tensor) -> Tensor {\n    return optimizer.sgd(w, g, 0.1)\n  }',
+    'fn Step(x: Tensor) -> Tensor {\n    return tensor.grad(x, [x])[0]\n  }',
+    'fn Step() -> Tensor {\n    return tensor.load("w.rstensor")\n  }',
+    'struct Link {\n    object: int\n  }',
+    'calculation T {\n    let ids = array.builder()\n    ids.append("source")\n    result = ids.finish()\n  }',
+])
+def test_model_builtin_gaps(compiler, declaration):
+    source = f"module Sample {{\n  {declaration}\n}}\n"
+    assert CompilerFrontend.analyze(FrontendRequest(source)).ok
+    diagnostic = invoke(compiler, "compile", source, success=False)
+    assert diagnostic["code"] == "NATIVE-UNSUPPORTED"
+    assert diagnostic["line"] == (4 if "ids.append" in declaration else 3)

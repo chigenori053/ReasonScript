@@ -1,0 +1,39 @@
+module Multi {
+  fn Predict(raw: Tensor, w: Tensor) -> Tensor {
+    let x = tensor.divide(raw, 10.0)
+    let logits = tensor.matmul(x, w)
+    return tensor.softmax(logits, 1)
+  }
+
+  fn Loss(p: Tensor, labels: Tensor) -> Tensor {
+    let terms = tensor.multiply(labels, tensor.log(p))
+    return tensor.mean(tensor.negate(tensor.sum(terms, 1)))
+  }
+
+  pub fn Fit(steps: int, resume: bool) -> [float] {
+    let raw = tensor.create([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], "f32")
+    let labels = tensor.create([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "f32")
+    let w = tensor.zeros([3, 3], "f32")
+    if resume {
+      w = tensor.load("multi.rstensor")
+    }
+    let i = 0
+    while i < steps {
+      w = tensor.parameter(w)
+      let loss = Loss(Predict(raw, w), labels)
+      let gradients = tensor.grad(loss, [w])
+      w = tensor.detach(optimizer.sgd(w, gradients[0], 0.4))
+      i = i + 1
+    }
+    let final_loss = Loss(Predict(raw, w), labels)
+    let test = tensor.create([[1.0, 0.0, 9.0], [9.0, 1.0, 0.0], [0.0, 9.0, 1.0]], "f32")
+    let targets = tensor.create([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "f32")
+    let prediction = Predict(test, w)
+    let correct = tensor.sum(tensor.multiply(prediction, targets), 1)
+    if steps > 0 {
+      tensor.save(w, "multi.rstensor", true)
+    }
+    tensor.save(prediction, "prediction.rstensor", true)
+    return [tensor.scalar(final_loss), tensor.scalar(tensor.min(correct))]
+  }
+}

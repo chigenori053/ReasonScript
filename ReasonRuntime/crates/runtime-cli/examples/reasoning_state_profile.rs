@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 struct Counting;
+static REQUESTED: AtomicU64 = AtomicU64::new(0);
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Allocation-size histogram (power-of-two buckets), printed with `HISTOGRAM=1`.
 static SIZES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
@@ -31,6 +32,7 @@ fn bucket(size: usize) -> usize {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        REQUESTED.fetch_add(layout.size() as u64, Ordering::Relaxed);
         SIZES[bucket(layout.size())].fetch_add(1, Ordering::Relaxed);
         System.alloc(layout)
     }
@@ -39,6 +41,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        REQUESTED.fetch_add(new_size as u64, Ordering::Relaxed);
         System.realloc(ptr, layout, new_size)
     }
 }
@@ -58,6 +61,36 @@ fn main() {
     let program_value = document.get("program").unwrap_or(&document);
     let program = decode(&program_value.to_string()).unwrap();
     let config = args.get(2).map_or("causality", String::as_str);
+    // Explicit opt-in for trusted model fixtures. Run in a private scratch
+    // directory because training reads and writes weights relative to cwd.
+    if config == "model" {
+        let entry = document["entry"].as_str().expect("model entry");
+        let vm = Vm::with_runtime_context(
+            &program,
+            NumericMode::CompatReference,
+            TensorPolicy::default(),
+            std::env::current_dir().unwrap(),
+            true,
+            true,
+            false,
+            "RuntimeReal".to_owned(),
+            64,
+            1_000_000,
+        );
+        let count = ALLOCATIONS.load(Ordering::Relaxed);
+        let bytes = REQUESTED.load(Ordering::Relaxed);
+        black_box(vm.run_entry(&program, entry, &document["inputs"]).unwrap());
+        let run_allocations = ALLOCATIONS.load(Ordering::Relaxed) - count;
+        let requested_bytes = REQUESTED.load(Ordering::Relaxed) - bytes;
+        println!(
+            "{}",
+            serde_json::json!({
+                "run_allocations": run_allocations,
+                "requested_bytes": requested_bytes,
+            })
+        );
+        return;
+    }
     let iterations: usize = args.get(3).map_or(2000, |value| value.parse().unwrap());
     let (executable, state, causality) = match config {
         "normal" => (
