@@ -64,3 +64,75 @@ before reinstalling.
 - [Troubleshooting](troubleshooting.md)
 - [Uninstall](uninstall.md)
 - `reason update --help` for update-package operations
+
+## Verify the CPU-only inference host
+
+From the repository root, with the development dependencies installed, run
+
+```sh
+cargo install --locked --path ReasonRuntime/crates/runtime-cli --root "target/cpu install" --no-default-features
+python -m scripts.verify_cpu_runtime "target/cpu install" linux-x86_64
+```
+
+Use the native target for the last argument. The CPU runtime portability workflow
+checks `linux-x86_64`, `macos-arm64` and `windows-x86_64`. It verifies the actual
+host architecture, reasoning and Tensor results, and the `VIS-RUN-001` diagnostic
+for unavailable Vision operations. It also tests a separate full source install
+and compares its CLI output with the checkout.
+
+The inference host uses UTF-8 JSON over standard input and output. It requires
+no GPU, optional SIMD backend or shared memory. Keep this transport available
+when evaluating accelerators. Any optional backend must check capabilities
+before use. Measure transfer costs before adding shared memory and define
+access permissions, ownership, cleanup, synchronization and fallback first.
+
+Use `toolchain.runtime_platform` for host and target naming, executable suffixes
+and the default installation root. The installer and updater accept legacy
+platform names such as `darwin` and `AMD64`. New source manifests record
+canonical names such as `macos` and `x86_64`.
+
+## Distribute inference sources without Geometry or Vision
+
+From a checkout with Python 3.11+ and Cargo, fetch the locked dependencies
+and export to a new directory. The export itself works offline.
+
+```sh
+cargo fetch --locked --manifest-path ReasonRuntime/Cargo.toml
+python -m scripts.export_inference "target/cpu source"
+cargo install --locked --offline --path "target/cpu source/crates/runtime-cli" --root "target/cpu install"
+python -m scripts.verify_cpu_runtime "target/cpu install" linux-x86_64
+```
+
+Use the native target listed in the CPU verification section.
+The exported Cargo workspace is relocatable. On another machine, fetch its
+locked crates before an offline build. Only Rust and Cargo are needed to
+build this host. It accepts the same runtime JSON requests over stdin.
+The source package includes the VM, Tensor, native ReasonUnit and reasoning
+crates. Its manifests and lock file omit Geometry, Vision and the GPU backend,
+including with all features enabled. A Vision instruction returns
+`VIS-RUN-001` without invoking MorphoScript. The export excludes the Python
+frontend and installer. Keep the full distribution for source compilation,
+Cluster, Visualization or embedded Vision support.
+
+Rust users depending directly on `reasonscript-computation-ir` in the full
+checkout should enable its `vision` feature when they need the in-process
+adapter. The standard `reason-runtime-host` build continues to enable it.
+To switch back, use the full host and unset `REASONSCRIPT_RUNTIME_HOST` if
+it points to an inference-only installation.
+
+
+In the full checkout, select features on the runtime CLI package. From
+`ReasonRuntime` run `cargo build --release --locked -p reasonscript-computation-runtime-cli`
+with one of the following option sets. Use distinct target directories when
+keeping multiple hosts.
+
+| Host | Cargo options |
+| --- | --- |
+| Core CPU | `--no-default-features` |
+| Core GPU | `--no-default-features --features gpu` |
+| Full CPU | default features |
+| Full GPU | `--features gpu` |
+
+The independent CPU export omits both optional backends even under
+`--all-features`. See [portable model requests](../guides/model-workloads.md#run-compiled-models-without-python)
+for running compiled workloads without the development frontend.

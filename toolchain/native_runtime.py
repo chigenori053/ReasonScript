@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
+
+from toolchain.runtime_platform import native_executable
 
 
 def native_reasonunit_runtime_name() -> str:
-    return "reasonunit-runtime-native.exe" if os.name == "nt" else "reasonunit-runtime-native"
+    return native_executable("reasonunit-runtime-native")
 
 
 def native_reasonunit_runtime_candidates(

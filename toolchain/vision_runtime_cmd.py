@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from toolchain.runtime_platform import native_executable
+
+from toolchain.morphoscript import invoke
 from toolchain.reasonunit_object.model import validate_object
 from toolchain.reasonunit_tensor import validate_tensor
 
@@ -26,10 +28,13 @@ def _path(value: str) -> Path:
 
 
 def _invoke(root: Path, args: list[str]) -> dict[str, Any]:
+    external = invoke("vision", args, root)
+    if external is not None:
+        return external
     distribution_root = Path(__file__).resolve().parents[1]
     crate = distribution_root / "ReasonRuntime/crates/vision-core"
     workspace_target = distribution_root / "ReasonRuntime" / "target"
-    binary_name = "reason-vision.exe" if os.name == "nt" else "reason-vision"
+    binary_name = native_executable("reason-vision")
     installed_binary = distribution_root / "bin" / binary_name
     release_binary = workspace_target / "release" / binary_name
     debug_binary = workspace_target / "debug" / binary_name

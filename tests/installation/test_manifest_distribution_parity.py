@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -20,6 +21,17 @@ def _run(cli: Path, args: list[str], cwd: Path, env: dict[str, str]) -> subproce
         capture_output=True,
         check=False,
     )
+
+
+def _run_wrapper(wrapper: Path, cwd: Path) -> dict:
+    result = subprocess.run(
+        [str(wrapper), "--version", "--json"],
+        cwd=cwd,
+        env={**os.environ, "PYTHONPATH": ""},
+        capture_output=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
 
 
 def _write_legacy_project(root: Path) -> None:
@@ -65,6 +77,10 @@ def test_source_and_isolated_install_manifest_parity(tmp_path: Path) -> None:
 
     # The platform wrappers differ (``reason`` vs ``reason.cmd``), while the
     # generated launcher is the shared installed-CLI entry on every target.
+    report = json.loads(installed.stdout)
+    wrapper = Path(report["cli_path"])
+    version = _run_wrapper(wrapper, tmp_path)
+    assert version["reason_version"] == report["reason_version"]
     installed_cli = install_root / "bin/reason-launcher.py"
     assert installed_cli.is_file()
     source_project = tmp_path / "source-project"

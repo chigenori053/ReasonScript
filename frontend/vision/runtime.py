@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from toolchain.runtime_platform import native_executable
+
 from toolchain.reasonunit_file import write_file
 from toolchain.reasonunit_object.model import validate_object
 
@@ -128,7 +130,7 @@ class VisionRuntimeBridge:
     def _native(self, arguments: list[str]) -> dict[str, Any]:
         repository = Path(__file__).resolve().parents[2]
         crate = repository / "ReasonRuntime"
-        binary_name = "reason-vision.exe" if os.name == "nt" else "reason-vision"
+        binary_name = native_executable("reason-vision")
         installed_binary = repository / "bin" / binary_name
         release_binary = crate / "target" / "release" / binary_name
         debug_binary = crate / "target" / "debug" / binary_name

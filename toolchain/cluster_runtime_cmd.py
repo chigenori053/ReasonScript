@@ -13,6 +13,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from toolchain.runtime_platform import native_executable
+
 
 def run(command: str, args: list[str], project_root: Path) -> int:
     if command != "cluster" or not args:
@@ -66,7 +68,7 @@ def run(command: str, args: list[str], project_root: Path) -> int:
 def _invoke(project_root: Path, args: list[str], stdin: dict[str, Any] | None = None) -> int:
     distribution_root = Path(__file__).resolve().parents[1]
     crate = distribution_root / "ClusterRuntime"
-    name = "reason-cluster.exe" if os.name == "nt" else "reason-cluster"
+    name = native_executable("reason-cluster")
     installed = distribution_root / "bin" / name
     binary = crate / "target" / "debug" / name
     sources = [*(crate / "src").rglob("*.rs"), *(distribution_root / "ReasonRuntime/crates/geometry-core/src").glob("*.rs"), *(distribution_root / "ReasonRuntime/crates/vision-core/src").glob("*.rs")]

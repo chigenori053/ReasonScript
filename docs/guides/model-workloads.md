@@ -70,3 +70,45 @@ counts allocation requests and requested bytes during the VM entry, counting
 the full new size on reallocation. Source and weight sizes exclude the runtime,
 inputs and prediction files. The semantic entry shares the MLP source and
 requires no weights. Reload includes evaluation and writing predictions.
+
+## Run compiled models without Python
+
+Prepare the [CPU inference host](../installation/README.md#distribute-inference-sources-without-geometry-or-vision)
+for the destination OS and architecture. On the development machine compile
+the workloads into a new directory of portable runtime requests.
+
+```sh
+python3 -m benchmarks.model_bundle "target/model requests"
+```
+
+Copy that directory and the installed `bin/reason-runtime-host` (on Windows,
+`reason-runtime-host.exe`) to the destination. The examples below assume
+the host is on PATH and the requests are in a sibling directory. Use a
+fresh writable directory for each model. The requests use the current
+directory as the resource root. Training and evaluation overwrite files
+there. Only run trusted requests and weights.
+
+```sh
+mkdir mlp-run
+cd mlp-run
+reason-runtime-host "../model requests/mlp-train.json"
+reason-runtime-host "../model requests/mlp-reload.json"
+reason-runtime-host "../model requests/hybrid-unknown.json"
+reason-runtime-host "../model requests/hybrid-verified.json"
+reason-runtime-host "../model requests/hybrid-conflict.json"
+reason-runtime-host "../model requests/semantic-verified.json"
+reason-runtime-host "../model requests/graph.json"
+```
+
+For inference on another machine, copy both `mlp.rstensor` and
+`output.rstensor` into the working directory and skip the training command.
+The hybrid requests read those files and require no write permission.
+The graph and semantic requests use only the evidence in the request.
+
+Use `linear`, `multi` or `conv` in place of `mlp` for the other training and
+reload examples. To split a training run across hosts, run the corresponding
+`-half.json`, transfer the resulting weights and run `-resume.json` on the
+second host. A successful response contains `ok: true` and the entry result
+in `calculation_results`. These request files contain compiled IR and typed
+inputs. Compiling changed ReasonScript sources still uses the development
+frontend.

@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.runtime_build import distribution_build, distribution_target
+from toolchain.runtime_platform import native_executable
 from toolchain.distribution_validation import (
     COMPONENTS,
     DISTRIBUTION_TARGETS,
@@ -34,9 +35,7 @@ VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def default_home() -> Path:
-    if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ReasonScript"
-    return Path.home() / ".reasonscript"
+    return current_adapter().default_install_root()
 
 
 def install(prefix: Path, json_output: bool) -> int:
@@ -75,7 +74,7 @@ def install(prefix: Path, json_output: bool) -> int:
             encoding="utf-8",
         )
         runtime_launcher.chmod(0o755)
-        host_name = "reason-runtime-host.exe" if os.name == "nt" else "reason-runtime-host"
+        host_name = native_executable("reason-runtime-host")
         host_binary = temp / "bin" / host_name
         packaged_host = ROOT / "bin" / host_name
         if packaged_host.is_file():
@@ -96,7 +95,7 @@ def install(prefix: Path, json_output: bool) -> int:
                 host_binary,
             )
         host_binary.chmod(0o755)
-        cluster_name = "reason-cluster.exe" if os.name == "nt" else "reason-cluster"
+        cluster_name = native_executable("reason-cluster")
         cluster_binary = temp / "bin" / cluster_name
         packaged_cluster = ROOT / "bin" / cluster_name
         if packaged_cluster.is_file():
@@ -113,7 +112,7 @@ def install(prefix: Path, json_output: bool) -> int:
                 raise RuntimeError(f"Rust Cluster Runtime build failed: {cluster_build.stderr.strip()}")
             shutil.copy2(ROOT / "ClusterRuntime" / "target" / "release" / cluster_name, cluster_binary)
         cluster_binary.chmod(0o755)
-        vision_name = "reason-vision.exe" if os.name == "nt" else "reason-vision"
+        vision_name = native_executable("reason-vision")
         vision_binary = temp / "bin" / vision_name
         packaged_vision = ROOT / "bin" / vision_name
         if packaged_vision.is_file():
@@ -131,7 +130,7 @@ def install(prefix: Path, json_output: bool) -> int:
                 raise RuntimeError(f"ReasonRuntime/crates/vision-core build failed: {vision_build.stderr.strip()}")
             shutil.copy2(distribution_target(ROOT) / "release" / vision_name, vision_binary)
         vision_binary.chmod(0o755)
-        geometry_name = "reason-geometry.exe" if os.name == "nt" else "reason-geometry"
+        geometry_name = native_executable("reason-geometry")
         geometry_binary = temp / "bin" / geometry_name
         packaged_geometry = ROOT / "bin" / geometry_name
         if packaged_geometry.is_file():
@@ -148,7 +147,7 @@ def install(prefix: Path, json_output: bool) -> int:
                 raise RuntimeError(f"Geometry runtime build failed: {geometry_build.stderr.strip()}")
             shutil.copy2(distribution_target(ROOT) / "release" / geometry_name, geometry_binary)
         geometry_binary.chmod(0o755)
-        visualization_name = "reason-visualization.exe" if os.name == "nt" else "reason-visualization"
+        visualization_name = native_executable("reason-visualization")
         visualization_binary = temp / "bin" / visualization_name
         packaged_visualization = ROOT / "bin" / visualization_name
         if packaged_visualization.is_file():
@@ -166,11 +165,7 @@ def install(prefix: Path, json_output: bool) -> int:
                 raise RuntimeError(f"VisualizationRuntime build failed: {visualization_build.stderr.strip()}")
             shutil.copy2(ROOT / "VisualizationRuntime" / "target" / "release" / visualization_name, visualization_binary)
         visualization_binary.chmod(0o755)
-        reasonunit_name = (
-            "reasonunit-runtime-native.exe"
-            if os.name == "nt"
-            else "reasonunit-runtime-native"
-        )
+        reasonunit_name = native_executable("reasonunit-runtime-native")
         reasonunit_binary = temp / "bin" / reasonunit_name
         packaged_reasonunit = ROOT / "bin" / reasonunit_name
         if packaged_reasonunit.is_file():
@@ -212,7 +207,7 @@ def install(prefix: Path, json_output: bool) -> int:
         bin_dir = prefix / "bin"
         bin_dir.mkdir(exist_ok=True)
         native_source = ROOT / "InstallFoundationUpdater/src/main.rs"
-        native_updater = bin_dir / ("reason-updater.exe" if os.name == "nt" else "reason-updater")
+        native_updater = bin_dir / native_executable("reason-updater")
         packaged_updater = ROOT / "bin" / native_updater.name
         rustc = shutil.which("rustc")
         if packaged_updater.is_file():
@@ -234,19 +229,14 @@ def install(prefix: Path, json_output: bool) -> int:
             encoding="utf-8",
         )
         launcher_py.chmod(0o755)
-        if os.name == "nt":
-            wrapper = bin_dir / "reason.cmd"
-            wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{launcher_py}" %*\r\n', encoding="utf-8")
-        else:
-            wrapper = bin_dir / "reason"
-            wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{launcher_py}" "$@"\n', encoding="utf-8")
-            wrapper.chmod(0o755)
+        adapter = current_adapter()
+        wrapper = adapter.write_launcher(prefix, sys.executable, launcher_py)
         for directory in ("artifacts/install", "cache", "config", "metadata", "staging", "backup"):
             (prefix / directory).mkdir(parents=True, exist_ok=True)
         manifest = {"schema_version": "reasonscript-install-manifest/1.0", "install_id": f"rs-install-{uuid.uuid4().hex}",
                     "reason_version": VERSION, "runtime_version": VERSION, "install_foundation_version": "1.0",
                     "installed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"), "install_method": "source",
-                    "install_root": str(prefix), "platform": {"os": platform.system().lower(), "architecture": platform.machine()},
+                    "install_root": str(prefix), "platform": {"os": adapter.name, "architecture": adapter.architecture},
                     "python": {"version": platform.python_version(), "executable": sys.executable},
                     "components": [{"id": x, "version": VERSION, "required": True, "status": "installed", "path": f"versions/{VERSION}/{p}"}
                                    for x, p in COMPONENTS],
@@ -254,7 +244,6 @@ def install(prefix: Path, json_output: bool) -> int:
                     "validation": {"status": "pass"},
                     "distribution_validation": {"status": "partial", "import_closure": "pass", "repository_independence": "pass", "installed_cli_smoke": "pending"}}
         (prefix / "install_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        adapter = current_adapter()
         now = manifest["installed_at"]
         adapter.atomic_json_write(prefix / "metadata/current.json", {
             "schema_version": "reasonscript-current-installation/1.0", "active_version": VERSION,
@@ -300,7 +289,7 @@ def report_error(code: str, message: str, json_output: bool, exit_code: int) -> 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--prefix", type=Path, default=Path(os.environ.get("REASONSCRIPT_HOME", default_home())))
+    parser.add_argument("--prefix", type=Path, default=default_home())
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--modify-path", action="store_true", help="Reserved; profile files are never changed implicitly.")

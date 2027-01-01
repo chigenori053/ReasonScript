@@ -17,6 +17,8 @@ from datetime import UTC, datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from toolchain.runtime_platform import architecture_id, native_executable, platform_id
+
 from .package_provenance import manifest_paths
 from .package_validator import (
     FRESHNESS_DEVELOPMENT,
@@ -205,12 +207,8 @@ class UpdateEngine:
         self.adapter.prepare_install_root(self.root)
         now = legacy.get("installed_at") or _timestamp()
         platform_data = legacy.get("platform", {})
-        legacy_platform = {"darwin": "macos", "win32": "windows"}.get(
-            str(platform_data.get("os", "")).lower(), str(platform_data.get("os", "")).lower()
-        )
-        legacy_architecture = {"aarch64": "arm64", "amd64": "x86_64", "x64": "x86_64"}.get(
-            str(platform_data.get("architecture", "")).lower(), str(platform_data.get("architecture", "")).lower()
-        )
+        legacy_platform = platform_id(str(platform_data.get("os", "")))
+        legacy_architecture = architecture_id(str(platform_data.get("architecture", "")))
         if legacy_platform and legacy_platform != self.adapter.name:
             raise UpdateError("INS-UPD-015", phase="validating_current", detail="Legacy installation platform is incompatible.")
         if legacy_architecture and legacy_architecture != self.adapter.architecture:
@@ -552,40 +550,39 @@ class UpdateEngine:
             item.get("name") for item in package.manifest.get("components", [])
             if isinstance(item, dict)
         }
-        suffix = ".exe" if self.adapter.name == "windows" else ""
         probes = []
         if "vision-runtime-v0.1" in components:
             probes.append((
                 "vision-runtime-v0.1",
-                staging / "bin" / f"reason-vision{suffix}",
+                staging / "bin" / native_executable("reason-vision", self.adapter.name),
                 "profile",
                 "reasonscript-vision-runtime/0.1",
             ))
         if "semantic-visualization-runtime-v0.1" in components:
             probes.append((
                 "semantic-visualization-runtime-v0.1",
-                staging / "bin" / f"reason-visualization{suffix}",
+                staging / "bin" / native_executable("reason-visualization", self.adapter.name),
                 "profile",
                 "reasonscript-semantic-visualization-runtime/0.1",
             ))
         if "reasonunit-runtime-v1.0" in components:
             probes.append((
                 "reasonunit-runtime-v1.0",
-                staging / "bin" / f"reasonunit-runtime-native{suffix}",
+                staging / "bin" / native_executable("reasonunit-runtime-native", self.adapter.name),
                 "native_execution_provenance",
                 "reasonscript-reasonunit-native-runtime/1.0",
             ))
         if "runtime-host-v1.0" in components:
             probes.append((
                 "runtime-host-v1.0",
-                staging / "bin" / f"reason-runtime-host{suffix}",
+                staging / "bin" / native_executable("reason-runtime-host", self.adapter.name),
                 "profile",
                 "reasonscript-runtime-host/1.0",
             ))
         if "cluster-runtime-v0.2" in components:
             probes.append((
                 "cluster-runtime-v0.2",
-                staging / "bin" / f"reason-cluster{suffix}",
+                staging / "bin" / native_executable("reason-cluster", self.adapter.name),
                 "profile",
                 "reasonscript-cluster-runtime/0.2",
             ))
