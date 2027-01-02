@@ -10,4 +10,5 @@ members = [
     "crates/computation-ir",
     "crates/compiler-core",
     "crates/runtime-cli",
+    "crates/native-cli",
 ]

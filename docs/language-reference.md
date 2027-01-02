@@ -984,6 +984,13 @@ interfaces, use:
 
 Do not infer current behavior from old release plans or implementation reports.
 
+## Running compiled CPU models
+
+Use [reason-native](guides/native-cli.md) to check, compile or run a source
+file and replay runtime requests in one process. Use `--allow-read` and
+`--allow-write` for model I/O. Tensor paths must stay below the selected
+resource root and cannot pass through symbolic links.
+
 ## Native graph compilation
 
 The experimental Rust compiler accepts `graph.summarize(units, trusted,

@@ -25,7 +25,7 @@ fn integer(value: &Value) -> Option<u64> {
     })
 }
 
-pub(super) fn resolve(raw: &Value) -> Result<Value, String> {
+pub fn resolve(raw: &Value) -> Result<Value, String> {
     let supplied = raw.as_object().ok_or("limits must be an object")?;
     let specs = registry();
     for key in supplied.keys() {

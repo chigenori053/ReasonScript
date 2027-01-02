@@ -13,7 +13,7 @@ const CATEGORIES: [&str; 5] = [
     "complex_trace",
 ];
 
-struct Response {
+pub struct Response {
     envelope: Json,
     categories: [Vec<Json>; 5],
     semantic_indices: Vec<usize>,
@@ -23,7 +23,7 @@ struct Response {
 
 impl Vm<'_> {
     /// Consume a finished VM, moving its event buffers into the response.
-    pub fn into_trace_response(self, envelope: Json, compact: bool) -> impl Serialize {
+    pub fn into_trace_response(self, envelope: Json, compact: bool) -> Response {
         let mut loops = self.loop_trace.into_inner();
         let tail = self.sampled_tail.into_inner();
         if !tail.is_empty() {

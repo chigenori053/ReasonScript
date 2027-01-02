@@ -880,6 +880,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reason-native"
+version = "0.1.0"
+dependencies = [
+ "reasonscript-compiler-core",
+ "reasonscript-computation-runtime-cli",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "reasonscript-compiler-core"
 version = "0.1.0"
 dependencies = [

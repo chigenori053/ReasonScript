@@ -21,6 +21,7 @@ pub(crate) mod managed_memory;
 pub mod trace_file;
 #[path = "trace_response.rs"]
 mod trace_response;
+pub use trace_response::Response as TraceResponse;
 #[cfg(feature = "gpu")]
 #[path = "training_loop.rs"]
 mod training_loop;
