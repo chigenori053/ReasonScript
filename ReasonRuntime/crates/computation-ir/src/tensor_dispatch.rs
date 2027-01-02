@@ -1153,8 +1153,17 @@ fn save(args: Vec<Value>, store: &RefCell<TensorStore>) -> VResult {
             .unwrap_or("tensor"),
         std::process::id()
     ));
-    std::fs::write(&temporary, &payload)
-        .and_then(|_| std::fs::rename(&temporary, &path))
+    use std::io::Write;
+    std::fs::File::create_new(&temporary)
+        .and_then(|mut file| {
+            let result = file.write_all(&payload);
+            drop(file);
+            let result = result.and_then(|_| std::fs::rename(&temporary, &path));
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            result
+        })
         .map_err(|error| {
             RuntimeError::new("TIO-005", format!("atomic Tensor write failed: {error}"))
         })?;

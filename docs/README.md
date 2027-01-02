@@ -8,6 +8,8 @@ phase-completion reports are kept in Git history instead of the public docs.
 
 ## Start here
 
+- [Native CPU CLI](guides/native-cli.md) — run the packaged models with a single executable.
+
 - [Quickstart](guides/quickstart.md) — install, create a project, and run a
   calculation.
 - [Language reference](language-reference.md) — syntax, types, statements,

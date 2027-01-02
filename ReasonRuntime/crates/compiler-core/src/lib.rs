@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 //! Experimental, host-independent surface frontend. No filesystem, VM or fallback.
+mod execution;
+pub use execution::{execution_request, request};
 mod inline;
 mod ir;
 mod lexer;

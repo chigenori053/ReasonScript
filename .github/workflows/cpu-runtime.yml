@@ -107,3 +107,34 @@ jobs:
               grep -q VERIFIED semantic-verified.json
               grep -q UNKNOWN hybrid-unknown.json
             '
+      - name: Package and verify the single CPU executable
+        run: python -m scripts.package_native target/native-release
+      - name: Exercise the relocated archive and compare both CLIs
+        shell: bash
+        run: |
+          archive=(target/native-release/*.tar.gz target/native-release/*.zip)
+          for file in "${archive[@]}"; do
+            if [ -f "$file" ]; then
+              export REASONSCRIPT_NATIVE_ARCHIVE="$file"
+            fi
+          done
+          test -f "$REASONSCRIPT_NATIVE_ARCHIVE"
+          python -m pytest -q tests/test_native_cli.py
+      - name: Run the distribution without Python, Rust, network or checkout
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tar -xzf target/native-release/*.tar.gz -C target
+          docker run --rm --network none --read-only --tmpfs /work -w /work \
+            -v "$PWD/target/reasonscript-native:/dist:ro" \
+            -v "$PWD/benchmarks/native_offline.sh:/test.sh:ro" ubuntu:24.04 sh -eu -c '
+              for cmd in python python3 rustc cargo reason-runtime-host reason-compiler; do
+                if command -v "$cmd"; then exit 1; fi
+              done
+              sh /test.sh /dist
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reason-native-${{ matrix.target }}
+          path: target/native-release/
+          if-no-files-found: error

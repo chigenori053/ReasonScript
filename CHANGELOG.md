@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Run supported ReasonScript CPU models with the single `reason-native`
+  executable. Build and verify the platform archive with
+  `python3 -m scripts.package_native target/native-release` after Cargo fetch.
+- Reject linked Tensor paths and create temporary weight files exclusively.
+
 - Compile the knowledge graph example in Rust with `graph.summarize`,
   `GraphSummary`, `relation.sort_by` and numeric `int` casts.
 - Preserve the input order of equal keys when sorting relations in descending

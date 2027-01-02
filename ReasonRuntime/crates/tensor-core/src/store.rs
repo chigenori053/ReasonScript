@@ -364,7 +364,33 @@ impl TensorStore {
                 "Tensor path must use .rstensor",
             ));
         }
-        Ok(self.resource_root.join(path))
+        // Reject links (including dangling write targets) before creating parents.
+        let mut target = self.resource_root.clone();
+        for component in path.components() {
+            target.push(component);
+            match target.symlink_metadata() {
+                Ok(m) => {
+                    #[cfg(windows)]
+                    let link = std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0;
+                    #[cfg(not(windows))]
+                    let link = m.is_symlink();
+                    if link {
+                        return Err(TensorCoreError::new(
+                            "TIO-002",
+                            "Tensor path contains a link",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => {
+                    return Err(TensorCoreError::new(
+                        "TIO-002",
+                        "cannot inspect Tensor path",
+                    ))
+                }
+            }
+        }
+        Ok(target)
     }
 
     pub fn check_artifact_size(&self, size: usize) -> Result<()> {
