@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 import zipfile
 
+from benchmarks.classifier.data import CASES, config, generate
+
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 EXE = "reason-native.exe" if WINDOWS else "reason-native"
@@ -67,6 +69,18 @@ def stage(root, binary, target):
     for name in ("LICENSE", "VERSION"):
         shutil.copyfile(ROOT / name, root / name)
     shutil.copyfile(ROOT / "docs/guides/native-cli.md", root / "README.md")
+    shutil.copyfile(ROOT / "benchmarks/classifier/classifier.rsn", root / "examples/classifier.rsn")
+    for case in CASES:
+        generate(root / "inputs", case)
+        for action, data in {
+            "train": config(case),
+            "start": dict(config(case), max_steps=3),
+            "resume": dict(config(case), resume=True),
+            "evaluate": dict(dataset=f"{case}.csv", partition="test"),
+            "predict": dict(rows=[[0.5, 0.5], [1.4, 0.0]]),
+        }.items():
+            write_json(root / f"inputs/{case}-{action}.json", data)
+    write_json(root / "inputs/assess.json", dict(rows=[[1.4, 0.0]], subject="sample", revision=1, facts=[]))
     models = ROOT / "benchmarks/models"
     for name in ("linear", "multi", "mlp", "conv"):
         shutil.copyfile(models / f"{name}.rsn", root / f"examples/{name}.rsn")

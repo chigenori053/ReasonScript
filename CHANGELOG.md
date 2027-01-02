@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Train, checkpoint, resume, evaluate and query ReasonScript classifiers with
+  `reason-native run --model-dir` and CSV, JSON or Tensor datasets.
+  Include XOR and three-class rings examples in native distributions.
+- Compile seeded sampling, batching, conversion and additional Tensor math
+  in Rust. Reject malformed Tensor dimensions before checking the body size.
+
 - Run supported ReasonScript CPU models with the single `reason-native`
   executable. Build and verify the platform archive with
   `python3 -m scripts.package_native target/native-release` after Cargo fetch.

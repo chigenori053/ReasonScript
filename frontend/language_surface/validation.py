@@ -2458,6 +2458,9 @@ def _expression_type(
                 return PrimitiveTypeNode(PrimitiveKind.INT)
             if tensor_function == "tensor.dtype":
                 return PrimitiveTypeNode(PrimitiveKind.STRING)
+            if tensor_function == "tensor.to_array":
+                # The element dtype and rank are determined by the runtime tensor.
+                return ArrayTypeNode(_UNKNOWN_TYPE)
             if tensor_function == "tensor.scalar":
                 # Tensor dtype is not represented in the surface type system.
                 # The runtime can therefore return an Int, Float, or Bool;

@@ -1364,3 +1364,19 @@ def test_model_numeric_cast(compiler, expr):
     raw = lower_program(parse(source))
     assert invoke(compiler, "lower", source) == raw
     assert invoke(compiler, "compile", source) == optimize_program(raw)
+
+
+@pytest.mark.parametrize("expr", [
+    'tensor.random_normal([2], 0.0, 1.0, 11, 0, "f64")',
+    'tensor.random_uniform([2], 0.0, 1.0, 11, 1, "f64")',
+    'tensor.narrow(w, 0, 0, 1)', 'tensor.gather(w, tensor.random_permutation(2, 1, 0), 0)',
+    'tensor.cast(w, "f64")', 'tensor.transpose(w, 0, 1)', 'tensor.argmax(w, 1)',
+    'tensor.add(w, w)', 'tensor.sqrt(tensor.exp(w))',
+])
+def test_model_batch_ir(compiler, expr):
+    source = f"module Sample {{\n fn Step(w: Tensor) -> Tensor {{\n return {expr}\n }}\n}}\n"
+    assert CompilerFrontend.analyze(FrontendRequest(source)).ok
+    assert invoke(compiler, "compile", source) == optimize_program(lower_program(parse(source)))
+    op = expr.split("(")[0]
+    for invalid in (op + "()", op + '(true, false, false, false, false, false, false)'):
+        assert invoke(compiler, "compile", source.replace(expr, invalid), success=False)["code"]

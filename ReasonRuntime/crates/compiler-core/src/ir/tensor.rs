@@ -12,6 +12,7 @@ enum Arg {
     Number,
     Dtype,
     Axis,
+    IndexAxis,
     Bool,
     Int,
     Text,
@@ -34,6 +35,7 @@ impl Arg {
             Number => matches!(ty, Type::Int | Type::Float | Type::Scalar),
             Shape => matches!(ty, Type::Array(item) if item.accepts(&Type::Int)),
             Dtype => matches!(ty, Type::String | Type::Null),
+            IndexAxis => matches!(ty, Type::Int | Type::Null),
             Axis => matches!(ty, Type::Int | Type::Null) || Shape.accepts(ty),
             Int => matches!(ty, Type::Int),
             Text => matches!(ty, Type::String),
@@ -57,7 +59,18 @@ pub(super) fn call(
         "tensor.create" => (1, &[Data, Dtype, Text], Type::Tensor),
         "tensor.zeros" => (1, &[Shape, Dtype], Type::Tensor),
         "tensor.full" => (2, &[Shape, Number, Dtype], Type::Tensor),
-        "tensor.multiply" | "tensor.divide" | "tensor.subtract" => {
+        "tensor.random_uniform" | "tensor.random_normal" => {
+            (1, &[Shape, Number, Number, Int, Int, Text], Type::Tensor)
+        }
+        "tensor.random_permutation" => (1, &[Int, Int, Int], Type::Tensor),
+        "tensor.narrow" => (4, &[Tensor, Int, Int, Int], Type::Tensor),
+        "tensor.gather" => (2, &[Tensor, Tensor, Int], Type::Tensor),
+        "tensor.cast" => (2, &[Tensor, Text], Type::Tensor),
+        "tensor.transpose" => (1, &[Tensor, Int, Int], Type::Tensor),
+        "tensor.argmax" => (1, &[Tensor, IndexAxis, Bool], Type::Tensor),
+        "tensor.exp" | "tensor.sqrt" => (1, &[Tensor], Type::Tensor),
+        "tensor.to_array" => (1, &[Tensor], Type::Array(Type::Unknown.into())),
+        "tensor.add" | "tensor.multiply" | "tensor.divide" | "tensor.subtract" => {
             (2, &[Operand, Operand], Type::Tensor)
         }
         "tensor.abs" | "tensor.relu" | "tensor.negate" | "tensor.log" | "tensor.parameter"
@@ -177,9 +190,16 @@ fn integer(v: &Value) -> Option<i64> {
 fn validate_literals(at: Token, args: &[Typed]) -> Result<(), Diagnostic> {
     let left = &args[0].ir;
     match at.value {
-        "create" => {
-            literal_shape(at, left)?;
-            if let Some(dtype) = args.get(1).and_then(|v| v.ir["value"].as_str()) {
+        "create" | "cast" | "random_uniform" | "random_normal" => {
+            if at.value == "create" {
+                literal_shape(at, left)?;
+            }
+            let index = if at.value.starts_with("random_") {
+                5
+            } else {
+                1
+            };
+            if let Some(dtype) = args.get(index).and_then(|v| v.ir["value"].as_str()) {
                 if !matches!(dtype, "bool" | "i32" | "i64" | "f32" | "f64") {
                     return Err(at.error("TYP-0001", format!("TSF-002 unsupported dtype: {dtype}")));
                 }

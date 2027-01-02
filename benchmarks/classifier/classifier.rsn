@@ -1,0 +1,150 @@
+// Shared by H (XOR), I (rings) and J (rings with bound evidence).
+module Classifier {
+  fn Scores(x: Tensor, w: Tensor, b: Tensor, v: Tensor, c: Tensor) -> Tensor {
+    let hidden = tensor.relu(tensor.add(tensor.matmul(x, w), b))
+    return tensor.softmax(tensor.add(tensor.matmul(hidden, v), c), 1)
+  }
+  fn Loss(p: Tensor, labels: Tensor) -> Tensor {
+    let terms = tensor.multiply(labels, tensor.log(tensor.add(p, 0.000000000001)))
+    return tensor.mean(tensor.negate(tensor.sum(terms, 1)))
+  }
+  pub fn Fit(width: int, classes: int, count: int, seed: int, batch: int, rate: float, epoch: int, offset: int, steps: int, resume: bool) -> [float] {
+    let x = tensor.load("features.rstensor")
+    let y = tensor.load("labels.rstensor")
+    let w = tensor.random_normal([width, 16], 0.0, 0.5, seed, 0, "f64")
+    let b = tensor.zeros([16], "f64")
+    let v = tensor.random_uniform([16, classes], -0.25, 0.25, seed, 1, "f64")
+    let c = tensor.zeros([classes], "f64")
+    if resume {
+      w = tensor.load("w.rstensor")
+      b = tensor.load("b.rstensor")
+      v = tensor.load("v.rstensor")
+      c = tensor.load("c.rstensor")
+    }
+    let initial = tensor.scalar(Loss(Scores(x, w, b, v, c), y))
+    let round = epoch
+    let pos = offset
+    let order = tensor.random_permutation(count, seed, round + 2)
+    let i = 0
+    while i < steps {
+      if pos == count {
+        pos = 0
+        round = round + 1
+        order = tensor.random_permutation(count, seed, round + 2)
+      }
+      let size = batch
+      if pos + size > count {
+        size = count - pos
+      }
+      let ids = tensor.narrow(order, 0, pos, size)
+      let inputs = tensor.gather(x, ids, 0)
+      let labels = tensor.gather(y, ids, 0)
+      w = tensor.parameter(w)
+      b = tensor.parameter(b)
+      v = tensor.parameter(v)
+      c = tensor.parameter(c)
+      let loss = Loss(Scores(inputs, w, b, v, c), labels)
+      let gradients = tensor.grad(loss, [w, b, v, c])
+      w = tensor.detach(optimizer.sgd(w, gradients[0], rate))
+      b = tensor.detach(optimizer.sgd(b, gradients[1], rate))
+      v = tensor.detach(optimizer.sgd(v, gradients[2], rate))
+      c = tensor.detach(optimizer.sgd(c, gradients[3], rate))
+      pos = pos + size
+      i = i + 1
+    }
+    let final_loss = tensor.scalar(Loss(Scores(x, w, b, v, c), y))
+    tensor.save(w, "w.rstensor", true)
+    tensor.save(b, "b.rstensor", true)
+    tensor.save(v, "v.rstensor", true)
+    tensor.save(c, "c.rstensor", true)
+    return [initial, final_loss]
+  }
+  fn Infer(rows: [[float]]) -> Tensor {
+    let x = tensor.create(rows, "f64")
+    let w = tensor.load("w.rstensor")
+    let b = tensor.load("b.rstensor")
+    let v = tensor.load("v.rstensor")
+    let c = tensor.load("c.rstensor")
+    return Scores(x, w, b, v, c)
+  }
+  pub fn Predict(rows: [[float]]) -> [[float]] {
+    return tensor.to_array(Infer(rows))
+  }
+  struct Batch {
+    predictions: [int]
+    loss: float
+  }
+  pub fn Evaluate(rows: [[float]], labels: [[float]]) -> Batch {
+    let scores = Infer(rows)
+    let loss = Loss(scores, tensor.create(labels, "f64"))
+    return Batch { predictions: tensor.to_array(tensor.argmax(scores, 1)), loss: tensor.scalar(loss) }
+  }
+  fn Ratio(n: int, d: int) -> float {
+    if d == 0 {
+      return 0.0
+    }
+    return n / d
+  }
+  struct Report {
+    accuracy: float
+    precision: [float]
+    recall: [float]
+    f1: [float]
+    macro_f1: float
+  }
+  pub fn Metrics(matrix: [[int]]) -> Report {
+    let n = matrix.length
+    let p = array.builder()
+    let r = array.builder()
+    let f = array.builder()
+    let total = 0
+    let correct = 0
+    let sum = 0.0
+    let i = 0
+    while i < n {
+      let observed = 0
+      let predicted = 0
+      let j = 0
+      while j < n {
+        observed = observed + matrix[i][j]
+        predicted = predicted + matrix[j][i]
+        j = j + 1
+      }
+      let tp = matrix[i][i]
+      p.append(Ratio(tp, predicted))
+      r.append(Ratio(tp, observed))
+      let score = Ratio(2 * tp, observed + predicted)
+      f.append(score)
+      sum = sum + score
+      total = total + observed
+      correct = correct + tp
+      i = i + 1
+    }
+    return Report { accuracy: Ratio(correct, total), precision: p.finish(), recall: r.finish(), f1: f.finish(), macro_f1: sum / n }
+  }
+  struct Evidence {
+    subject: string
+    revision: int
+    label: int
+    positive: bool
+    id: string
+  }
+  pub fn Assess(proposal: int, confidence: float, subject: string, revision: int, facts: [Evidence]) -> string {
+    if confidence <= 0.5 {
+      return "UNKNOWN"
+    }
+    let supported = false
+    for fact in facts {
+      if fact.subject == subject && fact.revision == revision && revision > 0 && fact.id != "" && fact.label == proposal {
+        if !fact.positive {
+          return "CONTRADICTED"
+        }
+        supported = true
+      }
+    }
+    if supported {
+      return "VERIFIED"
+    }
+    return "UNKNOWN"
+  }
+}

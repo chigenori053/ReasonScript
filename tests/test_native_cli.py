@@ -155,3 +155,189 @@ def test_all_models(native, compiler, native_runtime_host, tmp_path):
             continuous = {f.name: f.read_bytes() for f in new.glob("*.rstensor")}
         if label.endswith("-resume"):
             assert continuous == {f.name: f.read_bytes() for f in new.glob("*.rstensor")}
+
+
+@pytest.fixture
+def classify(native, tmp_path):
+    root = native.parents[1]
+    for name in ("xor", "rings"):
+        shutil.copyfile(root / f"inputs/{name}.csv", tmp_path / f"{name}.csv")
+
+    def run(entry, inputs, model="weights", status=0, limits=None, read=True, source=None):
+        (tmp_path / "args.json").write_text(json.dumps(inputs))
+        flags = ["--allow-read"] if read else []
+        if entry in ("Prepare", "Fit"):
+            flags.append("--allow-write")
+        if limits:
+            (tmp_path / "budget.json").write_text(json.dumps(limits))
+            flags.extend(["--limits", "budget.json"])
+        result = call(native, tmp_path, "run", source or root / "examples/classifier.rsn",
+                      "--entry", entry, "--inputs", "args.json", "--model-dir", model,
+                      *flags, status=status)
+        if status:
+            assert result["diagnostics"]
+        else:
+            return result["result"]
+    return run
+
+
+def generation(folder):
+    pointer = json.loads((folder / "current.json").read_bytes())
+    return {p.name: p.read_bytes() for p in (folder / pointer["generation"]).iterdir()}
+
+
+def test_classifier_prepare(classify, tmp_path):
+    from benchmarks.classifier.data import config
+    cfg = dict(config("xor"), dataset="a.csv", split=[60, 20, 20])
+    csv = tmp_path / "a.csv"
+    csv.write_text("".join(f"{i},7,{i % 2}\n" for i in range(51)))
+    a = classify("Prepare", cfg)
+    assert [a[k] for k in ("train", "validation", "test")] == [30, 10, 11]
+    assert sorted(a["ids"]) == list(range(51))
+    assert a["mean"] == pytest.approx([sum(a["ids"][:30]) / 30, 7])
+    assert a["scale"][1] == 1
+    assert classify("Prepare", dict(cfg, seed=29))["ids"] != a["ids"]
+    shutil.copyfile(tmp_path / "weights/dataset.rstensor", tmp_path / "a.rstensor")
+    data = dict(features=[[i, 7] for i in range(51)], labels=[i % 2 for i in range(51)])
+    other = tmp_path / "a.json"
+    other.write_text(json.dumps(data))
+    for name in ("a.rstensor", "a.json"):
+        assert classify("Prepare", dict(cfg, dataset=name)) == a
+    data["features"][a["ids"][-1]][0] = 9999
+    other.write_text(json.dumps(data))
+    assert classify("Prepare", dict(cfg, dataset="a.json"))["mean"] == a["mean"]
+    data["labels"].pop()
+    other.write_text(json.dumps(data))
+    classify("Prepare", dict(cfg, dataset="a.json"), status=2)
+    classify("Prepare", cfg, read=False, status=2)
+    classify("Prepare", cfg, limits={"max_elements": 20}, status=2)
+    for change in [dict(split=[60, 0, 40]), dict(split=[60, 20, 10]), dict(seed=-1),
+                   dict(epochs=0), dict(batch_size=0), dict(learning_rate=-1),
+                   dict(dataset="../a.csv"), dict(classes=1)]:
+        classify("Fit", dict(cfg, **change), status=2)
+    for row in ("", "3,1", "1,,1", "1,NaN,0", "inf,3,1", "1,3,2", "1,3,0.5"):
+        csv.write_text("1,2,0\n" * 20 + row + "\n" if row else "")
+        classify("Prepare", cfg, status=2)
+
+
+@pytest.mark.parametrize("batch", [1, 16, 32, 64, 128, 161])
+def test_classifier_resume(classify, tmp_path, batch):
+    from benchmarks.classifier.data import config
+    data = tmp_path / "xor.csv"
+    data.write_bytes(b"".join(data.read_bytes().splitlines(keepends=True)[:202]))
+    cfg = dict(config("xor"), epochs=2, batch_size=batch)
+    complete = classify("Fit", cfg, "whole")
+    assert complete["updates"] == 2 * ((161 + batch - 1) // batch)
+    partial = classify("Fit", dict(cfg, max_steps=1))
+    assert partial["offset"] == batch % 161
+    before = generation(tmp_path / "weights")
+    resume = dict(cfg, resume=True)
+    classify("Fit", dict(resume, learning_rate=0.01), status=2)
+    classify("Fit", resume, limits={"max_vm_instructions": 1}, status=3)
+    assert before == generation(tmp_path / "weights")
+    assert classify("Fit", resume)["loss"][1] == complete["loss"][1]
+    after = generation(tmp_path / "weights")
+    assert after == generation(tmp_path / "whole")
+    assert len(after) == 5 and all(before[k] != after[k] for k in after)
+
+
+def test_classifier_integrity(classify, native, tmp_path):
+    from benchmarks.classifier.data import config
+    predict = dict(rows=[[1, 2]])
+    classify("Predict", predict, status=4)
+    cfg = dict(config("xor"), max_steps=1)
+    classify("Fit", cfg)
+    classify("Predict", dict(rows=[[1]]), status=2)
+    classify("Predict", dict(rows=[]), status=2)
+    src = tmp_path / "edited.rsn"
+    src.write_bytes((native.parents[1] / "examples/classifier.rsn").read_bytes() + b"\n")
+    classify("Predict", predict, source=src, status=2)
+    with (tmp_path / "xor.csv").open("a") as out:
+        out.write("1,1,0\n")
+    classify("Fit", dict(cfg, resume=True), status=2)
+    w = next((tmp_path / "weights").glob("*/w.rstensor"))
+    w.write_bytes(b"bad")
+    classify("Predict", predict, status=2)
+    w.unlink()
+    classify("Predict", predict, status=4)
+
+
+def check_reference(files, samples, result, prediction):
+    """Independent scalar f64 forward pass and per-class counts on original row IDs."""
+    import math
+    import struct
+
+    state = json.loads(files["state.json"])
+
+    def weights(name):
+        raw = files[name + ".rstensor"]
+        offset = 12 + int.from_bytes(raw[8:12], "little")
+        return struct.unpack("<" + "d" * ((len(raw) - offset) // 8), raw[offset:])
+
+    w, b, v, c = map(weights, "wbvc")
+    n = len(c)
+    matrix = [[0] * n for _ in c]
+    loss = 0
+    for index, row_id in enumerate(result["ids"]):
+        *row, label = samples[row_id]
+        x = [(a - m) / s for a, m, s in zip(row, state["mean"], state["scale"])]
+        h = [max(0, bias + sum(a * k for a, k in zip(x, w[i::len(b)]))) for i, bias in enumerate(b)]
+        z = [bias + sum(a * k for a, k in zip(h, v[i::n])) for i, bias in enumerate(c)]
+        exp = [math.exp(a - max(z)) for a in z]
+        p = [a / sum(exp) for a in exp]
+        if index < len(prediction["probabilities"]):
+            assert p == pytest.approx(prediction["probabilities"][index], abs=1e-9)
+        guess = p.index(max(p))
+        assert guess == result["predictions"][index]
+        matrix[int(label)][guess] += 1
+        loss -= math.log(p[int(label)] + 1e-12)
+    count = len(result["ids"])
+    assert result["confusion"] == matrix
+    assert result["loss"] == pytest.approx(loss / count, abs=1e-7)
+    assert result["accuracy"] == pytest.approx(sum(matrix[i][i] for i in range(n)) / count, abs=1e-9)
+    scores = []
+    for i, row in enumerate(matrix):
+        p = row[i] / max(1, sum(r[i] for r in matrix))
+        r = row[i] / max(1, sum(row))
+        scores.append(2 * p * r / (p + r) if p + r else 0)
+        assert result["precision"][i] == pytest.approx(p, abs=1e-9)
+        assert result["recall"][i] == pytest.approx(r, abs=1e-9)
+    assert result["f1"] == pytest.approx(scores, abs=1e-9)
+    assert result["macro_f1"] == pytest.approx(sum(scores) / n, abs=1e-9)
+
+
+@pytest.mark.parametrize("name", ["xor", "rings"])
+@pytest.mark.parametrize("seed", [11, 29, 47])
+def test_classifier_generalization(classify, tmp_path, name, seed):
+    from benchmarks.classifier.data import CASES, config
+    cfg = config(name, seed)
+    samples = [list(map(float, row.split(","))) for row in (tmp_path / cfg["dataset"]).read_text().splitlines()]
+    assert len(samples) == CASES[name]["rows"]
+    split = classify("Prepare", cfg)
+    for control in (False, True):
+        model = "control" if control else "weights"
+        fit = classify("Fit", dict(cfg, shuffle_labels=control), model,
+                       limits=dict(max_live_tensors=48, max_autograd_nodes=32))
+        assert fit["updates"] >= 1000
+        weights = generation(tmp_path / model)
+        report = classify("Evaluate", dict(dataset=cfg["dataset"], partition="test"), model)
+        assert report["ids"] == split["ids"][-split["test"]:]
+        rows = [samples[i][:-1] for i in report["ids"][:80]]
+        prediction = classify("Predict", dict(rows=rows), model)
+        assert prediction["predictions"] == report["predictions"][:80]
+        check_reference(weights, samples, report, prediction)
+        assert generation(tmp_path / model) == weights
+        print(name, seed, control, fit["loss"], report["accuracy"], report["macro_f1"])
+        if control:
+            assert baseline - report["accuracy"] >= 0.20
+        else:
+            baseline = report["accuracy"]
+            assert fit["loss"][1] < fit["loss"][0]
+            assert baseline >= CASES[name]["minimum"] and report["macro_f1"] >= 0.90
+    if name == "rings":
+        sample = dict(rows=[[1.4, 0.0]], subject="sample", revision=1)
+        fact = dict(subject="sample", revision=1, label=1, positive=True, id="observation")
+        for facts, status in [([], "UNKNOWN"), ([dict(fact, revision=2)], "UNKNOWN"),
+                              ([dict(fact, label=0)], "UNKNOWN"), ([fact], "VERIFIED"),
+                              ([fact, dict(fact, positive=False)], "CONTRADICTED")]:
+            assert classify("Assess", dict(sample, facts=facts))["status"] == status
