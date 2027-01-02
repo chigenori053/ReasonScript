@@ -9,4 +9,7 @@ publish = false
 reasonscript-compiler-core = { path = "../compiler-core" }
 reasonscript-computation-runtime-cli = { path = "../runtime-cli", default-features = false }
 serde_json = "1"
-serde = "1"
+serde = { version = "1", features = ["derive"] }
+reasonscript-tensor-core = { path = "../tensor-core" }
+sha2 = "0.10"
+tempfile = "3"

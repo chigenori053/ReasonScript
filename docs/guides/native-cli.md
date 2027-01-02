@@ -54,3 +54,64 @@ The native compiler supports the included CPU workloads. Unsupported
 syntax produces diagnostics. The full development CLI remains available
 separately. Compare the archive with its .sha256 sidecar before extraction.
 SHA256SUMS lists checksums of all other files in the package.
+
+## Train a classifier from an external dataset
+
+Use a writable copy of the distribution. Run the following from its root.
+The H example uses xor (1,600 continuous XOR samples). Substitute rings for
+xor to run I (10,000 samples in three rings). Both use the same editable
+ReasonScript classifier with 16 hidden units and four trainable tensors.
+J adds evidence checks to I. These are synthetic examples with separated
+classes. Their scores do not predict performance on real data.
+
+```sh
+bin/reason-native run examples/classifier.rsn --model-dir rings --resource-root inputs --entry Prepare --inputs inputs/rings-train.json --allow-read --allow-write
+bin/reason-native run examples/classifier.rsn --model-dir rings --resource-root inputs --entry Fit --inputs inputs/rings-start.json --allow-read --allow-write
+bin/reason-native run examples/classifier.rsn --model-dir rings --resource-root inputs --entry Fit --inputs inputs/rings-resume.json --allow-read --allow-write
+bin/reason-native run examples/classifier.rsn --model-dir rings --resource-root inputs --entry Evaluate --inputs inputs/rings-evaluate.json --allow-read
+bin/reason-native run examples/classifier.rsn --model-dir rings --resource-root inputs --entry Predict --inputs inputs/rings-predict.json --allow-read
+bin/reason-native run examples/classifier.rsn --model-dir rings --resource-root inputs --entry Assess --inputs inputs/assess.json --allow-read
+```
+
+For a fresh uninterrupted Fit use rings-train.json. Prepare is optional.
+The CLI handles files, splitting, normalization and checkpoints. The source
+defines the forward pass, shuffled mini-batches, cross-entropy, gradients,
+SGD updates, metric formulas and evidence policy. Keep the Classifier module
+and public function signatures when adapting the source.
+
+- Use plain child names for dataset and model directory under a trusted
+  resource root. Use a separate directory per model and one writer at a time.
+  CSV uses numeric UTF-8 rows without headers or quotes, with the class last.
+  JSON uses `{"features":[[1,2],[3,4],[5,6]],"labels":[0,1,0]}`.
+  Each label is an integer from zero to classes minus one. Prepare writes
+  dataset.rstensor as a rank-two f64 matrix in CSV column order. Copy it to
+  the resource root and set dataset to its filename to reuse it.
+- Supply 2–32 classes, 1–1024 finite features, up to one million rows,
+  a nonnegative seed, positive learning_rate, epochs and batch_size.
+  Split percentages must be positive integers totaling 100. Train and
+  validation sizes round down. Test gets the remainder. All must be nonempty.
+  Prepare returns original zero-based row IDs in partition order.
+  Training means and population standard deviations apply to all partitions.
+  Constant columns use a divisor of one.
+- The split uses stream 0. Optional shuffle_labels permutes training labels
+  alone with stream 1 for a negative control. Each epoch uses stream 2 plus
+  the zero-based epoch and includes the final short batch. Fit reports
+  training loss before and after the requested updates. Set max_steps to
+  checkpoint early. Resume with resume true and epochs set to the total
+  target. Keep the same source bytes, data values, order and training settings.
+  current.json selects the latest complete generation. Prior generations
+  remain on disk. Back them up or remove unused generations when idle.
+  Checksums detect corruption. Use trusted checkpoints.
+- Evaluate takes dataset and partition (validation or test). Use validation
+  for development and reserve test for a frozen configuration. Confusion
+  rows are actual classes, columns predicted classes. Undefined ratios use
+  zero. Predict takes one or more raw feature vectors in rows and returns
+  probabilities and class IDs. Assess takes one row. To confirm class 1
+  add `{"subject":"sample","revision":1,"label":1,"positive":true,"id":"obs"}`
+  to facts in assess.json. A matching negative fact overrides support.
+  Missing support or confidence at most 0.5 leaves the decision UNKNOWN.
+- Data is memory resident. Adapter ceilings are 64 MiB per dataset or tensor
+  file, 8 MiB for inputs and 10 million elements per tensor. Runtime limits
+  can be lower. Use --limits with a JSON file to restrict resources.
+  VM limits apply per call, including each evaluation chunk. Use max_steps
+  and resume when the update count exceeds the loop budget.

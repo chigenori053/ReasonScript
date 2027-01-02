@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::dtype::Dtype;
 use crate::error::{Result, TensorCoreError};
-use crate::shape::product;
+
 use crate::store::TensorData;
 
 const MAGIC: &[u8; 8] = b"RSNTNSR1";
@@ -117,9 +117,9 @@ pub(crate) fn decode_verified(payload: &[u8]) -> Result<(TensorData, [u8; 32])> 
         .and_then(|v| v.as_array())
         .ok_or_else(|| TensorCoreError::new("TSF-003", "missing shape in Tensor file header"))?
         .iter()
-        .filter_map(|v| v.as_u64())
-        .map(|v| v as usize)
-        .collect();
+        .map(|v| usize::try_from(v.as_u64()?).ok())
+        .collect::<Option<_>>()
+        .ok_or_else(|| TensorCoreError::new("TSF-003", "invalid Tensor dimension"))?;
 
     let data = if half {
         body.chunks_exact(2)
@@ -128,7 +128,7 @@ pub(crate) fn decode_verified(payload: &[u8]) -> Result<(TensorData, [u8; 32])> 
     } else {
         unpack(dtype, body)?
     };
-    if data.len() != product(&shape) {
+    if shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) != Some(data.len()) {
         return Err(TensorCoreError::new(
             "TSF-003",
             "Tensor file shape mismatch",

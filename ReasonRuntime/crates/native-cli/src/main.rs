@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod classifier;
 mod doctor;
 use reasonscript_compiler_core as compiler;
 use reasonscript_computation_runtime_cli as host;
@@ -43,12 +44,15 @@ fn capabilities() -> Value {
     let commands: Vec<_> = COMMANDS.iter().map(|x| x.0).collect();
     json!({"versions":version(),"backend":"cpu","python_required":false,
         "external_runtime_required":false,"gpu":false,"vision":false,"network":false,
-        "features":["scalar","tensor","autograd","optimizer.sgd","graph.summarize","relation.sort_by","reasoning"],
+        "features":["scalar","tensor","autograd","optimizer.sgd","graph.summarize","relation.sort_by","reasoning","classifier"],
         "commands":commands})
 }
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("run", "SOURCE [--entry NAME] [--inputs FILE] [permissions]"),
+    (
+        "run",
+        "SOURCE [--entry NAME] [--inputs FILE] [--model-dir NAME] [permissions]",
+    ),
     ("check", "SOURCE"),
     ("compile", "SOURCE"),
     (
@@ -70,6 +74,7 @@ struct Options {
     inputs: Option<PathBuf>,
     read: bool,
     write: bool,
+    model_dir: Option<String>,
     root: Option<String>,
     limits: Option<PathBuf>,
     out: Option<PathBuf>,
@@ -100,6 +105,9 @@ impl Options {
             let string =
                 |s: std::ffi::OsString| s.into_string().map_err(|_| usage("expected UTF-8"));
             match arg.to_str() {
+                Some("--model-dir") if name == "run" && opts.model_dir.is_none() => {
+                    opts.model_dir = Some(string(take()?)?)
+                }
                 Some("--entry") if bind && opts.entry.is_none() => {
                     opts.entry = Some(string(take()?)?)
                 }
@@ -175,7 +183,13 @@ impl Options {
                 let mut request = if command == "execute" {
                     document(file)?
                 } else {
-                    let program = compiler::compile(&read(file)?, true).map_err(diagnostic)?;
+                    let source = read(file)?;
+                    let program = compiler::compile(&source, true).map_err(diagnostic)?;
+                    if let Some(dir) = &self.model_dir {
+                        let result = classifier::run(self, dir, &source, program)?;
+                        self.write(&result)?;
+                        return Ok(0);
+                    }
                     if command == "check" {
                         self.write(&json!({"ok":true,"diagnostics":[]}))?;
                         return Ok(0);

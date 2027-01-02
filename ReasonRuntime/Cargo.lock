@@ -885,8 +885,11 @@ version = "0.1.0"
 dependencies = [
  "reasonscript-compiler-core",
  "reasonscript-computation-runtime-cli",
+ "reasonscript-tensor-core",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

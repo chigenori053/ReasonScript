@@ -1016,7 +1016,13 @@ returns, arrays of gradients and local array builders with `append` and
 
 - Construction and storage use `tensor.create`, `tensor.zeros`, `tensor.full`,
   `tensor.save` and `tensor.load`.
-- Computation uses `tensor.abs`, `tensor.subtract`, `tensor.multiply`,
+- Sampling uses `tensor.random_normal`, `tensor.random_uniform` and
+  `tensor.random_permutation` with explicit seed and stream for replay.
+  Use `tensor.narrow` and `tensor.gather` for indexed batches.
+- Conversion and indexing use `tensor.cast`, `tensor.to_array`,
+  `tensor.transpose` and `tensor.argmax`. Inline arrays obey the runtime limit.
+- Computation uses `tensor.add` (including broadcast bias), `tensor.exp`,
+  `tensor.sqrt`, `tensor.abs`, `tensor.subtract`, `tensor.multiply`,
   `tensor.divide`, `tensor.negate`, `tensor.matmul`, `tensor.reshape`,
   `tensor.sum`, `tensor.mean`, `tensor.min`, `tensor.max`, `tensor.scalar`,
   `tensor.relu`, `tensor.log`, `tensor.softmax`, `tensor.conv2d` and `tensor.max_pool2d`.

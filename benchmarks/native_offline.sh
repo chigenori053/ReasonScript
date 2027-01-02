@@ -17,3 +17,17 @@ grep -q '"proof_path":\["ab","bc"\]' graph.json
 grep -q '"status":"VERIFIED"' decision.json
 grep -q '"status":"UNKNOWN"' assessment.json
 grep -q '"proposal":"class_zero"' assessment.json
+for case_name in xor rings; do
+    cp "$root/inputs/$case_name.csv" .
+    classifier() {
+        "$cli" run "$root/examples/classifier.rsn" --model-dir "$case_name" --allow-read \
+            --entry "$1" --inputs "$root/inputs/$2.json" ${3:+"$3"} > "$1.json"
+        grep -q '"ok":true' "$1.json"
+    }
+    classifier Fit "$case_name-start" --allow-write
+    classifier Fit "$case_name-resume" --allow-write
+    classifier Evaluate "$case_name-evaluate"
+    classifier Predict "$case_name-predict"
+done
+classifier Assess assess
+grep -q '"status":"UNKNOWN"' Assess.json
