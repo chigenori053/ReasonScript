@@ -56,6 +56,15 @@ pub(super) fn call(
     use Arg::*;
     let id = format!("{}.{}", namespace.value, method.value);
     let (required, signature, ty): (usize, &[Arg], Type) = match id.as_str() {
+        "tensor.linear" => (2, &[Tensor, Tensor, Bias], Type::Tensor),
+        "tensor.sigmoid" | "tensor.tanh" | "tensor.gelu" | "tensor.log_softmax" => {
+            (1, &[Tensor], Type::Tensor)
+        }
+        "tensor.leaky_relu" => (2, &[Tensor, Number], Type::Tensor),
+        "tensor.dropout" => (5, &[Tensor, Number, Bool, Int, Int], Type::Tensor),
+        "tensor.cross_entropy" => (2, &[Tensor, Tensor], Type::Tensor),
+        "tensor.clip" => (3, &[Tensor, Number, Number], Type::Tensor),
+        "tensor.norm" => (1, &[Tensor, Int], Type::Tensor),
         "tensor.create" => (1, &[Data, Dtype, Text], Type::Tensor),
         "tensor.zeros" => (1, &[Shape, Dtype], Type::Tensor),
         "tensor.full" => (2, &[Shape, Number, Dtype], Type::Tensor),
@@ -103,6 +112,24 @@ pub(super) fn call(
         "tensor.grad" => (2, &[Tensor, Parameters], Type::Array(Type::Tensor.into())),
         "tensor.load" => (1, &[Text], Type::Tensor),
         "tensor.save" => (2, &[Tensor, Text, Bool], Type::TensorReceipt),
+        "optimizer.momentum_velocity" | "optimizer.adam_moment1" | "optimizer.adam_moment2" => {
+            (3, &[Tensor, Tensor, Number], Type::Tensor)
+        }
+        "optimizer.momentum" => (5, &[Tensor, Tensor, Tensor, Number, Number], Type::Tensor),
+        "optimizer.adam" => (
+            9,
+            &[
+                Tensor, Tensor, Tensor, Tensor, Int, Number, Number, Number, Number,
+            ],
+            Type::Tensor,
+        ),
+        "optimizer.adamw" => (
+            10,
+            &[
+                Tensor, Tensor, Tensor, Tensor, Int, Number, Number, Number, Number, Number,
+            ],
+            Type::Tensor,
+        ),
         "optimizer.sgd" => (3, &[Tensor, Tensor, Number], Type::Tensor),
         _ => return Err(method.error("NATIVE-UNSUPPORTED", format!("unsupported function: {id}"))),
     };

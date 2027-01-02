@@ -341,3 +341,78 @@ def test_classifier_generalization(classify, tmp_path, name, seed):
                               ([dict(fact, label=0)], "UNKNOWN"), ([fact], "VERIFIED"),
                               ([fact, dict(fact, positive=False)], "CONTRADICTED")]:
             assert classify("Assess", dict(sample, facts=facts))["status"] == status
+
+
+@pytest.mark.parametrize("name", "klmn")
+def test_digits_holdout(native, tmp_path, name):
+    import hashlib
+    from benchmarks.digit_suite import run
+    folder = native.parents[1] / "digits"
+    for line in (folder / "NOTICE.txt").read_text().splitlines()[-2:]:
+        digest, filename = line.split()
+        assert hashlib.sha256((folder / filename).read_bytes()).hexdigest() == digest
+    run(native, folder, tmp_path, name, 11, False)
+
+
+@pytest.mark.parametrize("method", ["sgd", "momentum", "adam", "adamw"])
+def test_digits_replay(native, tmp_path, classify, method):
+    folder = native.parents[1] / "digits"
+    source = folder / "m.rsn"
+    (tmp_path / "train.csv").write_bytes(b"".join((folder / "train.csv").read_bytes().splitlines(True)[:151]))
+    cfg = json.loads((folder / "fit.json").read_bytes())
+    cfg.update(epochs=4)
+    cfg["config"].update(batch=32)
+    cfg["config"]["optimizer"].update(method=method, every_steps=4, every_epochs=2)
+    if method == "adamw":
+        cfg["config"]["optimizer"]["decay"] = 0.05
+    ref = classify("Fit", cfg, "whole", source=source)
+    partial = classify("Fit", dict(cfg, max_steps=7), source=source)
+    assert partial["offset"] == 64 and partial["epoch"] == 1
+    assert classify("Fit", dict(cfg, resume=True), source=source) == ref
+    assert generation(tmp_path / "weights") == generation(tmp_path / "whole")
+    assert ref["rate"] == pytest.approx(0.003 * 0.5**5)
+    before = generation(tmp_path / "weights")
+    classify("Fit", cfg, source=source, limits={"max_autograd_nodes": 1}, status=3)
+    classify("Fit", cfg, source=source, limits={"max_tensor_bytes": 128}, status=2)
+    classify("Fit", cfg, source=source, limits={"max_managed_bytes": 120000}, status=3)
+    assert generation(tmp_path / "weights") == before
+    args = json.loads((folder / "predict.json").read_bytes())
+    classify("Predict", args, source=folder / "n.rsn", status=2)
+    ptr = json.loads((tmp_path / "weights/current.json").read_bytes())
+    param = tmp_path / "weights" / ptr["generation"] / "first_layer1_weight.rstensor"
+    param.write_bytes(b"broken")
+    classify("Predict", args, source=source, status=2)
+    param.unlink()
+    classify("Predict", args, source=source, status=4)
+
+
+def test_digits_user_model(native, classify, tmp_path):
+    folder = native.parents[1] / "digits"
+    cfg = json.loads((folder / "fit.json").read_bytes())
+    cfg.update(dataset="xor.csv", epochs=12)
+    cfg["config"].update(patience=2, min_delta=100)
+    source = tmp_path / "custom.rsn"
+    custom = (folder / "l.rsn").read_text().replace("inputs: 64", "inputs: 2").replace(
+        "128", "7").replace("outputs: 10", "outputs: 2").replace('"relu"', '"tanh"')
+    source.write_text(custom)
+    report = classify("Fit", cfg, source=source)
+    assert report["stopped"] and report["epoch"] == 3
+    classify("Evaluate", dict(dataset="xor.csv", partition="test"), source=source, status=2)
+    classify("Fit", dict(cfg, config=dict(cfg["config"], optimizer={})), source=source, status=2)
+    for invalid in [custom.replace("layer2", "layer1"), custom.replace("inputs: 7", "inputs: 8"),
+                    custom.replace("0.2", "1.0"), custom.replace('"tanh"', '"missing"')]:
+        source.write_text(invalid)
+        classify("Fit", cfg, source=source, status=2)
+
+
+def test_digits_evidence(native, tmp_path):
+    src = native.parents[1] / "digits/k.rsn"
+    fact = dict(subject="s", revision=1, id="proof", label=0, positive=True)
+    args = dict(proposal=0, confidence=0.9, margin=0.8, entropy=0.5, subject="s", revision=1, facts=[fact])
+    for overrides, expected in [({}, "VERIFIED"), (dict(confidence=0.5), "UNKNOWN"),
+                                (dict(margin=0.1), "UNKNOWN"), (dict(entropy=2.0), "UNKNOWN"),
+                                (dict(facts=[]), "UNKNOWN"), (dict(revision=2), "UNKNOWN"),
+                                (dict(facts=[fact, dict(fact, positive=False)]), "CONTRADICTED")]:
+        (tmp_path / "query").write_text(json.dumps(dict(args, **overrides)))
+        report = call(native, tmp_path, "run", src, "--entry", "Assess", "--inputs", "query")
+        assert report["calculation_results"]["fn.Classifier::Assess"] == expected

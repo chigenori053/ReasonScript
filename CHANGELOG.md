@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Define named dense layers with Classifier::Model. Train with SGD, momentum,
+  Adam or AdamW, resume optimizer and dropout state, and evaluate the best
+  validation checkpoint. Include four UCI digits examples and attribution.
+- Add native CPU activation, log-softmax, cross-entropy, clipping and dropout
+  calls with reverse-mode gradients.
+
 - Train, checkpoint, resume, evaluate and query ReasonScript classifiers with
   `reason-native run --model-dir` and CSV, JSON or Tensor datasets.
   Include XOR and three-class rings examples in native distributions.

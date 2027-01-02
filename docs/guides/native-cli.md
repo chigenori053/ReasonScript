@@ -115,3 +115,69 @@ and public function signatures when adapting the source.
   can be lower. Use --limits with a JSON file to restrict resources.
   VM limits apply per call, including each evaluation chunk. Use max_steps
   and resume when the update count exceeds the loop budget.
+
+## Define and train a dense network
+
+Work in a writable extracted distribution. All four examples use the same
+CPU executable. K is linear. L, M and N have one, two and three hidden layers
+respectively. Change the source path and use a fresh model directory per run.
+
+```sh
+bin/reason-native run digits/m.rsn --entry Fit --inputs digits/start.json --resource-root digits --model-dir example --allow-read --allow-write
+bin/reason-native run digits/m.rsn --entry Fit --inputs digits/resume.json --resource-root digits --model-dir example --allow-read --allow-write
+bin/reason-native run digits/m.rsn --entry Evaluate --inputs digits/validation.json --resource-root digits --model-dir example --allow-read
+bin/reason-native run digits/m.rsn --entry Evaluate --inputs digits/test.json --resource-root digits --model-dir example --allow-read
+bin/reason-native run digits/m.rsn --entry Predict --inputs digits/predict.json --resource-root digits --model-dir example --allow-read
+bin/reason-native run digits/m.rsn --entry Assess --inputs digits/assess.json --resource-root digits --model-dir example --allow-read
+```
+
+Use digits/fit.json for an uninterrupted run. The distribution contains
+Optical Recognition of Handwritten Digits by E. Alpaydin and C. Kaynak,
+licensed under CC BY 4.0. See digits/NOTICE.txt for attribution, the UCI
+source and checksums. Keep the official test set separate. The 3,823 training
+rows include the validation subset. Test uses the other 1,797 rows only
+after selection. Fit never needs the test file.
+
+### Change the model without rebuilding
+
+Copy digits/m.rsn. Edit the Layer records returned by the public
+Classifier::Model function. This entry selects the native dense training
+adapter. Model returns the architecture, the CPU Tensor store runs each
+dense layer and its reverse pass, and the optional Assess function defines
+the evidence policy. Each record declares a unique ASCII alphanumeric or
+underscore name, input width, output width, activation and dropout.
+Use 1–64 connected layers, 1–1024 input features, hidden widths up to 4096,
+and at most two million scalar parameters within the execution budget.
+Choose linear, relu, tanh, gelu, sigmoid or leaky_relu (slope 0.01).
+The last layer must be linear with 2–32 outputs and zero dropout.
+Dropout probabilities are in [0, 1) and apply only during training.
+For a different dataset, change dataset in the input files and match the
+input and output dimensions. CSV, JSON and rstensor use the formats above.
+
+### Train and select
+
+- Fit shuffles training rows by seed and epoch. validation_percent is an
+  integer from 1 to 99. Only training rows determine means and scales.
+  A positive scale_floor limits amplification of rare features. Constant
+  columns use at least one. shuffle_labels permutes training targets only.
+- Copy the optimizer object from fit.json. Select sgd, momentum, adam or adamw.
+  beta1 controls momentum. Adam uses beta1 and beta2 in [0, 1) and positive
+  epsilon. Nonzero decay requires adamw. clip bounds global gradient L2 norm.
+  Zero disables clipping. The rate is multiplied by factor after each
+  every_steps updates and each every_epochs full epochs. Set either interval
+  to zero to disable it. Both schedules can be active.
+- epochs is the total target (up to 10,000). max_steps limits one call.
+  Use resume true with the same data, source and configuration. Each complete
+  epoch adds training loss, last rate, validation loss and accuracy to history.
+  patience counts consecutive epochs without an improvement greater than
+  min_delta against the reference loss. Zero disables early stopping.
+  The lowest validation loss always selects the best weights.
+- Each successful Fit atomically publishes a classifier/2 generation with
+  a manifest, current and best weights and two optimizer slots per parameter.
+  Resume uses the latest cursor. Evaluate, Predict and Assess use the best
+  completed epoch by default, or current weights before the first epoch or
+  with latest true. Existing classifier/1 sources retain their original API.
+- Predict returns probabilities, label, top_k class IDs, top-two margin and
+  entropy in nats. The supplied Assess examples require confidence at least
+  0.75, margin at least 0.4 and entropy at most 1.0. Otherwise they return
+  UNKNOWN. Matching counterevidence overrides support after this check.

@@ -37,6 +37,8 @@ jobs:
         run: >-
           cargo test --locked --manifest-path ReasonRuntime/Cargo.toml --lib
           -p reasonscript-computation-ir -p reasonscript-tensor-core --no-default-features
+      - name: Test optimizer state and bounded training on CPU
+        run: cargo test --locked --manifest-path ReasonRuntime/Cargo.toml -p reason-native
       - name: Export inference sources without visual dependencies
         run: python -m scripts.export_inference "target/cpu source"
       - name: Archive isolated sources

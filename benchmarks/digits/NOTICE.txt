@@ -1,0 +1,8 @@
+Optical Recognition of Handwritten Digits, E. Alpaydin and C. Kaynak (1998)
+UCI Machine Learning Repository
+https://archive.ics.uci.edu/dataset/80/optical+recognition+of+handwritten+digits
+CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+Files optdigits.tra and optdigits.tes renamed train.csv and test.csv respectively.
+Original file contents and official writer split retained. SHA-256 below.
+e1b683cc211604fe8fd8c4417e6a69f31380e0c61d4af22e93cc21e9257ffedd  train.csv
+6ebb3d2fee246a4e99363262ddf8a00a3c41bee6014c373ed9d9216ba7f651b8  test.csv

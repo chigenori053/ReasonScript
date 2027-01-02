@@ -105,7 +105,7 @@ pub(crate) fn decode_verified(payload: &[u8]) -> Result<(TensorData, [u8; 32])> 
         .and_then(|v| v.as_str())
         .ok_or_else(|| TensorCoreError::new("TSF-002", "missing dtype in Tensor file header"))?;
     let dtype = if half {
-        if dtype_name != "f16" || body.len() % 2 != 0 {
+        if dtype_name != "f16" || !body.len().is_multiple_of(2) {
             return Err(TensorCoreError::new("TIO-003", "invalid FP16 payload"));
         }
         Dtype::F32

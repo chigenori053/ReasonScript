@@ -14,6 +14,7 @@ pub mod error;
 pub mod io;
 pub mod json;
 pub mod linalg;
+pub mod neural;
 pub mod ops;
 pub mod rng;
 pub mod shape;

@@ -1,2 +1,4 @@
 # Preserve bytes verified against the Vision fixture digest on Windows.
 /tests/fixtures/vision_language/image.bin -text
+/benchmarks/digits/*.csv -text
+/benchmarks/digits/*.rsn text eol=lf

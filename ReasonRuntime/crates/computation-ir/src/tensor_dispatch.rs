@@ -104,6 +104,41 @@ pub(crate) fn dispatch(
         "log" => unary(args, store, "log", f64::ln, None),
         "sqrt" => unary(args, store, "sqrt", f64::sqrt, None),
         "relu" => unary(args, store, "relu", |v| v.max(0.0), None),
+        "sigmoid" | "tanh" | "gelu" | "leaky_relu" | "dropout" | "log_softmax"
+        | "cross_entropy" | "clip" => {
+            use reasonscript_tensor_core::neural::Activation::*;
+            let input = tensor_id(&args, 0)?;
+            let scalar = |i| required_f64(&args, i, None);
+            let (op, count) = match name {
+                "sigmoid" => (Sigmoid, 1),
+                "tanh" => (Tanh, 1),
+                "gelu" => (Gelu, 1),
+                "leaky_relu" => (Leaky(scalar(1)?), 2),
+                "clip" => (Clip(scalar(1)?, scalar(2)?), 3),
+                "dropout" => (
+                    Dropout(
+                        scalar(1)?,
+                        optional_bool(&args, 2, false)?,
+                        required_i64(&args, 3, None)?,
+                        required_i64(&args, 4, None)?,
+                    ),
+                    5,
+                ),
+                "cross_entropy" => (CrossEntropy(tensor_id(&args, 1)?.to_string()), 2),
+                _ => (LogSoftmax, 1),
+            };
+            if args.len() != count {
+                return Err(RuntimeError::new(
+                    "RT-CALL-002",
+                    "unexpected argument count",
+                ));
+            }
+            Ok(Value::Tensor(
+                op.apply(&mut store.borrow_mut(), &input)
+                    .map_err(core_err)?
+                    .into(),
+            ))
+        }
         "softmax" => softmax(args, store),
         "sum" => reduce(args, store, "sum", ops::ReduceOp::Sum),
         "mean" => reduce(args, store, "mean", ops::ReduceOp::Mean),

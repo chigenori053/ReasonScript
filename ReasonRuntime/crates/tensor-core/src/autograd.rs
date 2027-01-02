@@ -25,6 +25,10 @@ type GradientData = (Vec<usize>, crate::dtype::Dtype, Vec<f64>);
 /// branches).
 #[derive(Clone, Debug)]
 pub enum GradOp {
+    Activation {
+        input: String,
+        op: crate::neural::Activation,
+    },
     BatchNorm {
         input: String,
         gamma: String,
@@ -135,7 +139,13 @@ impl GradOp {
             GradOp::BatchNorm {
                 input, gamma, beta, ..
             } => vec![input, gamma, beta],
-            GradOp::Softmax { input, .. } => vec![input.as_str()],
+            GradOp::Activation {
+                input,
+                op: crate::neural::Activation::CrossEntropy(labels),
+            } => vec![input, labels],
+            GradOp::Activation { input, .. } | GradOp::Softmax { input, .. } => {
+                vec![input.as_str()]
+            }
             GradOp::Linear { left, right, bias } => {
                 let mut inputs = vec![left.as_str(), right.as_str()];
                 if let Some(bias) = bias {
@@ -387,6 +397,7 @@ fn vjp(
                 (beta.clone(), db),
             ])
         }
+        GradOp::Activation { input, op } => op.backward(store, input, upstream),
         GradOp::Softmax { input, axis } => softmax_vjp(input, output_id, *axis, upstream, store),
         GradOp::Linear { left, right, bias } => {
             linear_vjp(left, right, bias.as_deref(), upstream, store)
@@ -625,12 +636,17 @@ fn matmul_vjp(
     let mut left_grad = vec![0.0; left.data.len()];
     let mut right_grad = vec![0.0; right.data.len()];
     for row in 0..m {
-        for col in 0..n {
-            let grad_value = upstream[row * n + col];
-            for inner in 0..k {
-                left_grad[row * k + inner] += grad_value * right.data[inner * n + col];
-                right_grad[inner * n + col] += grad_value * left.data[row * k + inner];
+        let dy = &upstream[row * n..(row + 1) * n];
+        for inner in 0..k {
+            let x = left.data[row * k + inner];
+            let w = &right.data[inner * n..(inner + 1) * n];
+            let dw = &mut right_grad[inner * n..(inner + 1) * n];
+            let mut dx = 0.;
+            for ((&g, &weight), slot) in dy.iter().zip(w).zip(dw) {
+                dx += g * weight;
+                *slot += g * x;
             }
+            left_grad[row * k + inner] = dx;
         }
     }
     Ok(vec![

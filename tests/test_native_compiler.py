@@ -1380,3 +1380,52 @@ def test_model_batch_ir(compiler, expr):
     op = expr.split("(")[0]
     for invalid in (op + "()", op + '(true, false, false, false, false, false, false)'):
         assert invoke(compiler, "compile", source.replace(expr, invalid), success=False)["code"]
+
+
+@pytest.mark.parametrize("operation", [
+    "tensor.sigmoid(x)", "tensor.tanh(x)", "tensor.gelu(x)",
+    "tensor.leaky_relu(x, 0.2)", "tensor.clip(x, -0.6, 0.9)",
+    "tensor.dropout(x, 0.4, true, 11, 3)", "tensor.dropout(x, 0.4, false, 11, 3)",
+    "tensor.log_softmax(x)", "tensor.cross_entropy(x, t)",
+    "tensor.linear(x, t, t)", "tensor.norm(x, 2)",
+])
+def test_model_neural_gradient(compiler, native_runtime_host, operation):
+    source = """module Grad {
+  pub fn Probe(values: [[float]]) -> [[float]] {
+    let x = tensor.parameter(tensor.create(values, "f64"))
+    let t = tensor.create([[0.3, 0.7], [1.0, 0.0]], "f64")
+    let y = OP
+    let loss = tensor.sum(tensor.multiply(y, y))
+    return tensor.to_array(tensor.grad(loss, [x])[0])
+  }
+}
+""".replace("OP", operation)
+    if not operation.startswith(("tensor.linear(", "tensor.cross_entropy(")):
+        source = "".join(line for line in source.splitlines(True) if "let t =" not in line)
+    assert CompilerFrontend.analyze(FrontendRequest(source)).ok
+    ir = invoke(compiler, "compile", source)
+    assert ir == optimize_program(lower_program(parse(source)))
+    assert not validate_program(ir)
+    invalid = source.replace(operation, operation.split("(")[0] + "()")
+    assert invoke(compiler, "compile", invalid, success=False)["code"] == "TYP-0002"
+    scalar = source.replace("-> [[float]]", "-> float").replace(
+        "tensor.to_array(tensor.grad(loss, [x])[0])", "tensor.scalar(loss)")
+    forward = invoke(compiler, "compile", scalar)
+    values = [[-0.8, 0.3], [0.5, 1.3]]
+
+    def probe(program):
+        result = run_ir(program, binary=native_runtime_host, entry="Probe", inputs={"values": values})
+        assert result.ok, result.error_message
+        return result.calculation_results["fn.Grad::Probe"]
+
+    gradient = probe(ir)
+    h = 1e-5
+    for i in range(2):
+        for j in range(2):
+            old = values[i][j]
+            values[i][j] = old + h
+            plus = probe(forward)
+            values[i][j] = old - h
+            minus = probe(forward)
+            values[i][j] = old
+            assert gradient[i][j] == pytest.approx((plus-minus)/(2*h), abs=1e-7)

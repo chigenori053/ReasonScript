@@ -70,6 +70,14 @@ def stage(root, binary, target):
         shutil.copyfile(ROOT / name, root / name)
     shutil.copyfile(ROOT / "docs/guides/native-cli.md", root / "README.md")
     shutil.copyfile(ROOT / "benchmarks/classifier/classifier.rsn", root / "examples/classifier.rsn")
+    digits = ROOT / "benchmarks/digits"
+    (root / "digits").mkdir()
+    for filename in ("k.rsn", "l.rsn", "m.rsn", "n.rsn", "NOTICE.txt", "train.csv", "test.csv",
+                     "fit.json", "predict.json", "validation.json", "test.json", "assess.json"):
+        shutil.copyfile(digits / filename, root / "digits" / filename)
+    fit = json.loads((digits / "fit.json").read_bytes())
+    write_json(root / "digits/start.json", dict(fit, max_steps=3))
+    write_json(root / "digits/resume.json", dict(fit, resume=True))
     for case in CASES:
         generate(root / "inputs", case)
         for action, data in {

@@ -1,0 +1,41 @@
+module Classifier {
+  struct Layer {
+    name: string
+    inputs: int
+    outputs: int
+    activation: string
+    dropout: float
+  }
+  pub fn Model() -> [Layer] {
+    return [
+      Layer { name: "layer1", inputs: 64, outputs: 128, activation: "relu", dropout: 0.2 },
+      Layer { name: "layer2", inputs: 128, outputs: 64, activation: "relu", dropout: 0.2 },
+      Layer { name: "layer3", inputs: 64, outputs: 10, activation: "linear", dropout: 0.0 }
+    ]
+  }
+  struct Evidence {
+    subject: string
+    revision: int
+    label: int
+    positive: bool
+    id: string
+  }
+  pub fn Assess(proposal: int, confidence: float, margin: float, entropy: float, subject: string, revision: int, facts: [Evidence]) -> string {
+    if confidence < 0.75 || margin < 0.4 || entropy > 1.0 || subject == "" {
+      return "UNKNOWN"
+    }
+    let supported = false
+    for fact in facts {
+      if fact.subject == subject && fact.revision == revision && revision > 0 && fact.id != "" && fact.label == proposal {
+        if !fact.positive {
+          return "CONTRADICTED"
+        }
+        supported = true
+      }
+    }
+    if supported {
+      return "VERIFIED"
+    }
+    return "UNKNOWN"
+  }
+}

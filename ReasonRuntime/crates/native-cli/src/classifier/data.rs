@@ -20,7 +20,7 @@ pub struct Dataset {
     pub scale: Vec<f64>,
 }
 
-fn permutation(n: usize, seed: i64, stream: i64) -> Result<Vec<usize>> {
+pub(super) fn permutation(n: usize, seed: i64, stream: i64) -> Result<Vec<usize>> {
     Ok(rng::permutation(n as i64, seed, stream)
         .map_err(|e| bad(e.message))?
         .into_iter()
@@ -85,43 +85,33 @@ pub fn encode(shape: Vec<usize>, data: Vec<f64>, budget: &Budget) -> Result<Vec<
 
 impl Dataset {
     pub fn load(path: &Path, spec: &Spec, budget: &Budget) -> Result<Self> {
-        let JsonRows {
-            features: rows,
-            labels,
-        } = parse(path, &bounded_read(path, budget.file)?)?;
+        Self::split(path, spec, budget, false)
+    }
+    pub(super) fn split(
+        path: &Path,
+        spec: &Spec,
+        budget: &Budget,
+        external_test: bool,
+    ) -> Result<Self> {
+        let (rows, labels, digest) = external(path, budget, spec.classes)?;
         let n = rows.len();
-        let width = rows.first().map_or(0, Vec::len);
-        if n != labels.len()
-            || !(3..=1_000_000).contains(&n)
-            || !(1..=1024).contains(&width)
-            || labels.iter().any(|&y| y >= spec.classes)
-            || rows
-                .iter()
-                .any(|x| x.len() != width || x.iter().any(|v| !v.is_finite()))
-        {
-            return Err(bad("invalid dataset shape, label or non-finite feature"));
-        }
-        budget.tensor(n * (width + 1))?;
+        let width = rows[0].len();
         let [a, b, c] = spec.split;
-        if a == 0 || b == 0 || c == 0 || a as u64 + b as u64 + c as u64 != 100 {
+        if a == 0 || b == 0 || (c == 0 && !external_test) || a as u64 + b as u64 + c as u64 != 100 {
             return Err(bad(
                 "split requires three positive percentages totaling 100",
             ));
         }
         let train = n * a as usize / 100;
-        let validation = n * b as usize / 100;
-        if train == 0 || validation == 0 || train + validation >= n {
+        let validation = if c == 0 {
+            n - train
+        } else {
+            n * b as usize / 100
+        };
+        if train == 0 || validation == 0 || (c != 0 && train + validation >= n) {
             return Err(bad("empty partition"));
         }
         let ids = permutation(n, spec.seed, 0)?;
-        let mut hash = Sha256::new();
-        hash.update((width as u64).to_le_bytes());
-        for (x, y) in rows.iter().zip(&labels) {
-            for f in x {
-                hash.update(f.to_le_bytes());
-            }
-            hash.update((*y as u64).to_le_bytes());
-        }
         // Welford population variance, fitted solely on the training partition.
         let mut mean = vec![0.0; width];
         let mut scale = vec![0.0; width];
@@ -147,7 +137,7 @@ impl Dataset {
             ids,
             train,
             validation,
-            digest: format!("{:x}", hash.finalize()),
+            digest,
             mean,
             scale,
         })
@@ -206,4 +196,37 @@ pub fn normalize(row: &[f64], mean: &[f64], scale: &[f64]) -> Result<Vec<f64>> {
             }
         })
         .collect()
+}
+
+pub(super) fn external(
+    path: &Path,
+    budget: &Budget,
+    classes: usize,
+) -> Result<(Vec<Vec<f64>>, Vec<usize>, String)> {
+    let JsonRows {
+        features: rows,
+        labels,
+    } = parse(path, &bounded_read(path, budget.file)?)?;
+    let n = rows.len();
+    let width = rows.first().map_or(0, Vec::len);
+    if n != labels.len()
+        || !(3..=1_000_000).contains(&n)
+        || !(1..=1024).contains(&width)
+        || labels.iter().any(|&y| y >= classes)
+        || rows
+            .iter()
+            .any(|x| x.len() != width || x.iter().any(|v| !v.is_finite()))
+    {
+        return Err(bad("invalid dataset shape, label or non-finite feature"));
+    }
+    budget.tensor(n * (width + 1))?;
+    let mut hash = Sha256::new();
+    hash.update((width as u64).to_le_bytes());
+    for (x, y) in rows.iter().zip(&labels) {
+        for f in x {
+            hash.update(f.to_le_bytes());
+        }
+        hash.update((*y as u64).to_le_bytes());
+    }
+    Ok((rows, labels, format!("{:x}", hash.finalize())))
 }

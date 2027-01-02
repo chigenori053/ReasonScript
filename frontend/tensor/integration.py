@@ -82,16 +82,26 @@ def tensor_call_name(value: Any) -> str | None:
     return None
 
 
+# Native CPU extensions are distinct from the frozen Tensor v1 registry.
+_NEURAL_ARITY = {
+    "tensor.sigmoid": 1, "tensor.tanh": 1, "tensor.gelu": 1,
+    "tensor.leaky_relu": 2, "tensor.dropout": 5, "tensor.clip": 3,
+    "tensor.log_softmax": 1, "tensor.cross_entropy": 2,
+}
+
+
 def validate_tensor_call(value: CallExpressionNode) -> None:
     name = tensor_call_name(value)
     if name is None:
         return
     contracts = {entry["qualified_name"]: entry for entry in public_registry()}
-    if name not in contracts:
+    if name not in contracts and name not in _NEURAL_ARITY:
         raise TensorSemanticError("NS-030", f"qualified Tensor symbol not found: {name}")
 
     signature = operation_signature(name)
     minimum, maximum = signature.limits if signature is not None else (1, 3)
+    if name in _NEURAL_ARITY:
+        minimum = maximum = _NEURAL_ARITY[name]
     if not minimum <= len(value.arguments) <= maximum:
         raise TensorSemanticError(
             "TSF-016",
@@ -106,6 +116,8 @@ def validate_tensor_call(value: CallExpressionNode) -> None:
             if dtype is not _UNKNOWN and dtype not in DTYPES:
                 raise TensorSemanticError("TSF-002", f"unsupported dtype: {dtype}")
     tensor_argument_count = {
+        **dict.fromkeys(_NEURAL_ARITY, 1),
+        "tensor.cross_entropy": 2,
         "tensor.relu": 1,
         "tensor.softmax": 1,
         "tensor.linear": 2,

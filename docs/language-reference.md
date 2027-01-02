@@ -1096,3 +1096,24 @@ current IR 0.2 for explicitly supplied programs, and rejects other schema names.
 An explicit incompatible `runtime_abi` is rejected. New project builds include
 `reasonscript-runtime/1.0` and a verified build record; legacy raw IR without the
 ABI field remains a caller-supplied program, without source freshness guarantees.
+
+## Dense network operations on the native CPU
+
+The native compiler accepts `tensor.linear(x, weight, bias)` with optional
+bias and weights ordered by input then output, `tensor.norm(x, order)`
+(default 2), `tensor.clip(x, low, high)`, `tensor.sigmoid(x)`,
+`tensor.tanh(x)`, `tensor.gelu(x)` (tanh approximation) and
+`tensor.leaky_relu(x, slope)`. Use floating tensors.
+`tensor.dropout(x, probability, training, seed, stream)` uses inverted
+dropout and replays its mask on the reverse pass. Inference is the identity.
+`tensor.log_softmax(logits)` normalizes rows of a matrix.
+`tensor.cross_entropy(logits, targets)` takes matching matrices of logits
+and probability targets and returns the mean loss over rows.
+Use nonnegative integer seeds and streams. The CPU extensions do not alter
+the frozen Tensor v1 manifest.
+
+Native optimizer calls also include `optimizer.momentum_velocity`,
+`optimizer.momentum`, `optimizer.adam_moment1`, `optimizer.adam_moment2`,
+`optimizer.adam` and `optimizer.adamw`. See the
+[dense network guide](guides/native-cli.md#define-and-train-a-dense-network)
+for declarative model definitions, training and inference.

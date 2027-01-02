@@ -1,6 +1,7 @@
 //! Dataset and checkpoint adapter for the Classifier source ABI.
-//! All forward passes, SGD updates, metrics and evidence decisions run in the VM.
+//! Legacy VM entries and a declarative dense network backed by the CPU Tensor store.
 mod data;
+mod network;
 mod state;
 use super::*;
 use data::{normalize, Dataset};
@@ -252,6 +253,10 @@ pub(super) fn run(opts: &Options, name: &str, source: &str, program: Value) -> R
         budget,
         metrics: opts.metrics,
     };
+    if !session.program["input_abi"]["entries"]["fn.Classifier::Model"].is_null() {
+        let result = network::run(&session, root, &model, entry, input, &resolved)?;
+        return Ok(json!({"ok":true,"entry":entry,"result":result}));
+    }
     let result = match entry {
         "Prepare" | "Fit" => {
             let cfg: Train = serde_json::from_value(input).map_err(bad)?;

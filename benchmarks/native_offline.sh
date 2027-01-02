@@ -31,3 +31,16 @@ for case_name in xor rings; do
 done
 classifier Assess assess
 grep -q '"status":"UNKNOWN"' Assess.json
+cp "$root/digits/train.csv" .
+cp "$root/digits/test.csv" .
+digits() {
+    "$cli" run "$root/digits/m.rsn" --model-dir digits --allow-read \
+        --entry "$1" --inputs "$root/digits/$2.json" ${3:+"$3"} > "$1.json"
+    grep -q '"ok":true' "$1.json"
+}
+digits Fit start --allow-write
+digits Fit resume --allow-write
+digits Evaluate test
+digits Predict predict
+digits Assess assess
+grep -q '"status":"UNKNOWN"' Assess.json
