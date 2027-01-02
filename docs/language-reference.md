@@ -984,6 +984,23 @@ interfaces, use:
 
 Do not infer current behavior from old release plans or implementation reports.
 
+## Native graph compilation
+
+The experimental Rust compiler accepts `graph.summarize(units, trusted,
+entities, start, goal, depth, work_budget)`. The first two arguments are
+arrays of records. The runtime validates the evidence fields. Supply an
+integer array for entities and integers for the final four arguments.
+The returned `GraphSummary` has a string `status`, string arrays
+`dependencies` and `proof_path`, Booleans `admitted` and `resource_limit`,
+and integer `work`. A budget stop returns `UNKNOWN` with `admitted` false
+and `resource_limit` true. Check these flags before using a proof.
+
+Use `relation.sort_by(rows, "subject", false)` for stable ascending order
+or `true` for descending order. The field name must be a string literal.
+The compiler preserves the record type, accepts `object` as a field name,
+and supports numeric `int(...)` conversions for index calculations.
+See the [knowledge graph example](../examples/inference_scale/main.rsn).
+
 ## Native Tensor compilation
 
 The experimental Rust compiler accepts Tensor parameters, local bindings,

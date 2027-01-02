@@ -1171,7 +1171,7 @@ def test_collection_parameter_is_read_only(compiler):
     assert "CV5-9" in invoke(compiler, "compile", invalid, success=False)["message"]
 
 
-@pytest.mark.parametrize("model", ["linear", "multi", "mlp", "conv"])
+@pytest.mark.parametrize("model", ["linear", "multi", "mlp", "conv", "graph"])
 def test_model_compiler_parity(compiler, model):
     from benchmarks.model_suite import SOURCES
 
@@ -1182,15 +1182,6 @@ def test_model_compiler_parity(compiler, model):
     native = invoke(compiler, "compile", source)
     assert not validate_program(native)
     assert native == optimize_program(raw)
-
-
-def test_model_graph_boundary(compiler):
-    from benchmarks.model_suite import SOURCES
-
-    source = SOURCES["graph"].read_text(encoding="utf-8")
-    diagnostic = invoke(compiler, "compile", source, success=False)
-    assert diagnostic["code"] == "NATIVE-UNSUPPORTED"
-    assert "object: int" in source.splitlines()[diagnostic["line"] - 1]
 
 
 @pytest.mark.parametrize("expr,code", [
@@ -1304,3 +1295,72 @@ def test_model_tape_lifetime(compiler, native_runtime_host, tmp_path, model):
             assert not outcome.ok and outcome.error_code == "AD-005"
         else:
             assert outcome.ok, outcome.error_message
+
+
+@pytest.mark.parametrize("expr,code", [
+    ("graph.other()", "NATIVE-UNSUPPORTED"),
+    ("relation.other([])", "NATIVE-UNSUPPORTED"),
+    ("graph.summarize([], [], [])", "GRAPH-002"),
+    ("graph.summarize(1, [], [], 0, 1, 1, 10)", "GRAPH-003"),
+    ("graph.summarize([], false, [], 0, 1, 1, 10)", "GRAPH-003"),
+    ("graph.summarize([], [], [false], 0, 1, 1, 10)", "GRAPH-003"),
+    ("graph.summarize([], [], [1], 0, 1, 1, true)", "GRAPH-003"),
+    ("graph.summarize([], [], [1], 0, 1, 1, 10).all_paths", "TYP-0001"),
+    ("!graph.summarize([], [], [1], 0, 1, 1, 10).work", "TYP-0001"),
+    ('relation.sort_by([], "key")', "REL-002"),
+    ('relation.sort_by([], "key", 0)', "REL-003"),
+    ('relation.sort_by([1], "key", false)', "REL-003"),
+    ('relation.sort_by([], 1, false)', "REL-003"),
+    ("int(false)", "TYP-0001"),
+])
+def test_model_graph_diagnostics(compiler, expr, code):
+    diagnostic = invoke(compiler, "compile", program(expr), success=False)
+    assert diagnostic["code"] == code and diagnostic["line"] == 3
+
+
+def test_model_summary_fields(compiler, native_runtime_host):
+    source = """module Check {
+  calculation Answer {
+    let x = graph.summarize([], [], [0], 0, 0, 1, 100)
+    if x.admitted && !x.resource_limit && x.work >= 0 {
+      result = (x.status, x.dependencies.length, x.proof_path.length)
+    } else {
+      result = ("LIMIT", 0, 0)
+    }
+  }
+}
+"""
+    ir = invoke(compiler, "compile", source)
+    assert ir == optimize_program(lower_program(parse(source)))
+    run = run_ir(ir, binary=native_runtime_host)
+    assert run.ok and list(run.calculation_results.values()) == [["UNKNOWN", 0, 0]]
+
+
+def test_model_object_field_and_sort(compiler, native_runtime_host):
+    source = """module Check {
+  struct Row {
+    object: int
+    id: int
+  }
+  calculation Answer {
+    let rows = [Row { object: 1, id: 9 }, Row { object: 1, id: 8 }, Row { object: 2, id: 7 }]
+    let ordered = relation.sort_by(rows, "object", true)
+    result = [ordered[0].object, ordered[1].id, ordered[2].id]
+  }
+}
+"""
+    ir = invoke(compiler, "compile", source)
+    assert ir == optimize_program(lower_program(parse(source)))
+    run = run_ir(ir, binary=native_runtime_host)
+    assert run.ok and list(run.calculation_results.values()) == [[2, 9, 8]]
+    bad = source.replace('"object"', '"missing"')
+    assert invoke(compiler, "compile", bad, success=False)["code"] == "REL-003"
+    assert invoke(compiler, "compile", program("object"), success=False)["code"] == "NATIVE-UNSUPPORTED"
+
+
+@pytest.mark.parametrize("expr", ["int(3 / 2)", "int(-3.75)", "int(5)"])
+def test_model_numeric_cast(compiler, expr):
+    source = program(expr)
+    raw = lower_program(parse(source))
+    assert invoke(compiler, "lower", source) == raw
+    assert invoke(compiler, "compile", source) == optimize_program(raw)

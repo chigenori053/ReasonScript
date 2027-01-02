@@ -35,7 +35,16 @@ def requests():
         for mode, steps, resume in (("train", 32, False), ("reload", 0, True),
                                     ("half", 16, False), ("resume", 16, True)):
             yield name + "-" + mode, request(name, "Fit", steps=steps, resume=resume)
-    yield "graph", request("graph", "Summarize", **graph_input())
+    graph = graph_input()
+    yield "graph", request("graph", "Summarize", **graph)
+    unit = graph["units"][0]
+    for label, row in (("classify", unit), ("invalid", dict(unit, revoked=True))):
+        yield "graph-" + label, request("graph", "Classify", unit=row, trusted=graph["trusted"])
+    proof = {key: graph[key] for key in ("units", "trusted", "start", "goal", "depth")}
+    for label, path in (("verify", ["ab", "bc"]), ("tampered", ["bc", "ab"])):
+        yield "graph-" + label, request("graph", "VerifyProof", **proof, path=path)
+    yield "graph-derive", request("graph", "Derive", **proof, entities=graph["entities"],
+                                  path_budget=100)
     for mode, facts in (("unknown", []), ("verified", [observation()]),
                         ("conflict", [observation(), dict(observation(False), id="counter")])):
         data = dict(subject="sample", revision=1, facts=facts)

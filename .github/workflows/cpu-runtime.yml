@@ -61,9 +61,10 @@ jobs:
             -v "$PWD/target/cpu install/bin:/runtime:ro" \
             -v "$PWD/ReasonRuntime/target/release/reason-compiler:/compiler:ro" \
             -v "$PWD/benchmarks/native_models.sh:/test.sh:ro" \
+            -v "$PWD/examples/inference_scale:/graph:ro" \
             -v "$PWD/benchmarks/models:/models:ro" ubuntu:24.04 sh -eu -c '
               if command -v python || command -v python3; then exit 1; fi
-              sh /test.sh /compiler /runtime/reason-runtime-host /models
+              sh /test.sh /compiler /runtime/reason-runtime-host /models /graph/main.rsn
             '
       - name: Fetch full source installation dependencies
         shell: bash
@@ -80,8 +81,10 @@ jobs:
         run: >-
           python -m pytest -q tests/test_model_suite.py tests/test_model_bundle.py
           tests/installation/test_inference_export.py
-      - name: Check native Tensor lowering and diagnostics
+      - name: Check native Tensor and graph lowering and diagnostics
         run: python -m pytest -q tests/test_native_compiler.py -k model
+      - name: Verify native graph inference and proof budgets
+        run: python -m pytest -q computation_ir_tests/test_graph_inference.py
       - name: Compile portable model requests
         if: runner.os == 'Linux'
         run: python -m benchmarks.model_bundle target/requests

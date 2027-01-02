@@ -172,7 +172,7 @@ impl<'s> Parser<'_, 's> {
             let mut seen = HashSet::new();
             self.skip_lines();
             while !self.eat("}") {
-                let field = self.name()?;
+                let field = self.field_name()?;
                 if !seen.insert(field.value) {
                     return Err(field.error("PAR-0001", "SP-001 duplicate struct field"));
                 }

@@ -93,6 +93,7 @@ impl Type {
     }
     pub(super) fn layout(&self, ctx: &Context) -> Value {
         match self {
+            Self::GraphSummary => json!({"unsupported":"NamedTypeNode(name='GraphSummary')"}),
             Self::Tensor => json!({"unsupported":"NamedTypeNode(name='Tensor')"}),
             Self::Optional(inner) => json!({"optional":inner.layout(ctx)}),
             Self::Named(name) if ctx.enums.contains_key(name.as_ref()) => {
@@ -259,6 +260,18 @@ impl Context<'_, '_> {
     pub(super) fn member(&self, base: Typed, field: Token) -> Result<Typed, Diagnostic> {
         let member = field.value;
         let ty = match base.ty {
+            Type::GraphSummary => match member {
+                "status" => Type::String,
+                "proof_path" | "dependencies" => Type::Array(Type::String.into()),
+                "admitted" | "resource_limit" => Type::Bool,
+                "work" => Type::Int,
+                _ => {
+                    return Err(field.error(
+                        "TYP-0001",
+                        format!("TV-9 unknown field {member} on GraphSummary"),
+                    ))
+                }
+            },
             Type::Named(name) => self
                 .records
                 .get(name.as_ref())

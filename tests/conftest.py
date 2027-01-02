@@ -1,5 +1,4 @@
 """Native host setup shared by CLI and handwritten acceptance tests."""
-import json
 from pathlib import Path
 import subprocess
 import pytest
@@ -27,15 +26,3 @@ def native_runtime_host() -> Path:
     binary = find_binary()
     assert binary is not None
     return binary
-
-
-@pytest.fixture(scope="module")
-def compiler():
-    runtime = REPO_ROOT / "ReasonRuntime"
-    build = subprocess.run(
-        ["cargo", "build", "--locked", "-p", "reasonscript-compiler-core",
-         "--message-format=json-render-diagnostics"],
-        cwd=runtime, text=True, stdout=subprocess.PIPE, check=True,
-    )
-    return next(item["executable"] for item in map(json.loads, build.stdout.splitlines())
-                if item.get("executable") and item["target"]["name"] == "reason-compiler")

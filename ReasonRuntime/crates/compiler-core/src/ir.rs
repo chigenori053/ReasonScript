@@ -2,6 +2,7 @@
 use crate::namespace::Program;
 mod collections;
 mod control;
+mod graph;
 mod helpers;
 mod tensor;
 use crate::{
@@ -272,6 +273,40 @@ impl<'a> Context<'_, 'a> {
                     });
                 }
                 self.index(*op, collection, key)
+            }
+            Expr::BuiltinCall(ns, t, args, span) if ns.value == "int" && t.value == "int" => {
+                let [arg] = args.as_slice() else {
+                    return Err(t.error("TYP-0002", "int expects one argument"));
+                };
+                let value = child(arg)?;
+                if !matches!(value.ty, Type::Int | Type::Float) {
+                    return Err(t.error("TYP-0001", "expected numeric value"));
+                }
+                if optimize && value.ir["op"] == "const" {
+                    let n = &value.ir["value"];
+                    if let Some(i) = n.as_i64() {
+                        return Ok(Typed::int(i));
+                    }
+                    if let Some(f) = n
+                        .as_f64()
+                        .filter(|&f| f >= i64::MIN as f64 && f < -(i64::MIN as f64))
+                    {
+                        return Ok(Typed::int(f as i64));
+                    }
+                }
+                let mut ir = json!({"op":"call_cast","name":"int","argument":value.ir});
+                if !self.file_mode {
+                    ir["source_span"] = json!({"line":span.0,"column":span.1});
+                }
+                Ok(Typed { ty: Type::Int, ir })
+            }
+            Expr::BuiltinCall(ns, t, args, span) if matches!(ns.value, "graph" | "relation") => {
+                self.graph_call(
+                    *ns,
+                    *t,
+                    args.iter().map(child).collect::<Result<_, _>>()?,
+                    (!self.file_mode).then_some(*span),
+                )
             }
             Expr::BuiltinCall(ns, t, args, span) if matches!(ns.value, "tensor" | "optimizer") => {
                 tensor::call(
