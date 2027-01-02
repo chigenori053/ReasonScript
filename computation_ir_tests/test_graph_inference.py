@@ -1,4 +1,6 @@
 """Native exhaustive and summary inference: shared setup and safety regressions."""
+import json
+import subprocess
 import random
 from pathlib import Path
 import pytest
@@ -25,9 +27,12 @@ def binding(u):
 
 
 @pytest.fixture(scope='module')
-def ir():
+def ir(compiler):
     ast = parse(SOURCE.read_text()); validate(ast)
-    return optimize_program(lower_program(ast))
+    native = json.loads(subprocess.check_output(
+        [compiler, 'compile'], input=SOURCE.read_bytes(), timeout=20))
+    assert native == optimize_program(lower_program(ast))
+    return native
 
 
 def execute(ir, inputs, entry='Summarize'):
@@ -160,13 +165,15 @@ def test_invalid_bounds_are_structured_diagnostics(ir,depth,budget):
     assert not r.ok and r.error_code=='GRAPH-004'
 
 
-def test_native_field_types_are_checked_even_for_custom_structs():
-    ir=lower_program(parse('''module Bad {
+def test_native_field_types_are_checked_even_for_custom_structs(compiler):
+    source = '''module Bad {
  struct Fake { unit_id: int }
  calculation Main {
   result = graph.summarize([Fake { unit_id: 7 }],[],[0,1],0,1,2,100)
  }
-}'''))
+}'''
+    ir = json.loads(subprocess.check_output([compiler, 'compile'], input=source.encode()))
+    assert ir == optimize_program(lower_program(parse(source)))
     r=run_ir(ir)
     assert not r.ok and r.error_code=='GRAPH-003'
 

@@ -38,18 +38,7 @@ def execute(ir, directory, entry, inputs):
 
 
 def graph_input():
-    units, trusted = [], []
-    for name, start, end in [("ab", 0, 1), ("bc", 1, 2)]:
-        edge = dict(unit_id=name, subject=start, object=end, predicate=1, polarity=1, revision=1)
-        evidence = "source-" + name
-        trusted.append(dict(edge, evidence_id=evidence))
-        units.append(dict(edge, unit_kind="RU", semantic_status="VERIFIED",
-                          state_representation="discrete", evidence=[evidence],
-                          dependencies=[], proof_path=[], provenance=["observations"],
-                          validation_status="VALID", current_revision=1,
-                          negative_evidence=[], revoked=False))
-    return dict(units=units, trusted=trusted, entities=[0, 1, 2],
-                start=0, goal=2, depth=2, work_budget=1000)
+    return json.loads((HERE / "models" / "graph-input.json").read_text(encoding="utf-8"))
 
 
 def observation(positive=True):

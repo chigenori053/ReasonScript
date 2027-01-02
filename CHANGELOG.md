@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Compile the knowledge graph example in Rust with `graph.summarize`,
+  `GraphSummary`, `relation.sort_by` and numeric `int` casts.
+- Preserve the input order of equal keys when sorting relations in descending
+  order in the Rust runtime.
+
 - Compile the Tensor and SGD model examples with the experimental Rust
   compiler. Use `reason-compiler request` to package IR, named inputs and
   explicit file permissions for the standalone runtime.

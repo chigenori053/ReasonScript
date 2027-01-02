@@ -179,6 +179,12 @@ fn sort_by(mut args: Vec<Value>) -> VResult {
     let mut rows = rows(args.remove(0))?.borrow().clone();
     let mut sort_error: Option<RuntimeError> = None;
     rows.sort_by(|left, right| {
+        // Reverse the comparison so equal keys keep their input order.
+        let (left, right) = if descending {
+            (right, left)
+        } else {
+            (left, right)
+        };
         if sort_error.is_some() {
             return Ordering::Equal;
         }
@@ -222,9 +228,6 @@ fn sort_by(mut args: Vec<Value>) -> VResult {
     });
     if let Some(error) = sort_error {
         return Err(error);
-    }
-    if descending {
-        rows.reverse();
     }
     Ok(Value::Array(std::rc::Rc::new(std::cell::RefCell::new(
         rows,

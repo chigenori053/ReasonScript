@@ -31,9 +31,6 @@ def bundle(tmp_path_factory, compiler, request):
     validator = jsonschema.Draft202012Validator(json.loads(schema.read_text(encoding="utf-8")))
     for label, expected in requests():
         target = folder / f"{label}.json"
-        if label == "graph":  # Graph builtins are outside the native Tensor subset.
-            target.write_text(json.dumps(expected), encoding="utf-8")
-            continue
         caps = expected["context"]["capabilities"]
         flags = ["--allow-" + flag for flag in ("read", "write") if caps["filesystem_" + flag]]
         name = expected["request_id"].split("-")[0]
@@ -114,6 +111,16 @@ def test_graph_and_assessments(bundle, hosts, tmp_path):
     assert summary == replay(full, tmp_path, graph)
     assert summary["fields"]["proof_path"] == ["ab", "bc"]
     assert summary["fields"]["status"] == "VERIFIED"
+    for label, expected in (("classify", "VERIFIED"), ("invalid", "INVALID"),
+                            ("verify", True), ("tampered", False), ("derive", None)):
+        request = bundle / f"graph-{label}.json"
+        value = replay(core, tmp_path, request)
+        assert value == replay(full, tmp_path, request)
+        if label == "derive":
+            assert value["fields"]["status"] == summary["fields"]["status"]
+            assert value["fields"]["all_paths"] == [summary["fields"]["proof_path"]]
+        else:
+            assert value == expected
     replay(full, tmp_path, bundle / "mlp-train.json")
     for case, status in (("verified", "VERIFIED"), ("unknown", "UNKNOWN"),
                          ("conflict", "CONTRADICTED")):

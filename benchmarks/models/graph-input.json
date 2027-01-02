@@ -1,0 +1,79 @@
+{
+  "units": [
+    {
+      "unit_id": "ab",
+      "subject": 0,
+      "object": 1,
+      "predicate": 1,
+      "polarity": 1,
+      "revision": 1,
+      "unit_kind": "RU",
+      "semantic_status": "VERIFIED",
+      "state_representation": "discrete",
+      "evidence": [
+        "source-ab"
+      ],
+      "dependencies": [],
+      "proof_path": [],
+      "provenance": [
+        "observations"
+      ],
+      "validation_status": "VALID",
+      "current_revision": 1,
+      "negative_evidence": [],
+      "revoked": false
+    },
+    {
+      "unit_id": "bc",
+      "subject": 1,
+      "object": 2,
+      "predicate": 1,
+      "polarity": 1,
+      "revision": 1,
+      "unit_kind": "RU",
+      "semantic_status": "VERIFIED",
+      "state_representation": "discrete",
+      "evidence": [
+        "source-bc"
+      ],
+      "dependencies": [],
+      "proof_path": [],
+      "provenance": [
+        "observations"
+      ],
+      "validation_status": "VALID",
+      "current_revision": 1,
+      "negative_evidence": [],
+      "revoked": false
+    }
+  ],
+  "trusted": [
+    {
+      "unit_id": "ab",
+      "subject": 0,
+      "object": 1,
+      "predicate": 1,
+      "polarity": 1,
+      "revision": 1,
+      "evidence_id": "source-ab"
+    },
+    {
+      "unit_id": "bc",
+      "subject": 1,
+      "object": 2,
+      "predicate": 1,
+      "polarity": 1,
+      "revision": 1,
+      "evidence_id": "source-bc"
+    }
+  ],
+  "entities": [
+    0,
+    1,
+    2
+  ],
+  "start": 0,
+  "goal": 2,
+  "depth": 2,
+  "work_budget": 1000
+}

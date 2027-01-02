@@ -10,11 +10,19 @@ fn reads(expr: &Value, used: &mut HashSet<String>) -> bool {
     }
     let mut call = matches!(
         expr["op"].as_str(),
-        Some("call_function" | "call_array_builder" | "call_tensor" | "call_optimizer")
+        Some(
+            "call_function"
+                | "call_array_builder"
+                | "call_tensor"
+                | "call_optimizer"
+                | "call_foundation"
+                | "call_relation"
+        )
     );
     for field in [
         "value",
         "operand",
+        "argument",
         "left",
         "right",
         "collection",
@@ -47,6 +55,7 @@ fn reusable(expr: &Value) -> bool {
     match expr["op"].as_str() {
         Some("const" | "local" | "optional_none" | "enum_value") => true,
         Some("optional_some") => reusable(&expr["value"]),
+        Some("call_cast") => reusable(&expr["argument"]),
         Some("unary") => reusable(&expr["operand"]),
         Some("binary" | "logical" | "comparison") => {
             reusable(&expr["left"]) && reusable(&expr["right"])

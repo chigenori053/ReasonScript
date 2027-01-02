@@ -26,3 +26,11 @@ printf '%s\n' '{"subject":"sample","revision":1,"facts":[],"a":9.0,"b":0.2}' > s
 "$host" request.json > assessment.json
 grep -q '"status":"UNKNOWN"' assessment.json
 grep -q '"proposal":"class_zero"' assessment.json
+
+# Optional fourth argument keeps older Tensor-only invocations usable.
+if [ "$#" -ge 4 ]; then
+    "$compiler" request "$4" --entry Summarize --inputs "$sources/graph-input.json" > request.json
+    "$host" request.json > graph.json
+    grep -q '"status":"VERIFIED"' graph.json
+    grep -q '"proof_path":\["ab","bc"\]' graph.json
+fi

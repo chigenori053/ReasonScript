@@ -16,6 +16,7 @@ pub(crate) enum Type {
     Null,
     Tensor,
     TensorReceipt,
+    GraphSummary,
     // Scalar dtype is determined by the VM. It cannot be a Tensor handle.
     Scalar,
     Builder(Rc<std::cell::OnceCell<Type>>),
@@ -106,7 +107,39 @@ pub(crate) enum Expr<'a> {
     Binary(Token<'a>, Box<Expr<'a>>, Box<Expr<'a>>),
 }
 
+impl Expr<'_> {
+    // The reference frontend parses the first if condition after consuming
+    // its arms. Its call sites inherit the last statement's location.
+    fn set_call_span(&mut self, location: (usize, usize)) {
+        match self {
+            Self::Call(_, _, args, span) | Self::BuiltinCall(_, _, args, span) => {
+                *span = location;
+                for arg in args {
+                    arg.set_call_span(location);
+                }
+            }
+            Self::Collection(_, items) => {
+                for item in items {
+                    item.set_call_span(location);
+                }
+            }
+            Self::Struct(_, fields) => {
+                for (_, v) in fields {
+                    v.set_call_span(location);
+                }
+            }
+            Self::Member(item, _) | Self::Unary(_, item) => item.set_call_span(location),
+            Self::Binary(_, a, b) => {
+                a.set_call_span(location);
+                b.set_call_span(location);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Parser<'t, 's> {
+    statement: (usize, usize),
     tokens: &'t [Token<'s>],
     at: usize,
     span: (usize, usize),
@@ -117,6 +150,7 @@ pub(crate) fn parse<'s>(tokens: &[Token<'s>]) -> Result<Unit<'s>, Diagnostic> {
         tokens,
         at: 0,
         span: (0, 0),
+        statement: (0, 0),
     };
     parser.skip_lines();
     let package = if parser.eat("package") {
@@ -221,7 +255,10 @@ fn parse_module<'s>(parser: &mut Parser<'_, 's>) -> Result<Module<'s>, Diagnosti
             if !parser.eat(")") {
                 let mut seen = std::collections::HashSet::new();
                 loop {
-                    let param = parser.name()?;
+                    let param = parser.current();
+                    if !parser.eat("goal") {
+                        parser.name()?;
+                    }
                     if !seen.insert(param.value) {
                         return Err(param.error(
                             "PAR-0001",
@@ -345,6 +382,7 @@ impl<'s> Parser<'_, 's> {
         let mut body = Vec::new();
         while self.current().value != "}" {
             let token = self.current();
+            self.statement = (token.line, token.column);
             let statement = if self.eat("if") {
                 let mut branches = Vec::new();
                 loop {
@@ -360,6 +398,7 @@ impl<'s> Parser<'_, 's> {
                 } else {
                     None
                 };
+                branches[0].0.set_call_span(self.statement);
                 body.push(Statement::If(token, branches, otherwise));
                 continue;
             } else if matches!(token.value, "while" | "loop" | "for") {
@@ -430,7 +469,10 @@ impl<'s> Parser<'_, 's> {
                 return Ok(Statement::Eval(expr));
             }
             let declare = self.eat("let");
-            let name = self.name()?;
+            let name = self.current();
+            if !(function && self.eat("result")) {
+                self.name()?;
+            }
             if !declare && matches!(self.current().value, "[" | ".") {
                 let target = self.postfix(Expr::Atom(name), &mut 63)?;
                 self.expect("=")?;
@@ -497,6 +539,7 @@ impl<'s> Parser<'_, 's> {
         let ty = match token.value {
             "Tensor" => Type::Tensor,
             "null" | "Null" => Type::Null,
+            "GraphSummary" => Type::GraphSummary,
             "int" | "Int" => Type::Int,
             "bool" | "Bool" => Type::Bool,
             "float" | "Float" => Type::Float,
@@ -508,6 +551,15 @@ impl<'s> Parser<'_, 's> {
         Ok(ty)
     }
 
+    fn field_name(&mut self) -> Result<Token<'s>, Diagnostic> {
+        let field = self.current();
+        if !is_field(field) {
+            return Err(self.unsupported("expected field name"));
+        }
+        self.at += 1;
+        Ok(field)
+    }
+
     fn fields<T>(
         &mut self,
         mut value: impl FnMut(&mut Self) -> Result<T, Diagnostic>,
@@ -517,7 +569,7 @@ impl<'s> Parser<'_, 's> {
         self.skip_lines();
         let mut fields = Vec::new();
         while !self.eat("}") {
-            let field = self.name()?;
+            let field = self.field_name()?;
             self.expect(":")?;
             fields.push((field, value(self)?));
             if multiline {
@@ -546,7 +598,7 @@ impl<'s> Parser<'_, 's> {
             } else {
                 self.expect(".")?;
                 let member = self.current();
-                if !is_name(member) && member.token_type != Kind::Number {
+                if !is_field(member) && member.token_type != Kind::Number {
                     return Err(self.unsupported("expected field or tuple index"));
                 }
                 self.at += 1;
@@ -561,14 +613,14 @@ impl<'s> Parser<'_, 's> {
             && self.tokens.get(self.at + 3).is_some_and(|t| t.value == "(")
             && (matches!(
                 self.current().value,
-                "map" | "set" | "array" | "tensor" | "optimizer"
-            ) || (is_name(self.current())
+                "map" | "set" | "array" | "tensor" | "optimizer" | "graph" | "relation"
+            ) || ((is_name(self.current()) || self.current().value == "result")
                 && matches!(self.tokens[self.at + 2].value, "append" | "finish")))
     }
 
     fn reference(&mut self, remaining: &mut usize) -> Result<Expr<'s>, Diagnostic> {
         let builtin = self.builtin_call_start();
-        let first = if builtin {
+        let first = if builtin || matches!(self.current().value, "goal" | "result") {
             let token = self.current();
             self.at += 1;
             token
@@ -580,7 +632,7 @@ impl<'s> Parser<'_, 's> {
             let mut look = self.tokens[self.at + 1..]
                 .iter()
                 .skip_while(|t| t.token_type == Kind::NewLine);
-            if look.next().is_some_and(|t| is_name(*t))
+            if look.next().is_some_and(|t| is_field(*t))
                 && look.next().is_some_and(|t| t.value == ":")
             {
                 return Ok(Expr::Struct(
@@ -625,7 +677,7 @@ impl<'s> Parser<'_, 's> {
                 }
             }
         }
-        if builtin {
+        if builtin || (module.is_empty() && name.value == "int") {
             Ok(Expr::BuiltinCall(first, name, args, self.span))
         } else {
             Ok(Expr::Call(module, name, args, self.span))
@@ -707,7 +759,7 @@ impl<'s> Parser<'_, 's> {
                 self.end_line()?;
             }
             Expr::Collection(token, elements)
-        } else if is_name(token) || token.value == "model" {
+        } else if is_name(token) || matches!(token.value, "model" | "result" | "goal") {
             self.reference(remaining)?
         } else if token.value.starts_with(['"', '\'']) && !token.value.contains('\\') {
             self.at += 1;
@@ -757,6 +809,10 @@ impl<'s> Parser<'_, 's> {
         }
         Ok(lhs)
     }
+}
+
+fn is_field(t: Token<'_>) -> bool {
+    t.value == "object" || is_name(t)
 }
 
 fn is_name(t: Token<'_>) -> bool {

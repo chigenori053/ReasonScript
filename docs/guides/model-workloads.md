@@ -29,9 +29,28 @@ The request contains compiled IR and the supplied inputs. At execution,
 paths are relative to the host's working directory. Only run trusted
 requests. The host enforces the capabilities encoded in the request.
 Use `--allow-read --allow-write` for Fit with `resume` set to true.
-To exercise all four training sources and both evidence entries, run
+To exercise all seven workloads, run
 [the shell example](../../benchmarks/native_models.sh) from a new scratch
-directory with absolute paths to the compiler, host and model directory.
+directory with absolute paths to the compiler, host, model directory and graph source.
+
+```sh
+root="$PWD"
+(
+  set -e
+  cd "$(mktemp -d)"
+  sh "$root/benchmarks/native_models.sh" "$bin/reason-compiler" "$bin/reason-runtime-host" \
+    "$root/benchmarks/models" "$root/examples/inference_scale/main.rsn"
+)
+```
+
+For a standalone graph query run the following from the checkout with the
+same `bin` setting. The sample binds both edges to trusted observations.
+The expected status is `VERIFIED` with proof path `["ab", "bc"]`.
+
+```sh
+"$bin/reason-compiler" request examples/inference_scale/main.rsn \
+  --entry Summarize --inputs benchmarks/models/graph-input.json | "$bin/reason-runtime-host"
+```
 
 ## Run with the standard project CLI
 
@@ -72,7 +91,7 @@ abstains. Use `Decide` directly to check class zero without loading weights.
 | [Three classes](../../benchmarks/models/multi.rsn) | Fit | Cross entropy and lowest correct-class probability on held-out inputs |
 | [MLP](../../benchmarks/models/mlp.rsn) | Fit | Same classification metrics for a ReLU network |
 | [CNN](../../benchmarks/models/conv.rsn) | Fit | Same metrics for horizontal and vertical lines with convolution and pooling |
-| [Knowledge graph](../../examples/inference_scale/main.rsn) | Summarize, VerifyProof | Evidence-bound path and verification |
+| [Knowledge graph](../../examples/inference_scale/main.rsn) | Classify, VerifyProof, Derive, Summarize | Evidence-bound path and verification |
 | MLP | Decide | Evidence status with supporting and opposing IDs |
 | MLP | Assess | Neural proposal and evidence decision |
 
@@ -93,8 +112,7 @@ python3 -m benchmarks.model_suite
 In the reference benchmark, Python handles parsing, validation, IR generation and dispatch for all seven
 workloads. Numerical work, learning, evaluation and evidence rules run as
 ReasonScript in the Rust CPU VM. The native compiler supports Fit on all four models and the Decide and
-Assess entries in the MLP source. The graph workload still uses the Python
-frontend. The bundle tests compare native and reference IR and replay both
+Assess entries in the MLP source. The graph source supports all four public entries. The bundle tests compare native and reference IR and replay both
 through the full and CPU hosts.
 
 The benchmark builds release binaries and emits one JSON sample per case.
